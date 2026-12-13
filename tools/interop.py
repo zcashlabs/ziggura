@@ -54,7 +54,7 @@ def terminate(child):
 
 
 class Reference:
-    def __init__(self, path, home, *, modern=False, shielded=False, quic=False):
+    def __init__(self, path, home, *, modern=False, shielded=False, quic=False, upstream=None):
         self.home = home
         self.tcp, self.rpc = ports(2)
         self.profile = "modern" if modern else "regtest"
@@ -64,11 +64,12 @@ class Reference:
         self.log = home / "reference.log"
         transport = ""
         if self.udp:
+            peers = [] if upstream is None else [f"{upstream[0]}@{LOOP}:{upstream[1]}"]
             transport = f'''zakura_node_secret_key = "{'01' * 32}"
 [network.zakura]
 listen_addr = "{LOOP}:{self.udp}"
 nat_traversal = false
-bootstrap_peers = []
+bootstrap_peers = {json.dumps(peers)}
 '''
         self.cfg = home / "private.toml"
         self.cfg.write_text(f'''[network]
@@ -255,6 +256,51 @@ def zig_to_reference(ref, hashes, extra):
     print("MATCH  stock Zakura accepted Zig blocks", extra, hashes[-1], flush=True)
 
 
+def inbound(path, home, count):
+    """Make an unmodified Zakura node fetch a new chain from the Zig QUIC listener."""
+    assert 0 < count <= 512
+    source = home / "inbound.journal"
+    zig("init", "regtest", source, verbose=False)
+    output = zig("mine", "regtest", source, count, 2707, verbose=False)
+    hashes = [line.split()[2] for line in output.splitlines()[:-1]]
+    assert len(hashes) == count
+    cmd = [BINARY, "listen", "regtest", source, "0", "4"]
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as peer:
+        try:
+            if not select.select([peer.stdout], [], [], 40)[0]:
+                raise TimeoutError("Zig QUIC listen")
+            ready = peer.stdout.readline().strip().split()
+            if ready[:2] != ["listening", LOOP]:
+                raise RuntimeError(ready, peer.poll())
+            upstream = (ready[3], int(ready[2]))
+            ref = Reference(path, home, quic=True, upstream=upstream)
+            try:
+                deadline = time.monotonic() + 55
+                head = None
+                while time.monotonic() < deadline:
+                    if ref.child.poll() is not None or peer.poll() is not None:
+                        break
+                    try:
+                        head = ref.call("getblockcount")
+                    except (OSError, ValueError):
+                        pass
+                    if head == count:
+                        assert ref.call("getbestblockhash") == hashes[-1]
+                        for n in {0, count // 2, count - 1}:
+                            assert ref.call("getblockhash", n + 1) == hashes[n]
+                        print("MATCH  Zig -> stock Zakura over QUIC", head, hashes[-1], flush=True)
+                        return
+                    time.sleep(.08)
+                print(ref.log.read_text(errors="replace")[-1700:])
+                if peer.poll() is not None:
+                    print(peer.stderr.read()[-1500:])
+                raise RuntimeError("Stock peer failed to reach height", head, count)
+            finally:
+                terminate(ref.child)
+        finally:
+            terminate(peer)
+
+
 def main():
     global BINARY
     parser = argparse.ArgumentParser(description=__doc__)
@@ -266,6 +312,7 @@ def main():
     parser.add_argument("--return-trip", type=int, default=0)
     parser.add_argument("--bin", type=Path, default=BINARY)
     parser.add_argument("--quic", action="store_true")
+    parser.add_argument("--inbound", action="store_true")
     parser.add_argument("--modern", action="store_true")
     parser.add_argument("--shielded", action="store_true")
     args = parser.parse_args()
@@ -274,6 +321,8 @@ def main():
     BINARY = args.bin.resolve(strict=True)
     LAB.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=LAB, prefix="private-") as work:
+        if args.inbound:
+            return inbound(args.zakurad.resolve(strict=True), Path(work), args.mine)
         ref = Reference(args.zakurad.resolve(strict=True), Path(work), modern=args.modern,
                         quic=args.quic, shielded=args.shielded)
         try:

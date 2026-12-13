@@ -4,6 +4,8 @@ test {
     _ = @import("tx_lookup.zig");
     _ = @import("modern_regtest.zig");
     _ = @import("v7_bridge.zig");
+    _ = @import("v7_ledger.zig");
+    _ = @import("tx_relay.zig");
     _ = @import("node.zig");
     _ = @import("simulator.zig");
     _ = @import("bls12.zig");

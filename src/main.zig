@@ -31,7 +31,7 @@ const help =
     \\  import NETWORK LOG BLOCK...      verify and commit from raw block files
     \\  sync NETWORK LOG PORT [HEIGHT]   follow a loopback peer
     \\  quic NETWORK LOG PORT ID [HEIGHT]  follow an authenticated loopback peer
-    \\  listen NETWORK LOG PORT          serve one authenticated QUIC peer (0 selects a port)
+    \\  listen NETWORK LOG PORT [COUNT]  serve sequential authenticated QUIC peers
     \\  serve NETWORK LOG PORT           serve one loopback peer (0 selects a port)
     \\  mine regtest LOG COUNT SEED      append reproducible private blocks and print hex
     \\
@@ -165,7 +165,12 @@ fn inspect(network: rules.Network, height: u32, path: []const u8) !void {
 }
 
 const Operation = enum { init, status, import, sync, serve, mine, quic, listen };
-const Params = struct { port: u16 = 0, target: ?u32 = null, id: ?[32]u8 = null };
+const Params = struct {
+    port: u16 = 0,
+    target: ?u32 = null,
+    id: ?[32]u8 = null,
+    connections: u16 = 1,
+};
 
 fn options(op: Operation, args: *std.process.ArgIterator) !Params {
     if (op == .import or op == .mine) return .{};
@@ -176,6 +181,9 @@ fn options(op: Operation, args: *std.process.ArgIterator) !Params {
         if ((op == .sync or op == .quic) and params.port == 0) return error.InvalidPort;
     }
     if (op == .quic) params.id = try udp.node_id(args.next() orelse return error.MissingNodeId);
+    if (op == .listen) {
+        if (args.next()) |count| params.connections = try std.fmt.parseUnsigned(u16, count, 10);
+    }
     if (op == .sync or op == .quic) {
         if (args.next()) |height| params.target = try std.fmt.parseUnsigned(u32, height, 10);
     }
@@ -229,7 +237,7 @@ fn run_node(op: Operation, args: *std.process.ArgIterator) !void {
         .sync => try progress(try transport.follow(&host, buffers, params.port, params.target)),
         .serve => try progress(try transport.serve(&host, buffers, params.port)),
         .listen => {
-            const s = try @import("udp_serve.zig").serve(&host, params.port);
+            const s = try @import("udp_serve.zig").serve(&host, params.port, params.connections);
             try print("p2p-v2/5 served {d} headers {d} read {d} wrote {d}\n", .{
                 s.blocks_served, s.headers_served, s.bytes_read, s.bytes_written,
             });

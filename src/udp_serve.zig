@@ -1,4 +1,4 @@
-//! Single-connection QUIC host on an isolated loopback socket. Keep source
+//! One active QUIC connection at a time on an isolated loopback socket. Keep source
 //! binding and entropy at this boundary. The protocol sees only bytes and time.
 const std = @import("std");
 const assert = std.debug.assert;
@@ -21,13 +21,10 @@ const Inbound = struct {
     inbox: [quic.max_datagram]u8,
     outbox: [quic.mtu]u8,
     last_received: u64,
+    port: u16,
 
-    fn open(self: *Inbound, port: u16) !void {
-        var seed: [32]u8 = undefined;
-        std.crypto.random.bytes(&seed);
-        defer std.crypto.secureZero(u8, &seed);
-        try self.identity.init_in_place(seed);
-        errdefer self.identity.wipe();
+    fn open(self: *Inbound, announce: bool) !void {
+        const port = self.port;
         const flags = posix.SOCK.DGRAM | posix.SOCK.CLOEXEC;
         self.fd = try posix.socket(posix.AF.INET, flags, posix.IPPROTO.UDP);
         errdefer posix.close(self.fd);
@@ -41,7 +38,8 @@ const Inbound = struct {
             local.getPort(),
             id,
         });
-        try std.fs.File.stdout().writeAll(line);
+        if (announce) try std.fs.File.stdout().writeAll(line);
+        self.port = local.getPort();
         self.timer = try std.time.Timer.start();
         self.last_received = 0;
         assert(local.getPort() > 0);
@@ -49,10 +47,15 @@ const Inbound = struct {
     }
 
     fn accept(self: *Inbound) !void {
-        if (!try self.wait(30_000)) return error.AcceptTimeout;
         var remote = Address.initIp4(.{ 0, 0, 0, 0 }, 0);
         var len = remote.getOsSockLen();
-        const n = try posix.recvfrom(self.fd, &self.inbox, 0, &remote.any, &len);
+        // Drain late packets from a previous connection before pinning this source.
+        const n = for (0..256) |_| {
+            if (self.time() >= 30_000_000 or !try self.wait(30_000)) return error.AcceptTimeout;
+            len = remote.getOsSockLen();
+            const size = try posix.recvfrom(self.fd, &self.inbox, 0, &remote.any, &len);
+            if (size >= quic.mtu and self.inbox[0] & 0xf0 == 0xc0) break size;
+        } else return error.TooManyPackets;
         const expected = Address.initIp4(.{ 127, 0, 0, 1 }, remote.getPort());
         if (!remote.eql(expected) or remote.getPort() == 0) return error.NotLoopback;
         try posix.connect(self.fd, &remote.any, len);
@@ -132,18 +135,31 @@ const Inbound = struct {
     }
 };
 
-pub fn serve(host: *Host, port: u16) !v2.Stats {
+pub fn serve(host: *Host, port: u16, count: u16) !v2.Stats {
+    if (count == 0 or count > 256) return error.InvalidCount;
     const allocator = std.heap.page_allocator;
     const inbound = try allocator.create(Inbound);
     defer allocator.destroy(inbound);
-    try inbound.open(port);
+    var seed: [32]u8 = undefined;
+    std.crypto.random.bytes(&seed);
+    defer std.crypto.secureZero(u8, &seed);
+    try inbound.identity.init_in_place(seed);
     defer inbound.identity.wipe();
-    defer posix.close(inbound.fd);
-    try inbound.accept();
-    defer inbound.server.clear();
+    inbound.port = port;
     const before = host.catalog.tip();
-    const result = try inbound.run(host);
-    assert(result.blocks_accepted == 0);
-    assert(std.mem.eql(u8, &before, &host.catalog.tip()));
+    var result: v2.Stats = .{};
+    for (0..count) |i| {
+        try inbound.open(i == 0);
+        defer posix.close(inbound.fd);
+        try inbound.accept();
+        defer inbound.server.clear();
+        const current = try inbound.run(host);
+        assert(current.blocks_accepted == 0);
+        assert(std.mem.eql(u8, &before, &host.catalog.tip()));
+        result.blocks_served +|= current.blocks_served;
+        result.headers_served +|= current.headers_served;
+        result.bytes_read +|= current.bytes_read;
+        result.bytes_written +|= current.bytes_written;
+    }
     return result;
 }
