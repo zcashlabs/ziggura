@@ -22,6 +22,9 @@ test {
     _ = @import("bonsai.zig");
     _ = @import("powercut.zig");
     _ = @import("txpool.zig");
+    _ = @import("admission.zig");
+    _ = @import("sprout.zig");
+    _ = @import("sprout_ledger.zig");
     _ = @import("sprout_tree.zig");
     _ = @import("sprout_ed25519.zig");
     _ = @import("sync.zig");

@@ -643,7 +643,7 @@ pub const Pool = struct {
         assert(ch == slot.child_count);
     }
 
-    fn precheck_insert(self: *const Pool, t: *const tx.Tx, next_height: u32) Error!Ids {
+    pub fn precheck_insert(self: *const Pool, t: *const tx.Tx, next_height: u32) Error!Ids {
         if (t.raw.len == 0) return error.EmptyTx;
         if (t.raw.len > self.max_tx_bytes) return error.TxTooLarge;
         if (t.is_coinbase()) return error.Coinbase;

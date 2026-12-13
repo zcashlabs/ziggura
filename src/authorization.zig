@@ -14,12 +14,14 @@ const sapling = @import("sapling_auth.zig");
 const decrypt = @import("sapling_recovery.zig");
 const recover = @import("orchard_recovery.zig");
 const groth = @import("groth16.zig");
+const sprout = @import("sprout.zig");
 const keys = @import("halo_keys.zig");
 const halo = @import("halo.zig");
 const max_actions = @import("halo_queries.zig").max_actions;
 
 pub const Error = script.Error || tx.Error || sighash.Error || keys.Error || halo.Error ||
-    sapling.Error || actions.Error || groth.Error || decrypt.Error || recover.Error || error{
+    sapling.Error || actions.Error || groth.Error || sprout.Error || decrypt.Error ||
+    recover.Error || error{
     UnsupportedJoinSplit,
 };
 pub const Coin = sighash.Coin;
@@ -103,10 +105,13 @@ const Request = struct {
 pub fn verify(work: *Workspace, t: *const tx.Tx, active: rules.Epoch) Error!void {
     assert(t.input_count <= work.coins.len);
     assert(active.permits(t.version));
-    if (t.joinsplits.len > 0) return error.UnsupportedJoinSplit;
+    const has_joinsplits = t.joinsplits.len > 0;
+    if (has_joinsplits and (t.version == 2 or t.version == 3)) return error.UnsupportedJoinSplit;
+    if (has_joinsplits and t.version != 4) return error.MalformedBundle;
     const s = t.sapling.spend_count + t.sapling.output_count;
-    const shielded = s + t.orchard.count + t.ironwood.count > 0;
+    const shielded = has_joinsplits or s + t.orchard.count + t.ironwood.count > 0;
     const coinbase = t.is_coinbase();
+    if (coinbase and has_joinsplits) return error.CoinbaseHasJoinSplits;
     if (coinbase and !shielded) return;
     const coins = work.coins[0..if (coinbase) 0 else t.input_count];
     const prepared = try sighash.Prepared.init(t, active.branch(), coins);
@@ -115,6 +120,7 @@ pub fn verify(work: *Workspace, t: *const tx.Tx, active: rules.Epoch) Error!void
     const hash = try prepared.compute(t, coins, null);
     try work.verify_actions(active, .orchard, &t.orchard, hash);
     try work.verify_actions(active, .ironwood, &t.ironwood, hash);
+    if (has_joinsplits) try verify_joinsplits(work, t, active, hash);
     if (s > 0) {
         try sapling.verify(t, hash);
         if (!work.groth_keys.initialized) try work.groth_keys.init();
@@ -132,6 +138,22 @@ pub fn verify(work: *Workspace, t: *const tx.Tx, active: rules.Epoch) Error!void
         _ = try recover.verify(&t.orchard, .orchard);
         _ = try recover.verify(&t.ironwood, .ironwood);
     }
+}
+
+fn verify_joinsplits(
+    work: *Workspace,
+    t: *const tx.Tx,
+    active: rules.Epoch,
+    hash: c.Hash,
+) Error!void {
+    assert(t.joinsplits.len > 0);
+    assert(t.version == 4);
+    const bundle = (try sprout.Bundle.from_tx(t)) orelse return error.MalformedBundle;
+    _ = try bundle.summarize(active);
+    const rule = sprout.ed25519.rule_for_epoch(active);
+    try sprout.verify_signature_with_digest(t, hash, rule);
+    if (!work.groth_keys.initialized) try work.groth_keys.init();
+    try groth.verify_sprout(&work.groth_keys, t);
 }
 
 fn scripts(
@@ -154,4 +176,122 @@ fn scripts(
         try passed;
     }
     assert(inputs.left() == 0);
+}
+
+const sprout_vectors = @import("sprout_vectors.zig");
+
+fn build_test_v4_js(
+    out: []u8,
+    branch_id: u32,
+    vpub_old: u64,
+    vpub_new: u64,
+    zip215_sig: bool,
+) !tx.Tx {
+    assert(branch_id != 0);
+    assert(out.len >= 2048);
+    const Ed = std.crypto.sign.Ed25519;
+    const kp = try Ed.KeyPair.generateDeterministic(@splat(0x2a));
+    var pk = kp.public_key.toBytes();
+    var w = c.Writer{ .bytes = out };
+    try w.int(u32, 0x8000_0004);
+    try w.int(u32, tx.groups[4]);
+    try w.compact(0);
+    try w.compact(0);
+    try w.int(u32, 0);
+    try w.int(u32, 0);
+    try w.int(i64, 0);
+    try w.compact(0);
+    try w.compact(0);
+    try w.compact(1);
+    var js: [sprout.joinsplit_v4_len]u8 = @splat(0);
+    std.mem.writeInt(u64, js[0..8], vpub_old, .little);
+    std.mem.writeInt(u64, js[8..16], vpub_new, .little);
+    @memcpy(js[16..48], &sprout.tree.empty_roots[sprout.merkle_depth]);
+    js[48] = 0x11;
+    js[80] = 0x22;
+    try w.put(&js);
+    if (zip215_sig) {
+        _ = std.fmt.hexToBytes(
+            &pk,
+            "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        ) catch unreachable;
+    }
+    try w.put(&pk);
+    const sig_pos = w.pos;
+    var sig_bytes: [64]u8 = @splat(0);
+    try w.put(&sig_bytes);
+    if (zip215_sig) {
+        _ = std.fmt.hexToBytes(
+            out[sig_pos..][0..32],
+            "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        ) catch unreachable;
+        return try tx.Tx.decode(w.written());
+    }
+    const unsigned = try tx.Tx.decode(w.written());
+    const sh = try sprout.joinsplit_sighash(&unsigned, branch_id);
+    const sig = try kp.sign(&sh, null);
+    @memcpy(out[sig_pos..][0..64], &sig.toBytes());
+    return try tx.Tx.decode(w.written());
+}
+
+test "real Testnet V4 block 280003 JoinSplit passes full ECDSA + Ed25519 + Groth16" {
+    const work = try std.testing.allocator.create(Workspace);
+    defer std.testing.allocator.destroy(work);
+    work.init();
+
+    const parsed = try tx.Tx.decode(&sprout_vectors.testnet_block_280003_tx_bytes);
+    var p2pkh: [25]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&p2pkh, "76a914b526958de90480a754a2c7187cdd00b2a2a6263d88ac");
+    work.coins[0] = .{ .value = 10_000_000_000, .script = &p2pkh };
+
+    // Real transparent ECDSA + real Ed25519 joinSplitSig + real BLS12-381 Groth16 proof!
+    try verify(work, &parsed, .sapling);
+
+    // Wrong spent coin amount breaks ZIP 243 transparent ECDSA signature.
+    work.coins[0].value = 9_999_999_999;
+    try std.testing.expectError(error.EvalFalse, verify(work, &parsed, .sapling));
+    work.coins[0].value = 10_000_000_000;
+
+    // Canopy branch mismatch rejects earlier in transparent script verification.
+    try std.testing.expectError(error.EvalFalse, verify(work, &parsed, .canopy));
+}
+
+test "authorization rejects BCTV14 JoinSplits, bad V4 Groth16 proofs, and enforces ZIP 215" {
+    const work = try std.testing.allocator.create(Workspace);
+    defer std.testing.allocator.destroy(work);
+    work.init();
+
+    // Real Mainnet V2 and V3 BCTV14 JoinSplits return UnsupportedJoinSplit.
+    var raw_v2: [sprout_vectors.mainnet_block_396_tx1_len]u8 = undefined;
+    sprout_vectors.decode_hex(
+        sprout_vectors.mainnet_block_396_tx1_len,
+        sprout_vectors.mainnet_block_396_tx1_hex,
+        &raw_v2,
+    );
+    const t_v2 = try tx.Tx.decode(&raw_v2);
+    try std.testing.expectError(error.UnsupportedJoinSplit, verify(work, &t_v2, .sprout));
+
+    var raw_v3: [sprout_vectors.mainnet_block_347501_tx2_len]u8 = undefined;
+    sprout_vectors.decode_hex(
+        sprout_vectors.mainnet_block_347501_tx2_len,
+        sprout_vectors.mainnet_block_347501_tx2_hex,
+        &raw_v3,
+    );
+    const t_v3 = try tx.Tx.decode(&raw_v3);
+    try std.testing.expectError(error.UnsupportedJoinSplit, verify(work, &t_v3, .overwinter));
+
+    // V4 with valid Ed25519 but all-zero Groth16 proof fails at Groth16 verification.
+    var buf: [4096]u8 = undefined;
+    const t_bad_proof = try build_test_v4_js(&buf, rules.Epoch.canopy.branch(), 0, 100, false);
+    try std.testing.expectError(error.InvalidProofEncoding, verify(work, &t_bad_proof, .canopy));
+
+    // ZIP 211: vpub_old > 0 in Canopy fails closed inside JoinSplit verification.
+    const t_zip211 = try build_test_v4_js(&buf, rules.Epoch.canopy.branch(), 100, 0, false);
+    try std.testing.expectError(error.SproutPoolAddDisabled, verify(work, &t_zip211, .canopy));
+
+    // ZIP 215 divergence: small-order joinSplitSig fails Ed25519 pre-Canopy (Heartwood),
+    // but passes Ed25519 in Canopy and advances to Groth16 proof rejection.
+    const t_zip215 = try build_test_v4_js(&buf, rules.Epoch.canopy.branch(), 0, 100, true);
+    try std.testing.expectError(error.InvalidSignature, verify(work, &t_zip215, .heartwood));
+    try std.testing.expectError(error.InvalidProofEncoding, verify(work, &t_zip215, .canopy));
 }

@@ -321,6 +321,7 @@ pub const Tree = struct {
     /// Fails closed with `error.TreeFull` without mutating `self` if fewer than 2 slots remain.
     pub fn append_pair(self: *Tree, cm0: [32]u8, cm1: [32]u8) Error!void {
         const size_before = self.size();
+        assert(size_before <= max_leaves);
         if (max_leaves - size_before < 2) return error.TreeFull;
         try self.append(cm0);
         try self.append(cm1);

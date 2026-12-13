@@ -48,6 +48,22 @@ pub fn anchor(pool: Pool, hash: Hash) Key {
     return key;
 }
 
+pub fn sprout_nullifier(hash: Hash) Key {
+    var key = outpoint(hash, 0);
+    key[0] = 7;
+    assert(key[0] == 7);
+    assert(std.mem.eql(u8, key[1..33], &hash));
+    return key;
+}
+
+pub fn sprout_anchor(hash: Hash) Key {
+    var key = outpoint(hash, 0);
+    key[0] = 8;
+    assert(key[0] == 8);
+    assert(std.mem.eql(u8, key[1..33], &hash));
+    return key;
+}
+
 const Value = struct {
     amount: i64 = 0,
     height: u32,
@@ -200,38 +216,73 @@ pub const Index = struct {
         assert(self.at(slot, true).tag == cell.tag);
     }
 
-    pub fn insert(self: *Index, key: Key, coin: Coin) Error!void {
-        assert(key[0] == 0);
-        assert(coin.amount >= 0 and coin.amount <= c.max_money);
+    const Payload = struct { value: Value, bytes: []const u8 };
+
+    fn insert_payload(self: *Index, key: Key, value: Value, payload: []const u8) Error!void {
+        assert(self.state == .preparing);
+        assert(key[0] == 0 or key[0] == 8);
         const result = try self.locate(&key, true);
-        if (result.found) return error.AlreadyPresent;
+        if (result.found) {
+            if (key[0] == 8) return;
+            return error.AlreadyPresent;
+        }
         const start = self.pending_used - self.used;
-        if (coin.script.len > self.added_scripts.len - start) return error.ScriptCapacity;
-        if (coin.script.len > self.scripts.len - self.pending_used) return error.ScriptCapacity;
-        const size: u32 = @intCast(coin.script.len);
-        try self.put(result.slot, .{
-            .key = key,
-            .tag = .present,
-            .value = .{
-                .amount = coin.amount,
-                .height = coin.height,
-                .coinbase = coin.coinbase,
-                .start = self.pending_used,
-                .size = size,
-            },
-        });
-        @memcpy(self.added_scripts[start..][0..size], coin.script);
+        if (payload.len > self.added_scripts.len - start) return error.ScriptCapacity;
+        if (payload.len > self.scripts.len - self.pending_used) return error.ScriptCapacity;
+        const size: u32 = @intCast(payload.len);
+        var stored = value;
+        stored.start = self.pending_used;
+        stored.size = size;
+        try self.put(result.slot, .{ .key = key, .tag = .present, .value = stored });
+        @memcpy(self.added_scripts[start..][0..size], payload);
         self.pending_used += size;
         self.pending_live += 1;
         assert(self.pending_live <= self.table.len);
     }
 
+    fn lookup_payload(self: *const Index, key: Key, overlay: bool) Error!?Payload {
+        assert(key[0] == 0 or key[0] == 8);
+        const result = try self.locate(&key, overlay);
+        if (!result.found) return null;
+        const value = self.at(result.slot, overlay).value;
+        const end = value.start + value.size;
+        assert(end <= if (overlay) self.pending_used else self.used);
+        const bytes = if (end <= self.used)
+            self.scripts[value.start..end]
+        else
+            self.added_scripts[value.start - self.used .. end - self.used];
+        assert(bytes.len == value.size);
+        return .{ .value = value, .bytes = bytes };
+    }
+
+    pub fn insert(self: *Index, key: Key, coin: Coin) Error!void {
+        assert(key[0] == 0);
+        assert(coin.amount >= 0 and coin.amount <= c.max_money);
+        try self.insert_payload(key, .{
+            .amount = coin.amount,
+            .height = coin.height,
+            .coinbase = coin.coinbase,
+        }, coin.script);
+    }
+
+    pub fn insert_sprout_anchor(
+        self: *Index,
+        root: Hash,
+        height: u32,
+        encoded: []const u8,
+    ) Error!void {
+        assert(encoded.len > 0 and encoded.len <= c.max_block);
+        const key = sprout_anchor(root);
+        assert(key[0] == 8);
+        try self.insert_payload(key, .{ .height = height }, encoded);
+    }
+
     pub fn mark(self: *Index, key: Key, height: u32) Error!void {
-        assert(key[0] >= 1 and key[0] <= 6);
+        assert(key[0] >= 1 and key[0] <= 7);
         const result = try self.locate(&key, true);
         if (result.found) {
-            // An unchanged note tree is a valid final anchor for many blocks.
-            if (key[0] >= 4) return;
+            // An unchanged Sapling/Orchard/Ironwood note tree stays a valid final anchor.
+            if (key[0] >= 4 and key[0] <= 6) return;
             return error.AlreadyPresent;
         }
         try self.put(result.slot, .{
@@ -252,22 +303,26 @@ pub const Index = struct {
 
     pub fn lookup(self: *const Index, key: Key, overlay: bool) Error!Coin {
         assert(key[0] == 0);
-        const result = try self.locate(&key, overlay);
-        if (!result.found) return error.MissingCoin;
-        const value = self.at(result.slot, overlay).value;
-        const end = value.start + value.size;
-        assert(end <= if (overlay) self.pending_used else self.used);
-        const script = if (end <= self.used)
-            self.scripts[value.start..end]
-        else
-            self.added_scripts[value.start - self.used .. end - self.used];
-        assert(script.len == value.size);
+        const found = (try self.lookup_payload(key, overlay)) orelse return error.MissingCoin;
+        assert(found.bytes.len == found.value.size);
         return .{
-            .amount = value.amount,
-            .height = value.height,
-            .coinbase = value.coinbase,
-            .script = script,
+            .amount = found.value.amount,
+            .height = found.value.height,
+            .coinbase = found.value.coinbase,
+            .script = found.bytes,
         };
+    }
+
+    pub fn lookup_sprout_anchor(
+        self: *const Index,
+        root: Hash,
+        overlay: bool,
+    ) Error!?[]const u8 {
+        const key = sprout_anchor(root);
+        assert(key[0] == 8);
+        const found = (try self.lookup_payload(key, overlay)) orelse return null;
+        assert(found.bytes.len > 0);
+        return found.bytes;
     }
 
     pub fn spend(self: *Index, key: Key) Error!Coin {
@@ -374,4 +429,45 @@ test "pool namespaces, repeated anchors and capacity failures never change the p
     try expect(index.used == 0 and index.live == 0);
     try expect(!try index.contains(nf));
     try expect(!try index.contains(root));
+}
+
+test "sprout tags 7 and 8 reuse payload storage, isolate overlay, publish, undo, and discard" {
+    var memory: Tiny = undefined;
+    var index = memory.init(c.zero);
+    const h: Hash = @splat(0x42);
+    const nf = sprout_nullifier(h);
+    const anc = sprout_anchor(h);
+    try expect(nf[0] == 7 and anc[0] == 8);
+
+    try index.begin(index.stamp);
+    try index.mark(nf, 5);
+    try expect_error(error.AlreadyPresent, index.mark(nf, 5));
+    try index.insert_sprout_anchor(h, 5, "frontier-a");
+    // Repeated anchor is idempotent and does not consume additional payload bytes.
+    try index.insert_sprout_anchor(h, 6, "frontier-b");
+    try expect(index.pending_used == "frontier-a".len);
+    // Parent snapshot never sees uncommitted overlay writes.
+    try expect(!try index.contains(nf));
+    try expect(!try index.contains(anc));
+    try expect((try index.lookup_sprout_anchor(h, false)) == null);
+    try std.testing.expectEqualStrings("frontier-a", (try index.lookup_sprout_anchor(h, true)).?);
+    index.publish(@splat(9));
+
+    try expect(try index.contains(nf));
+    try expect(try index.contains(anc));
+    try std.testing.expectEqualStrings("frontier-a", (try index.lookup_sprout_anchor(h, false)).?);
+    // Tag-7 nullifier collision across blocks fails; tag-8 anchor remains idempotent; undo reverts.
+    try index.undo_last(index.stamp);
+    try expect(index.used == 0 and index.live == 0);
+    try expect(!try index.contains(nf));
+    try expect((try index.lookup_sprout_anchor(h, false)) == null);
+
+    // ScriptCapacity overflow on tag 8 rolls back cleanly on discard.
+    try index.begin(index.stamp);
+    try index.mark(nf, 7);
+    const oversized = [_]u8{0xaa} ** 33;
+    try expect_error(error.ScriptCapacity, index.insert_sprout_anchor(h, 7, &oversized));
+    index.discard();
+    try expect(index.used == 0 and index.live == 0);
+    try expect(!try index.contains(nf));
 }

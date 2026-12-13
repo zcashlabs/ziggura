@@ -30,6 +30,14 @@ pub const Delta = struct {
         self.amounts[4] -= t.ironwood.balance;
     }
 
+    /// Accumulates a transaction's Sprout chain value pool delta (`vpub_old - vpub_new`).
+    /// Positive shields into Sprout; negative withdraws from Sprout (ZIP 209 / Zebra RFC 0012).
+    pub fn account_sprout(self: *Delta, pool_delta: i64) void {
+        assert(pool_delta >= -c.max_money);
+        assert(pool_delta <= c.max_money);
+        self.amounts[1] += pool_delta;
+    }
+
     pub fn apply(
         self: *Delta,
         parent: Balances,
@@ -229,4 +237,57 @@ test "an unpublished mark cannot serve as a parent anchor" {
     try Trees.require(&index, .sapling, root);
     try std.testing.expectError(error.UnknownAnchor, Trees.require(&index, .orchard, root));
     index.discard();
+}
+
+test "Sprout pool delta enforces ZIP 209 turnstile bounds and supply identity" {
+    const empty_cb: funding.CoinbaseReport = .{
+        .split = .{
+            .scheduled_subsidy = 1000,
+            .reissuance_bonus = 0,
+            .total_subsidy = 1000,
+            .miner = 1000,
+            .founders_reward = 0,
+            .ecc = 0,
+            .zcash_foundation = 0,
+            .major_grants = 0,
+            .deferred_deposit = 0,
+            .deferred_disbursement = 0,
+            .deferred_delta = 0,
+        },
+        .fees = .{ .miner = 50, .nsm_removed = 0 },
+        .reserve = .{ .removed = 0, .reissued = 0, .next = null },
+        .transparent_output_value = 1050,
+        .shielded_output_value = 0,
+        .total_output_value = 1050,
+        .total_input_value = 1050,
+        .unclaimed_value = 0,
+    };
+    const cb_tx = tx.Tx{ .output_value = 1050 };
+    const shield_tx = tx.Tx{ .output_value = 250 }; // input=1000, vpub_old=700, fee=50
+    var d1 = Delta{};
+    d1.account(&cb_tx, 0);
+    d1.account(&shield_tx, 1000);
+    d1.account_sprout(700);
+    const parent: Balances = .{ 1000, 0, 0, 0, 0, 0 };
+    const after_shield = try d1.apply(parent, &empty_cb);
+    try std.testing.expectEqual(@as(i64, 1300), after_shield[0]);
+    try std.testing.expectEqual(@as(i64, 700), after_shield[1]);
+
+    // Withdraw 400 from Sprout -> transparent 350 + fee 50.
+    const unshield_tx = tx.Tx{ .output_value = 350 };
+    var d2 = Delta{};
+    d2.account(&cb_tx, 0);
+    d2.account(&unshield_tx, 0);
+    d2.account_sprout(-400);
+    const after_unshield = try d2.apply(after_shield, &empty_cb);
+    try std.testing.expectEqual(@as(i64, 2700), after_unshield[0]);
+    try std.testing.expectEqual(@as(i64, 300), after_unshield[1]);
+
+    // ZIP 209 turnstile violation: withdrawing 301 when Sprout pool holds 300 fails closed.
+    const overdraw_tx = tx.Tx{ .output_value = 251 };
+    var d3 = Delta{};
+    d3.account(&cb_tx, 0);
+    d3.account(&overdraw_tx, 0);
+    d3.account_sprout(-301);
+    try std.testing.expectError(error.BadPoolBalance, d3.apply(after_unshield, &empty_cb));
 }

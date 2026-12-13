@@ -13,7 +13,10 @@ const pools = @import("pools.zig");
 const reference = @import("reference.zig");
 const tx = @import("transaction.zig");
 const challenge = @import("challenge.zig");
-const Error = reference.Error || challenge.Error || error{
+const txpool = @import("txpool.zig");
+const admission = @import("admission.zig");
+const Error = reference.Error || challenge.Error || admission.Error || error{
+    MempoolMismatch,
     NoteMismatch,
     InvalidAnchor,
     ReserveMismatch,
@@ -38,6 +41,8 @@ pub const Stats = struct {
     nullifiers: u32 = 0,
     signatures: u32 = 0,
     rejected: u32 = 0,
+    admitted: u32 = 0,
+    policy_rejected: u32 = 0,
     tip: c.Hash = c.zero,
 
     fn account(self: *Stats, parsed: *const block.Parsed, stage: ledger.Stats) Error!void {
@@ -68,6 +73,9 @@ pub const Stats = struct {
 pub const Memory = struct {
     work: ledger.Workspace,
     probe: challenge.Probe,
+    incoming: admission.Workspace,
+    storage: txpool.Memory(.{}),
+    pool: txpool.Pool,
     backing: Store,
     index: idx.Index,
     parent: ledger.State,
@@ -77,6 +85,7 @@ pub const Memory = struct {
     fn begin(self: *Memory, reader: *const reference.Reader) Error!void {
         self.height = reference.first;
         self.stats = .{};
+        self.pool = self.storage.init();
         self.work.verification.init();
         self.index = self.backing.init(c.zero);
         try self.index.begin(self.index.stamp);
@@ -131,12 +140,45 @@ pub const Memory = struct {
         assert(std.mem.eql(u8, &self.parent.chain.tip, &self.index.stamp.tip));
     }
 
+    // Deliver non-coinbases in block order as independent transactions first.
+    // The following whole-block validation cannot see any staged pool outputs.
+    fn stage(self: *Memory, parsed: *const block.Parsed) Error!u64 {
+        assert(self.pool.count == 0);
+        const stamp = self.index.stamp;
+        var fees: u64 = 0;
+        var r = try c.Reader.init(parsed.transactions);
+        _ = try tx.Tx.read(&r);
+        for (1..parsed.count) |_| {
+            const t = try tx.Tx.read(&r);
+            const receipt = self.incoming.submit(
+                &self.pool,
+                &self.index,
+                &self.parent,
+                &self.work,
+                t.raw,
+                parsed.header.time,
+            ) catch |err| switch (err) {
+                error.InsufficientRelayFee => {
+                    self.stats.policy_rejected += 1;
+                    continue;
+                },
+                else => return err,
+            };
+            fees += receipt.pricing.paid_fee;
+            self.stats.admitted += 1;
+            assert(self.index.stamp.same(stamp));
+        }
+        assert(r.left() == 0);
+        return fees;
+    }
+
     fn advance(self: *Memory, record: *const reference.Record) Error!void {
         const parsed = try block.Parsed.parse(record.bytes, .mainnet);
         const root = self.parent.tree.root() orelse return error.WrongHistory;
         if (!std.mem.eql(u8, &root, &record.history)) return error.WrongHistory;
         if (!std.mem.eql(u8, &parsed.header.hash, &record.hash)) return error.WrongId;
         try self.probe.scan(record.bytes, &parsed);
+        const fees = try self.stage(&parsed);
         try self.work.prepare(&self.index, &self.parent, &parsed, parsed.header.time);
         errdefer self.index.discard();
         const work = &self.work;
@@ -145,6 +187,10 @@ pub const Memory = struct {
         if (!std.meta.eql(child.notes.roots, record.roots)) return error.NoteMismatch;
         if (child.reserve == null) return error.ReserveMismatch;
         if (child.reserve.?.balance != try reserve(record)) return error.ReserveMismatch;
+        const count = self.pool.count;
+        if (count + 1 == parsed.count and fees != work.stats.fees) return error.WrongFeeTotal;
+        const evicted = try self.pool.confirm_block(record.height, &parsed);
+        if (self.pool.count != 0 or evicted.confirmed != count) return error.MempoolMismatch;
         try self.stats.account(&parsed, work.stats);
         assert(self.height == child.chain.height);
         self.index.publish(child.chain.tip);
@@ -201,6 +247,7 @@ pub fn run(bytes: []const u8, memory: *Memory) Error!Stats {
     const stats = memory.stats;
     if (stats.transactions != 687 or stats.inputs != 536) return error.WrongTransactionCount;
     if (stats.fees != 9_796_945) return error.WrongFeeTotal;
+    if (stats.admitted + stats.policy_rejected != 401) return error.MempoolMismatch;
     assert(reader.data.len == 0);
     assert(stats.blocks == reference.last - reference.activation);
     return stats;

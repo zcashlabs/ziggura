@@ -15,9 +15,11 @@ const sigops = @import("sigops.zig");
 const funding = @import("funding.zig");
 const auth = @import("authorization.zig");
 const pools = @import("pools.zig");
+const sprout = @import("sprout.zig");
+const sprout_ledger = @import("sprout_ledger.zig");
 
-pub const Error = idx.Error || pools.Error || auth.Error || funding.Error ||
-    sigops.Error || headers.Error || error{
+pub const Error = idx.Error || pools.Error || auth.Error || sprout_ledger.Error ||
+    funding.Error || sigops.Error || headers.Error || error{
     ImmatureCoinbase,
     CoinbaseMustShield,
     WrongOrigin,
@@ -32,6 +34,7 @@ pub const State = struct {
     notes: pools.Trees,
     balances: pools.Balances,
     reserve: ?funding.ReserveState,
+    sprout_tree: sprout.Tree = sprout.Tree.init(),
 
     pub fn init(network: rules.Network, index: *idx.Index) Error!State {
         const chain = try headers.Chain.init(network);
@@ -39,6 +42,7 @@ pub const State = struct {
         if (!std.mem.eql(u8, &chain.tip, &index.stamp.tip)) return error.StaleParent;
         assert(index.live == 0);
         // Genesis pays no spendable outputs. All empty roots are final anchors.
+        // The empty Sprout tree is always recognized by value (no genesis index entry).
         try index.begin(index.stamp);
         errdefer index.discard();
         try notes.finish(index, 0);
@@ -50,6 +54,7 @@ pub const State = struct {
             .notes = notes,
             .balances = @splat(0),
             .reserve = null,
+            .sprout_tree = sprout.Tree.init(),
         };
     }
 };
@@ -69,6 +74,8 @@ pub const Workspace = struct {
     ids: [c.max_block / 60]c.Hash,
     next: State,
     stats: Stats,
+    // Bound lazily in-place on the first JoinSplit in a block; never copied by value.
+    sprout_mem: sprout_ledger.WorkspaceMemory,
 
     pub fn prepare(
         self: *Workspace,
@@ -89,7 +96,9 @@ pub const Workspace = struct {
         const active = rules.epoch(context.network, context.height);
         try index.begin(stamp);
         errdefer index.discard();
-        try self.transactions(index, parsed, active);
+        var sprout_session = sprout_ledger.Session.init(self.next.sprout_tree);
+        try self.transactions(index, &sprout_session, parsed, active);
+        try sprout_session.finish(index, chain.height, &self.next.sprout_tree);
         try self.next.notes.finish(index, chain.height);
         try pools.commit(
             &self.next.tree,
@@ -108,6 +117,7 @@ pub const Workspace = struct {
     fn transactions(
         self: *Workspace,
         index: *idx.Index,
+        sprout_session: *sprout_ledger.Session,
         parsed: *const block.Parsed,
         active: rules.Epoch,
     ) Error!void {
@@ -117,11 +127,11 @@ pub const Workspace = struct {
         var delta = pools.Delta{};
         const coinbase = try tx.Tx.read(&reader);
         assert(coinbase.is_coinbase());
-        try self.apply_transaction(index, &coinbase, active, &delta);
+        try self.apply_transaction(index, sprout_session, &coinbase, active, &delta);
         for (1..parsed.count) |_| {
             const transaction = try tx.Tx.read(&reader);
             assert(!transaction.is_coinbase());
-            try self.apply_transaction(index, &transaction, active, &delta);
+            try self.apply_transaction(index, sprout_session, &transaction, active, &delta);
         }
         try unique(self.ids[0..parsed.count]);
         const payout = try funding.validate_coinbase(
@@ -141,9 +151,10 @@ pub const Workspace = struct {
         assert(self.stats.transactions == parsed.count);
     }
 
-    fn apply_transaction(
+    pub fn apply_transaction(
         self: *Workspace,
         index: *idx.Index,
+        sprout_session: *sprout_ledger.Session,
         t: *const tx.Tx,
         active: rules.Epoch,
         delta: *pools.Delta,
@@ -153,13 +164,24 @@ pub const Workspace = struct {
         assert(self.stats.transactions < self.ids.len);
         _ = try self.stats.sigops.charge_legacy(t);
         const input = if (t.is_coinbase()) 0 else try self.resolve(index, t, height);
+        const sprout_summary = try sprout_session.apply_tx(
+            index,
+            &self.sprout_mem,
+            t,
+            active,
+            height,
+        );
         if (!t.is_coinbase()) {
-            self.stats.fees += try fee(input, t);
+            self.stats.fees += try fee_with_totals(input, t, .{
+                .vpub_old_total = sprout_summary.vpub_old_total,
+                .vpub_new_total = sprout_summary.vpub_new_total,
+            });
             if (self.stats.fees > c.max_money) return error.Money;
         }
         try self.next.notes.add(index, height, t);
         try auth.verify(&self.verification, t, active);
         delta.account(t, input);
+        if (sprout_summary.count > 0) delta.account_sprout(sprout_summary.pool_delta);
         const id = digest.ids(t).txid;
         self.ids[self.stats.transactions] = id;
         self.stats.transactions += 1;
@@ -216,9 +238,18 @@ fn maturity(coin: idx.Coin, height: u32, outputs: u32) Error!void {
 pub fn fee(input: i64, t: *const tx.Tx) Error!u64 {
     assert(input >= 0 and input <= c.max_money);
     assert(t.output_value >= 0 and t.output_value <= c.max_money);
-    if (t.joinsplits.len != 0) return error.UnsupportedJoinSplit;
-    var have = input;
-    var need = t.output_value;
+    const totals = try sprout_ledger.vpub_totals(t);
+    return fee_with_totals(input, t, totals);
+}
+
+fn fee_with_totals(input: i64, t: *const tx.Tx, totals: sprout_ledger.VpubTotals) Error!u64 {
+    assert(input >= 0 and input <= c.max_money);
+    assert(t.output_value >= 0 and t.output_value <= c.max_money);
+    assert(totals.vpub_old_total >= 0 and totals.vpub_old_total <= c.max_money);
+    assert(totals.vpub_new_total >= 0 and totals.vpub_new_total <= c.max_money);
+    var have = input + totals.vpub_new_total;
+    var need = t.output_value + totals.vpub_old_total;
+    if (have > c.max_money or need > c.max_money) return error.Money;
     for ([_]i64{ t.sapling.balance, t.orchard.balance, t.ironwood.balance }) |balance| {
         if (balance >= 0) have += balance else need -= balance;
         if (have > c.max_money or need > c.max_money) return error.Money;
@@ -291,4 +322,263 @@ test "fee arithmetic, maturity and duplicate ids include boundary values" {
     try std.testing.expectError(error.Money, fee(42, &t));
     var ids = [_]c.Hash{ c.zero, c.sha256d("b"), c.zero };
     try std.testing.expectError(error.DuplicateTransaction, unique(&ids));
+}
+
+const sprout_vectors = @import("sprout_vectors.zig");
+
+const TestJsSpec = struct {
+    utxo_txid: c.Hash,
+    vpub_old: u64 = 0,
+    vpub_new: u64 = 0,
+    anchor: c.Hash,
+    nf0: c.Hash,
+    nf1: c.Hash,
+    fee_amt: u64 = 100,
+    input_amt: u64 = 1000,
+};
+
+fn build_regtest_v4_js_tx(out: []u8, spec: TestJsSpec) ![]const u8 {
+    assert(out.len >= 2200);
+    assert(spec.input_amt + spec.vpub_new >= spec.vpub_old + spec.fee_amt);
+    const out_val = spec.input_amt + spec.vpub_new - spec.vpub_old - spec.fee_amt;
+    const Ed = std.crypto.sign.Ed25519;
+    const kp = try Ed.KeyPair.generateDeterministic(@splat(0x77));
+    const pk = kp.public_key.toBytes();
+
+    var w = c.Writer{ .bytes = out };
+    try w.int(u32, 0x8000_0004);
+    try w.int(u32, tx.groups[4]);
+    try w.compact(1);
+    try w.put(&spec.utxo_txid);
+    try w.int(u32, 0);
+    try w.compact(1);
+    try w.int(u8, 0x51); // OP_TRUE
+    try w.int(u32, 0xffff_ffff);
+    try w.compact(1);
+    try w.int(u64, out_val);
+    try w.compact(1);
+    try w.int(u8, 0x51);
+    try w.int(u32, 0); // lock_time
+    try w.int(u32, 0); // expiry
+    try w.int(i64, 0); // sapling balance
+    try w.compact(0); // sapling spends
+    try w.compact(0); // sapling outputs
+    try w.compact(1); // joinsplits
+    var js: [sprout.joinsplit_v4_len]u8 = @splat(0);
+    std.mem.writeInt(u64, js[0..8], spec.vpub_old, .little);
+    std.mem.writeInt(u64, js[8..16], spec.vpub_new, .little);
+    @memcpy(js[16..48], &spec.anchor);
+    @memcpy(js[48..80], &spec.nf0);
+    @memcpy(js[80..112], &spec.nf1);
+    js[112] = 0x33;
+    js[144] = 0x44;
+    try w.put(&js);
+    try w.put(&pk);
+    const sig_pos = w.pos;
+    const zero_sig: [64]u8 = @splat(0);
+    try w.put(&zero_sig);
+
+    const unsigned = try tx.Tx.decode(w.written());
+    const sh = try sprout.joinsplit_sighash(&unsigned, rules.Epoch.canopy.branch());
+    const sig = try kp.sign(&sh, null);
+    @memcpy(out[sig_pos..][0..64], &sig.toBytes());
+    return w.written();
+}
+
+fn build_regtest_block_with_tx(
+    parent: *const State,
+    extra_tx: []const u8,
+    tx_fee: u64,
+    out: []u8,
+) ![]const u8 {
+    assert(parent.chain.network == .regtest);
+    assert(out.len >= 256 + extra_tx.len);
+    const height = parent.chain.height + 1;
+    var height_buf: [6]u8 = undefined;
+    const prefix = rules.height_script(height, &height_buf);
+    const subsidy = try funding.scheduled_subsidy(.regtest, height);
+
+    var cb_buf: [192]u8 = undefined;
+    var cw = c.Writer{ .bytes = &cb_buf };
+    try cw.int(u32, 0x8000_0004);
+    try cw.int(u32, tx.groups[4]);
+    try cw.compact(1);
+    try cw.put(&c.zero);
+    try cw.int(u32, 0xffff_ffff);
+    try cw.compact(prefix.len + 1);
+    try cw.put(prefix);
+    try cw.int(u8, 0x00);
+    try cw.int(u32, 0xffff_ffff);
+    try cw.compact(1);
+    try cw.int(u64, subsidy + tx_fee);
+    try cw.compact(1);
+    try cw.int(u8, 0x51);
+    try cw.int(u32, 0);
+    try cw.int(u32, height);
+    try cw.int(i64, 0);
+    try cw.put(&.{ 0, 0, 0 });
+    const cb_bytes = cw.written();
+
+    var pair: [64]u8 = undefined;
+    @memcpy(pair[0..32], &c.sha256d(cb_bytes));
+    @memcpy(pair[32..64], &c.sha256d(extra_tx));
+    const merkle_root = c.sha256d(&pair);
+
+    var w = c.Writer{ .bytes = out };
+    try w.int(u32, 4);
+    try w.put(&parent.chain.tip);
+    try w.put(&merkle_root);
+    try w.put(&(parent.tree.root() orelse c.zero));
+    try w.int(u32, parent.chain.samples[0].time + 1);
+    try w.int(u32, 0x200f_0f0f);
+    try w.put(&@as([32]u8, @splat(0)));
+    try w.compact(36);
+    try w.put(&@as([36]u8, @splat(0)));
+    try w.compact(2);
+    try w.put(cb_bytes);
+    try w.put(extra_tx);
+    return w.written();
+}
+
+test "fee arithmetic with Sprout JoinSplits enforces GetValueIn and GetValueOut bounds" {
+    const t_real = try tx.Tx.decode(&sprout_vectors.testnet_block_280003_tx_bytes);
+    try std.testing.expectEqual(@as(u64, 10_000), try fee(10_000_000_000, &t_real));
+    try std.testing.expectEqual(@as(u64, 0), try fee(9_999_990_000, &t_real));
+    try std.testing.expectError(error.InsufficientValue, fee(9_999_989_999, &t_real));
+
+    // Two JoinSplits with vpub_old=max_money and vpub_new=max_money have net value_balance=0,
+    // yet GetValueIn = input + vpub_new_total MUST fail Money when input > 0!
+    var raw_js: [sprout.joinsplit_v4_len * 2]u8 = @splat(0);
+    const max_u64: u64 = @intCast(c.max_money);
+    std.mem.writeInt(u64, raw_js[0..8], max_u64, .little);
+    std.mem.writeInt(u64, raw_js[sprout.joinsplit_v4_len + 8 ..][0..8], max_u64, .little);
+    const key: [32]u8 = @splat(1);
+    const sig: [64]u8 = @splat(2);
+    const t_pair = tx.Tx{
+        .version = 4,
+        .joinsplits = &raw_js,
+        .join_key = &key,
+        .join_signature = &sig,
+    };
+    try std.testing.expectEqual(@as(u64, 0), try fee(0, &t_pair));
+    try std.testing.expectError(error.Money, fee(1, &t_pair));
+
+    // Both vpub_old and vpub_new non-zero fails closed.
+    std.mem.writeInt(u64, raw_js[8..16], 1, .little);
+    try std.testing.expectError(error.BothVPubsNonZero, fee(0, &t_pair));
+}
+
+test "ledger prepare rolls back UTXOs and Sprout tag-7 writes on bad proof and ZIP 211" {
+    const Memory = idx.Memory(.{
+        .cells = 128,
+        .changes = 32,
+        .scripts = 8192,
+        .added_scripts = 2048,
+    });
+    const work = try std.testing.allocator.create(Workspace);
+    defer std.testing.allocator.destroy(work);
+    work.verification.init();
+
+    const chain = try headers.Chain.init(.regtest);
+    var storage: Memory = undefined;
+    var index = storage.init(chain.tip);
+    var parent = try State.init(.regtest, &index);
+    const b1 = try block.Parsed.parse(@embedFile("testdata/regtest-1.bin"), .regtest);
+    try work.prepare(&index, &parent, &b1, b1.header.time);
+    index.publish(work.next.chain.tip);
+    parent = work.next;
+
+    // Seed a spendable non-coinbase UTXO (OP_TRUE) and Sprout pool balance on top of block 1.
+    const utxo_id: c.Hash = @splat(0x55);
+    const utxo_key = idx.outpoint(utxo_id, 0);
+    try index.begin(index.stamp);
+    try index.insert(utxo_key, .{
+        .amount = 1000,
+        .height = 1,
+        .coinbase = false,
+        .script = &.{0x51},
+    });
+    index.publish(parent.chain.tip);
+    parent.balances[0] += 1000;
+    parent.balances[1] = 5000;
+
+    const saved_stamp = index.stamp;
+    const saved_live = index.live;
+    const saved_used = index.used;
+    const empty_anchor = sprout.tree.empty_roots[sprout.merkle_depth];
+    const cases = [_]struct { spec: TestJsSpec, want: Error }{
+        // 1. Valid spend + valid empty anchor + valid Ed25519 + invalid Groth16 proof.
+        .{
+            .spec = .{
+                .utxo_txid = utxo_id,
+                .vpub_new = 500,
+                .anchor = empty_anchor,
+                .nf0 = @splat(0xc1),
+                .nf1 = @splat(0xc2),
+            },
+            .want = error.InvalidProofEncoding,
+        },
+        // 2. ZIP 211 violation in Canopy (vpub_old > 0).
+        .{
+            .spec = .{
+                .utxo_txid = utxo_id,
+                .vpub_old = 100,
+                .anchor = empty_anchor,
+                .nf0 = @splat(0xc3),
+                .nf1 = @splat(0xc4),
+            },
+            .want = error.SproutPoolAddDisabled,
+        },
+        // 3. Unknown Sprout anchor.
+        .{
+            .spec = .{
+                .utxo_txid = utxo_id,
+                .vpub_new = 500,
+                .anchor = @splat(0x99),
+                .nf0 = @splat(0xc5),
+                .nf1 = @splat(0xc6),
+            },
+            .want = error.UnknownAnchor,
+        },
+        // 4. Intra-JoinSplit duplicate nullifier.
+        .{
+            .spec = .{
+                .utxo_txid = utxo_id,
+                .vpub_new = 500,
+                .anchor = empty_anchor,
+                .nf0 = @splat(0xc7),
+                .nf1 = @splat(0xc7),
+            },
+            .want = error.DuplicateNullifier,
+        },
+    };
+    var tx_buf: [4096]u8 = undefined;
+    var blk_buf: [8192]u8 = undefined;
+    for (cases) |tc| {
+        const js_tx = try build_regtest_v4_js_tx(&tx_buf, tc.spec);
+        const blk_bytes = try build_regtest_block_with_tx(
+            &parent,
+            js_tx,
+            tc.spec.fee_amt,
+            &blk_buf,
+        );
+        const parsed = try block.Parsed.parse(blk_bytes, .regtest);
+        try std.testing.expectError(
+            tc.want,
+            work.prepare(&index, &parent, &parsed, parsed.header.time),
+        );
+        try std.testing.expect(index.state == .idle);
+        try std.testing.expect(index.stamp.same(saved_stamp));
+        try std.testing.expectEqual(saved_live, index.live);
+        try std.testing.expectEqual(saved_used, index.used);
+        try std.testing.expect(try index.contains(utxo_key));
+        try std.testing.expect(!try index.contains(idx.sprout_nullifier(tc.spec.nf0)));
+    }
+
+    // After all 4 rollbacks, normal regtest block 2 prepares and publishes cleanly.
+    const b2 = try block.Parsed.parse(@embedFile("testdata/regtest-2.bin"), .regtest);
+    try work.prepare(&index, &parent, &b2, b2.header.time);
+    index.publish(work.next.chain.tip);
+    try std.testing.expectEqual(@as(u32, 2), work.next.chain.height);
+    try std.testing.expectEqual(@as(i64, 5000), work.next.balances[1]);
 }
