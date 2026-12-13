@@ -885,7 +885,7 @@ test "anti-amplification and lost STREAM data make progress within one connectio
     var lab = try Lab.init(testing.allocator);
     defer lab.deinit();
     lab.strict = true;
-    const cases = [_]u64{ 5, 18, 19, 29, 33, 43, 50, 71, 103, 116, 348, 360 };
+    const cases = [_]u64{ 5, 18, 19, 29, 33, 43, 50, 71, 103, 116, 334, 348, 360 };
     for (cases) |seed| {
         const r = try lab.run(seed, 1);
         try testing.expectEqual(0, r.reconnects);
@@ -897,15 +897,14 @@ test "anti-amplification and lost STREAM data make progress within one connectio
 test "a long silence reconnects with fresh keys against the same source" {
     var lab = try Lab.init(testing.allocator);
     defer lab.deinit();
-    const first = try lab.run(334, 1);
-    const repeated = try lab.run(334, 1);
+    const first = try lab.run(179, 1);
+    const repeated = try lab.run(179, 1);
     try testing.expectEqualDeep(first, repeated);
     try testing.expectEqual(1, repeated.cases);
     try testing.expectEqual(3, repeated.blocks);
     try testing.expectEqual(1 + repeated.reconnects, repeated.restarts);
-    if (repeated.reconnects != 0) {
-        lab.strict = true;
-        try testing.expectError(error.HandshakeTimeout, lab.run(334, 1));
-        try testing.expectEqual(334, lab.last_failure.?.case_seed);
-    }
+    try testing.expectEqual(1, repeated.reconnects);
+    lab.strict = true;
+    try testing.expectError(error.ControlTimeout, lab.run(179, 1));
+    try testing.expectEqual(179, lab.last_failure.?.case_seed);
 }

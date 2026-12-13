@@ -88,7 +88,7 @@ const Inbound = struct {
     fn step(self: *Inbound) !void {
         const t = &self.server.transport;
         const now = self.time();
-        if (now - self.last_received > 15 * std.time.us_per_s) return error.IdleTimeout;
+        if (now > t.idle_deadline(self.last_received)) return error.IdleTimeout;
         try t.tick(now);
         for (0..32) |_| {
             const data = try self.server.send(&self.outbox, self.time()) orelse break;

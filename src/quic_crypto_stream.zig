@@ -16,7 +16,9 @@
 //!     or probed bytes are ready; `poll(pn, out)` writes one full CRYPTO frame (`0x06`) via
 //!     `quic_wire_frame` fitting within `out.len` (or `null` if nothing fits/pending);
 //!     `ack(pn)` / `lost(pn)` update packet-level state; `probe()` queues the oldest
-//!     unacknowledged range for immediate PTO without discarding in-flight tracking.
+//!     unacknowledged range for immediate PTO without discarding in-flight tracking;
+//!     `probe_pair()` queues up to two distinct earliest unacknowledged fragments for
+//!     RFC 9002 two-probe PTO without adding state or altering `probe()` / `in_flight`.
 //!
 //! Provenance & licenses:
 //!   - CRYPTO frame semantics (no FIN/RESET, buffer limit `CRYPTO_BUFFER_EXCEEDED`,
@@ -374,6 +376,76 @@ pub const Stream = struct {
         self.retransmit_count += added;
         assert(self.pending());
         self.assert_invariants();
+    }
+
+    /// Marks up to two distinct earliest unacknowledged sent CRYPTO fragments for
+    /// immediate RFC 9002 two-packet PTO probing, prioritizing the first unacked gap
+    /// together with the second if available and never resending acknowledged bytes.
+    /// Leaves original `in_flight` tracking and `probe()` behavior untouched; adds no state.
+    pub fn probe_pair(self: *Self) void {
+        self.assert_invariants();
+        if (self.send_ack_base == self.send_sent_high) return;
+
+        const ack_rel: u32 = @intCast(self.send_ack_base - self.send_base);
+        const first = self.next_probe_fragment(ack_rel) orelse unreachable;
+        const first_start_rel: u32 = @intCast(first.start - self.send_base);
+        const first_end_rel: u32 = @intCast(first.end - self.send_base);
+        assert(first_end_rel > first_start_rel);
+        self.retransmit_count += bitset_set_masked(
+            &self.retransmit_bits,
+            &self.acked_bits,
+            first_start_rel,
+            first_end_rel,
+        );
+
+        if (self.next_probe_fragment(first_end_rel)) |second| {
+            const second_start_rel: u32 = @intCast(second.start - self.send_base);
+            const second_end_rel: u32 = @intCast(second.end - self.send_base);
+            assert(second_start_rel >= first_end_rel);
+            assert(second_end_rel > second_start_rel);
+            self.retransmit_count += bitset_set_masked(
+                &self.retransmit_bits,
+                &self.acked_bits,
+                second_start_rel,
+                second_end_rel,
+            );
+        }
+
+        assert(self.pending());
+        self.assert_invariants();
+    }
+
+    fn next_probe_fragment(self: *const Self, from_rel: u32) ?reassembly.Range {
+        const ack_rel: u32 = @intCast(self.send_ack_base - self.send_base);
+        const sent_rel: u32 = @intCast(self.send_sent_high - self.send_base);
+        assert(from_rel >= ack_rel and from_rel <= sent_rel);
+        if (from_rel == sent_rel) return null;
+
+        const start_rel = bitset_find_first_clear(&self.acked_bits, from_rel, sent_rel);
+        if (start_rel == sent_rel) return null;
+        const first_acked_rel = bitset_find_first_set(&self.acked_bits, start_rel, sent_rel) orelse
+            sent_rel;
+        assert(first_acked_rel > start_rel);
+
+        const start = self.send_base + start_rel;
+        const first_acked = self.send_base + first_acked_rel;
+        var oldest_pn: ?u64 = null;
+        var frag_end: u64 = first_acked;
+        var next_in_flight_start: u64 = first_acked;
+        for (self.in_flight[0..self.in_flight_count]) |entry| {
+            const entry_end = entry.offset + entry.len;
+            if (entry.offset <= start and entry_end > start) {
+                if (oldest_pn == null or entry.pn < oldest_pn.?) {
+                    oldest_pn = entry.pn;
+                    frag_end = @min(first_acked, entry_end);
+                }
+            } else if (entry.offset > start and entry.offset < next_in_flight_start) {
+                next_in_flight_start = entry.offset;
+            }
+        }
+        if (oldest_pn == null) frag_end = next_in_flight_start;
+        assert(frag_end > start and frag_end <= first_acked);
+        return .{ .start = start, .end = frag_end };
     }
 
     pub fn recv_offset(self: *const Self) u64 {
@@ -1205,4 +1277,222 @@ test "quic_crypto_stream: differential deterministic property test over >64KiB l
         try std.testing.expect(!env.sender.pending());
         try std.testing.expectEqual(@as(u32, 0), env.sender.in_flight_len());
     }
+}
+
+fn poll_decoded_crypto(
+    stream: *Stream,
+    pn: u64,
+    out: []u8,
+) !?wire_frame.CryptoFrame {
+    assert(out.len <= 2048);
+    const written = (try stream.poll(pn, out)) orelse return null;
+    assert(written > 0 and written <= out.len);
+    const dec = try wire_frame.decode_frame(out[0..written], .initial);
+    try std.testing.expectEqual(written, dec.consumed);
+    return dec.frame.crypto;
+}
+
+test "quic_crypto_stream: probe_pair schedules two distinct old packets and smaller MTU safely" {
+    const alloc = std.testing.allocator;
+    const s = try alloc.create(Stream);
+    defer alloc.destroy(s);
+    s.init();
+
+    var payload: [360]u8 = undefined;
+    for (&payload, 0..) |*b, i| b.* = @truncate(i *% 17 +% 3);
+    try s.write(&payload);
+
+    // Send 3 MTU-bounded packets: pn=0 [0..120), pn=1 [120..240), pn=2 [240..360).
+    // At offset 0..240 (1..2B varint) + len 120 (2B varint) + 1B type = 124..125B wire.
+    var wire_buf: [512]u8 = undefined;
+    const f0 = (try poll_decoded_crypto(s, 0, wire_buf[0..124])).?;
+    const f1 = (try poll_decoded_crypto(s, 1, wire_buf[0..125])).?;
+    const f2 = (try poll_decoded_crypto(s, 2, wire_buf[0..125])).?;
+    try std.testing.expectEqual(@as(u64, 0), f0.offset);
+    try std.testing.expectEqual(@as(usize, 120), f0.data.len);
+    try std.testing.expectEqual(@as(u64, 120), f1.offset);
+    try std.testing.expectEqual(@as(usize, 120), f1.data.len);
+    try std.testing.expectEqual(@as(u64, 240), f2.offset);
+    try std.testing.expectEqual(@as(usize, 120), f2.data.len);
+    try std.testing.expect(!s.pending());
+
+    // Snapshot original in-flight array before probe_pair: must have ZERO side effects on it.
+    const snap_flight_count = s.in_flight_count;
+    const snap_flight = s.in_flight;
+    s.probe_pair();
+    try std.testing.expectEqual(snap_flight_count, s.in_flight_count);
+    try std.testing.expectEqualSlices(
+        InFlight,
+        snap_flight[0..snap_flight_count],
+        s.in_flight[0..s.in_flight_count],
+    );
+    // Idempotent second call before polling.
+    const retx_before = s.retransmit_count;
+    s.probe_pair();
+    try std.testing.expectEqual(retx_before, s.retransmit_count);
+
+    // Two consecutive probe polls emit TWO DISTINCT earliest fragments (pn=0 then pn=1, not pn=2).
+    var wire_a: [512]u8 = undefined;
+    var wire_b: [512]u8 = undefined;
+    const p0 = (try poll_decoded_crypto(s, 3, wire_a[0..124])).?;
+    const p1 = (try poll_decoded_crypto(s, 4, wire_b[0..125])).?;
+    try std.testing.expectEqual(@as(u64, 0), p0.offset);
+    try std.testing.expectEqualSlices(u8, payload[0..120], p0.data);
+    try std.testing.expectEqual(@as(u64, 120), p1.offset);
+    try std.testing.expectEqualSlices(u8, payload[120..240], p1.data);
+    try std.testing.expect(!s.pending());
+
+    // Smaller MTU safety: shrink MTU so each probe fits only 50 payload bytes; tiny buf atomic.
+    s.probe_pair();
+    try std.testing.expect((try s.poll(5, wire_a[0..3])) == null);
+    try std.testing.expect(s.pending());
+    const m0 = (try poll_decoded_crypto(s, 5, wire_a[0..53])).?;
+    const m1 = (try poll_decoded_crypto(s, 6, wire_b[0..53])).?;
+    try std.testing.expectEqual(@as(u64, 0), m0.offset);
+    try std.testing.expectEqual(@as(usize, 50), m0.data.len);
+    try std.testing.expectEqual(@as(u64, 50), m1.offset);
+    try std.testing.expectEqual(@as(usize, 50), m1.data.len);
+    try std.testing.expectEqualSlices(u8, payload[0..50], m0.data);
+    try std.testing.expectEqualSlices(u8, payload[50..100], m1.data);
+    try std.testing.expect(s.pending());
+
+    // Existing probe() behavior remains unchanged (still queues only oldest single fragment).
+    s.init();
+    try s.write(payload[0..240]);
+    _ = (try poll_decoded_crypto(s, 0, wire_buf[0..124])).?;
+    _ = (try poll_decoded_crypto(s, 1, wire_buf[0..125])).?;
+    s.probe();
+    const single = (try poll_decoded_crypto(s, 2, wire_buf[0..512])).?;
+    try std.testing.expectEqual(@as(u64, 0), single.offset);
+    try std.testing.expectEqual(@as(usize, 120), single.data.len);
+    try std.testing.expect(!s.pending());
+}
+
+test "quic_crypto_stream: probe_pair partial ACK, single gap, retransmission, late ACK" {
+    const alloc = std.testing.allocator;
+    const s = try alloc.create(Stream);
+    defer alloc.destroy(s);
+    s.init();
+
+    var payload: [320]u8 = undefined;
+    for (&payload, 0..) |*b, i| b.* = @truncate(i *% 29 +% 11);
+    try s.write(&payload);
+
+    // 4 packets of 80 bytes: pn=0 [0..80), pn=1 [80..160), pn=2 [160..240), pn=3 [240..320).
+    var wire_buf: [512]u8 = undefined;
+    for (0..4) |i| {
+        const cap: usize = if (i == 0) 84 else 85;
+        const f = (try poll_decoded_crypto(s, i, wire_buf[0..cap])).?;
+        try std.testing.expectEqual(@as(u64, i * 80), f.offset);
+        try std.testing.expectEqual(@as(usize, 80), f.data.len);
+    }
+    try std.testing.expect(!s.pending());
+
+    // Partial ACK of pn=1 [80..160): two earliest gaps are [0..80) and [160..240).
+    // Even with a large 512B buffer, ACKed bytes [80..160) are NEVER resent and pn=3 stays idle.
+    s.ack(1);
+    s.probe_pair();
+    var wire_a: [512]u8 = undefined;
+    var wire_b: [512]u8 = undefined;
+    const g0 = (try poll_decoded_crypto(s, 10, &wire_a)).?;
+    const g1 = (try poll_decoded_crypto(s, 11, &wire_b)).?;
+    try std.testing.expectEqual(@as(u64, 0), g0.offset);
+    try std.testing.expectEqualSlices(u8, payload[0..80], g0.data);
+    try std.testing.expectEqual(@as(u64, 160), g1.offset);
+    try std.testing.expectEqualSlices(u8, payload[160..240], g1.data);
+    try std.testing.expect(!s.pending());
+
+    // Late ACK arriving AFTER probe_pair() and BEFORE poll() must suppress ACKed bytes.
+    s.probe_pair();
+    s.ack(0); // Advances send_ack_base past [0..160)!
+    const after_late = (try poll_decoded_crypto(s, 12, &wire_buf)).?;
+    try std.testing.expectEqual(@as(u64, 160), after_late.offset);
+    try std.testing.expectEqualSlices(u8, payload[160..240], after_late.data);
+    try std.testing.expect(!s.pending());
+
+    // Single remaining gap: ACK pn=3 [240..320), leaving ONLY [160..240) unacked.
+    s.ack(3);
+    s.probe_pair();
+    const only_gap = (try poll_decoded_crypto(s, 13, &wire_buf)).?;
+    try std.testing.expectEqual(@as(u64, 160), only_gap.offset);
+    try std.testing.expectEqualSlices(u8, payload[160..240], only_gap.data);
+    try std.testing.expect(!s.pending());
+
+    // All ACKed -> probe_pair is a clean no-op.
+    s.ack(2);
+    s.probe_pair();
+    try std.testing.expect(!s.pending());
+
+    // Retransmission + lost interaction: lost(pn=20) removes [0..100) from in_flight while
+    // pn=21 [100..200) and pn=22 [200..300) stay in flight; probe_pair adds ONLY [100..200).
+    s.init();
+    try s.write(payload[0..300]);
+    _ = (try poll_decoded_crypto(s, 20, wire_buf[0..104])).?;
+    _ = (try poll_decoded_crypto(s, 21, wire_buf[0..105])).?;
+    _ = (try poll_decoded_crypto(s, 22, wire_buf[0..105])).?;
+    s.lost(20);
+    s.probe_pair();
+    try std.testing.expectEqual(@as(u32, 200), s.retransmit_count);
+    const r0 = (try poll_decoded_crypto(s, 23, wire_buf[0..104])).?;
+    const r1 = (try poll_decoded_crypto(s, 24, wire_buf[0..105])).?;
+    try std.testing.expectEqual(@as(u64, 0), r0.offset);
+    try std.testing.expectEqual(@as(u64, 100), r1.offset);
+    try std.testing.expect(!s.pending());
+
+    // Retransmitted pn=23 (newer pn) + pn=21 (older pn): probe_pair still prioritizes [0..100)
+    // followed by [100..200), leaving pn=22 [200..300) unqueued.
+    s.probe_pair();
+    try std.testing.expectEqual(@as(u32, 200), s.retransmit_count);
+}
+
+test "quic_crypto_stream: probe_pair splits single partially-ACKed packet & real NU7 payload" {
+    const reference = @import("reference.zig");
+    const alloc = std.testing.allocator;
+    const zref = try std.fs.cwd().readFileAlloc(alloc, "fixtures/nu7.zref", reference.file_size);
+    defer alloc.free(zref);
+    var ref_reader = try reference.Reader.init(zref);
+    const rec = try ref_reader.next();
+    try std.testing.expect(rec.bytes.len >= 300);
+
+    const sender = try alloc.create(Stream);
+    defer alloc.destroy(sender);
+    const receiver = try alloc.create(Stream);
+    defer alloc.destroy(receiver);
+    sender.init();
+    receiver.init();
+
+    // Advance send_base > 0 first so compaction / non-zero base offset arithmetic is exercised.
+    var wire_buf: [512]u8 = undefined;
+    try sender.write(rec.bytes[0..64]);
+    const pre = (try poll_decoded_crypto(sender, 0, &wire_buf)).?;
+    try receiver.push(pre.offset, pre.data);
+    receiver.consume(64);
+    sender.ack(0);
+    try std.testing.expectEqual(@as(u64, 64), sender.send_acked());
+
+    // Stage 300 real NU7 block bytes at offset 64..364.
+    const body = rec.bytes[0..300];
+    try sender.write(body);
+    // Send pn=1 covering ALL [64..364), then ACK middle [164..264) as a smaller retransmit.
+    const big = (try poll_decoded_crypto(sender, 1, &wire_buf)).?;
+    try std.testing.expectEqual(@as(u64, 64), big.offset);
+    try std.testing.expectEqual(@as(usize, 300), big.data.len);
+    sender.mark_range_acked(164, 100);
+    try receiver.push(164, body[100..200]);
+
+    // probe_pair splits single in-flight pn=1 around the ACKed middle into two distinct gaps.
+    sender.probe_pair();
+    var wire_l: [512]u8 = undefined;
+    var wire_r: [512]u8 = undefined;
+    const left = (try poll_decoded_crypto(sender, 2, &wire_l)).?;
+    const right = (try poll_decoded_crypto(sender, 3, &wire_r)).?;
+    try std.testing.expectEqual(@as(u64, 64), left.offset);
+    try std.testing.expectEqualSlices(u8, body[0..100], left.data);
+    try std.testing.expectEqual(@as(u64, 264), right.offset);
+    try std.testing.expectEqualSlices(u8, body[200..300], right.data);
+    try std.testing.expect(!sender.pending());
+
+    try receiver.push(left.offset, left.data);
+    try receiver.push(right.offset, right.data);
+    try std.testing.expectEqualSlices(u8, body, receiver.readable());
 }

@@ -64,7 +64,7 @@ pub const Connection = struct {
     pub fn step(self: *Connection) !void {
         const t = &self.client.transport;
         const now = self.now_us();
-        if (now - self.last_received > 15 * std.time.us_per_s) return error.IdleTimeout;
+        if (now > t.idle_deadline(self.last_received)) return error.IdleTimeout;
         try t.tick(now);
         try self.flush();
         var fds = [_]posix.pollfd{.{ .fd = self.fd, .events = posix.POLL.IN, .revents = 0 }};

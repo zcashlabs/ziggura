@@ -761,6 +761,9 @@ fn swarm(args: *std.process.ArgIterator) !void {
     try print("Reconnects {d} resumed blocks {d} faulty peers {d} expired {d}\n", .{
         s.reconnects, s.resumed_blocks, s.faulty_isolated, s.stalled_expired,
     });
+    try print("Hub clean closes {d} late closes {d} expired slots {d}\n", .{
+        s.hub_clean_closes, s.late_closes, s.hub_expired,
+    });
     try print("Packets {d} dropped {d} duplicates {d} corrupt {d} reordered {d}\nDigest {x}\n", .{
         s.packets, s.dropped, s.duplicated, s.corrupted, s.reordered, s.digest,
     });

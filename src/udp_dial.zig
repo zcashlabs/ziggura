@@ -49,7 +49,7 @@ pub const max_seeds: u16 = peer_book.default_capacity;
 
 /// Handshake, idle, and keepalive bounds in microseconds (aligned with `src/udp_hub.zig`).
 pub const handshake_timeout_us: u64 = 10 * std.time.us_per_s;
-pub const idle_timeout_us: u64 = 15 * std.time.us_per_s;
+pub const idle_timeout_us: u64 = @import("quic_transport.zig").idle_timeout_us;
 pub const keepalive_interval_us: u64 = 5 * std.time.us_per_s;
 
 comptime {
@@ -241,7 +241,9 @@ pub fn Core(comptime Host: type) type {
                 const t_ms = book.next_dial_at_ms() orelse return null;
                 return t_ms *| std.time.us_per_ms;
             }
-            var earliest = self.last_received_us +| idle_timeout_us;
+            const cli = &self.client;
+            const t = &cli.transport;
+            var earliest = t.idle_deadline(self.last_received_us);
             if (self.stage == .handshaking) {
                 earliest = @min(earliest, self.started_us +| handshake_timeout_us);
             } else {
@@ -252,8 +254,6 @@ pub fn Core(comptime Host: type) type {
                     earliest = @min(earliest, w_ms *| std.time.us_per_ms);
                 }
             }
-            const cli = &self.client;
-            const t = &cli.transport;
             if (t.recovery.next_timer()) |tm| earliest = @min(earliest, tm.deadline_us);
             assert(self.active_peer_port != 0);
             return earliest;
@@ -614,7 +614,9 @@ pub fn Core(comptime Host: type) type {
                 if (now_us -| self.started_us > handshake_timeout_us) return true;
             }
             assert(idle_timeout_us > handshake_timeout_us);
-            return now_us -| self.last_received_us > idle_timeout_us;
+            const cli = &self.client;
+            const t = &cli.transport;
+            return now_us > t.idle_deadline(self.last_received_us);
         }
 
         fn is_host_fatal(self: *const Self, err: anyerror) bool {

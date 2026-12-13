@@ -71,7 +71,6 @@ const max_steps_per_case: u32 = 60_000;
 const max_sim_us: u64 = 180 * std.time.us_per_s;
 const max_burst_send: u32 = 16;
 const client_hs_timeout_us: u64 = 12 * std.time.us_per_s;
-const client_idle_timeout_us: u64 = 18 * std.time.us_per_s;
 const queue_cap: u32 = 256;
 const archive_cap: u32 = 32;
 const max_datagram: u32 = net_mod.max_datagram;
@@ -81,7 +80,6 @@ comptime {
     assert(honest_peers == 2);
     assert(client_pool_count == 3);
     assert(client_hs_timeout_us > hub_mod.handshake_timeout_us);
-    assert(client_idle_timeout_us > hub_mod.idle_timeout_us);
     assert(queue_cap >= 128 and archive_cap >= 16);
 }
 
@@ -117,6 +115,7 @@ pub const SwarmReport = struct {
     stalled_expired: u64 = 0,
     hub_accepted: u64 = 0,
     hub_clean_closes: u64 = 0,
+    late_closes: u64 = 0,
     hub_peer_errors: u64 = 0,
     hub_expired: u64 = 0,
     hub_rejected_full: u64 = 0,
@@ -206,6 +205,7 @@ const HonestPeer = struct {
     did_planned_reconnect: bool = false,
     conn_start_us: u64 = 0,
     last_rx_us: u64 = 0,
+    expired_before: ?u64 = null,
     budget: Budget = .{},
     mid_height: u32 = 0,
 
@@ -528,6 +528,7 @@ const CaseCtx = struct {
     faulty_isolated: bool = false,
     stalled_admitted: bool = false,
     stalled_expired: bool = false,
+    late_closes: u32 = 0,
     rng: Random,
     prng: std.Random.DefaultPrng,
 
@@ -734,6 +735,7 @@ pub const Swarm = struct {
         defer ce.clear();
         try cli.init(self.client_memories[idx], &p.id, a.server_id.node_id, &ce);
         p.port = ctx.alloc_port();
+        p.expired_before = null;
         p.active = true;
         p.conn_start_us = ctx.now_us;
         p.last_rx_us = ctx.now_us;
@@ -816,6 +818,7 @@ pub const Swarm = struct {
         assert(ctx.target_height > ctx.initial_height);
         var step: u32 = 0;
         while (step < max_steps_per_case and ctx.now_us <= max_sim_us) : (step += 1) {
+            self.observe_expiry(ctx.now_us);
             try self.step_honest_peers(ctx, trace);
             try self.maybe_mine_live_block(ctx, trace);
             try self.step_disruptor(ctx, trace);
@@ -836,6 +839,26 @@ pub const Swarm = struct {
         if (!ctx.faulty_isolated) return error.FaultNotIsolated;
         if (!ctx.stalled_admitted) return error.StalledNotExpired;
         return error.SyncTimeout;
+    }
+
+    // A final packet can outlive its sender's connection. Before any hub operation
+    // this turn, record which specific serving ports have crossed the idle deadline.
+    fn observe_expiry(self: *Swarm, now: u64) void {
+        const a = self.arena;
+        const hub = self.hub;
+        assert(hub.count() <= TrialHub.max_peers);
+        for (&hub.slots) |*slot| {
+            if (slot.stage != .serving) continue;
+            const server = &slot.server;
+            const t = &server.transport;
+            if (now <= t.idle_deadline(slot.last_received_us)) continue;
+            for (&a.peers) |*p| {
+                if (!p.active or p.port != slot.port) continue;
+                assert(p.expired_before == null);
+                p.expired_before = hub.stats().expired;
+            }
+        }
+        assert(a.peers.len == honest_peers);
     }
 
     fn step_honest_peers(self: *Swarm, ctx: *CaseCtx, trace: *c.Blake) Error!void {
@@ -869,7 +892,7 @@ pub const Swarm = struct {
             if (ctx.now_us -| p.conn_start_us > client_hs_timeout_us) return error.HandshakeTimeout;
             return;
         }
-        if (ctx.now_us -| p.last_rx_us > client_idle_timeout_us) return error.IdleTimeout;
+        if (ctx.now_us > t.idle_deadline(p.last_rx_us)) return error.IdleTimeout;
         if (!p.link_ready) {
             try init_honest_link(p, &a.server_id.node_id, ctx.target_height, &ctx.rng, now_ms);
         }
@@ -973,9 +996,19 @@ pub const Swarm = struct {
         const lnk = &p.link;
         assert(lnk.complete());
         assert(t.confirmed and t.close_code == null);
-        // Deliver clean authenticated QUIC application close(0) so hub releases the slot cleanly.
+        const hub = self.hub;
+        const before = hub.stats().clean_closes;
         const close_pkt = try t.close(&a.outbox, 0);
-        try self.hub.receive(&src.host, p.port, close_pkt, ctx.now_us, ctx.prng.random());
+        try hub.receive(&src.host, p.port, close_pkt, ctx.now_us, ctx.prng.random());
+        if (self.hub_has_port(p.port)) return error.FailedConvergence;
+        if (p.expired_before) |expired| {
+            if (hub.stats().expired <= expired) return error.FailedConvergence;
+            if (hub.stats().clean_closes != before) return error.FailedConvergence;
+            ctx.late_closes += 1;
+            trace.update("close_after_expiry");
+        } else if (hub.stats().clean_closes != before + 1) {
+            return error.FailedConvergence;
+        }
         cli.clear();
         p.active = false;
         p.reset_link();
@@ -1331,7 +1364,14 @@ pub const Swarm = struct {
         // No more ingress. A stream can have many pending probe deadlines.
         // Jump directly beyond the longest idle timeout so the hub expires all slots on this turn.
         if (self.hub.count() > 0) {
-            ctx.now_us += hub_mod.idle_timeout_us + 2_000;
+            var latest = ctx.now_us + hub_mod.idle_timeout_us;
+            for (&self.hub.slots) |*slot| {
+                if (slot.stage != .serving) continue;
+                const srv = &slot.server;
+                const t = &srv.transport;
+                latest = @max(latest, t.idle_deadline(slot.last_received_us));
+            }
+            ctx.now_us = latest +| 2_000;
             _ = try self.hub.next(&src.host, &a.outbox, ctx.now_us);
         }
         if (!ctx.stalled_expired and
@@ -1377,6 +1417,7 @@ pub const Swarm = struct {
         report.stalled_expired += 1;
         report.hub_accepted += hs.accepted;
         report.hub_clean_closes += hs.clean_closes;
+        report.late_closes += ctx.late_closes;
         report.hub_peer_errors += hs.peer_errors;
         report.hub_expired += hs.expired;
         report.hub_rejected_full += hs.rejected_full;
@@ -1391,7 +1432,8 @@ pub const Swarm = struct {
         report.reordered += ns.reordered;
         report.old_injected += ns.old_injected;
         assert(hs.peer_errors >= 1 and hs.expired >= 1);
-        assert(hs.clean_closes >= honest_peers);
+        assert(hs.clean_closes + ctx.late_closes >= honest_peers);
+        assert(hs.expired >= 1 + ctx.late_closes);
     }
 
     fn is_known_port(self: *const Swarm, port: u16) bool {
@@ -1702,6 +1744,25 @@ test "swarm: fragmented handshake under loss recovers after a planned restart" {
     try testing.expectEqual(@as(u64, 1), first.stalled_expired);
     try testing.expect(first.dropped > 0 and first.corrupted > 0);
     try testing.expectEqualDeep(first, try runner.run(48220, 1));
+}
+
+test "swarm: both honest clients finish after fragmented Initial and delayed ACK loss" {
+    var runner = try Swarm.init(testing.allocator);
+    defer runner.deinit();
+    const seeds = [_]u64{
+        6790,  14463, 19672, 22492, 24826, 25648, 26854, 28480,
+        35776, 43528, 45082, 58120, 61840, 80698, 87418, 100036,
+    };
+    for (seeds) |seed| {
+        const r = try runner.run(seed, 1);
+        try testing.expectEqual(2, r.peers_synced);
+        try testing.expectEqual(1, r.faulty_isolated);
+        try testing.expectEqual(1, r.stalled_expired);
+        try testing.expect(r.dropped > 0);
+        try testing.expect(r.hub_clean_closes + r.late_closes >= 2);
+        try testing.expect(r.hub_expired >= r.late_closes + 1);
+        try testing.expect(runner.last_failure == null);
+    }
 }
 
 test "swarm: regression seeds 1018 and 586 isolate malformed peer under loss_heavy" {

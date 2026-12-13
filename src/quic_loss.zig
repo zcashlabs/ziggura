@@ -284,7 +284,6 @@ const RecvState = struct {
 
     fn build_ack(
         self: *const RecvState,
-        space: PacketSpace,
         now_us: u64,
         ack_delay_exponent: u8,
     ) ?AckFrame {
@@ -293,11 +292,11 @@ const RecvState = struct {
         if (self.len == 0) return null;
 
         const first = self.ranges[0];
-        const delay_us: u64 = if (space == .application and now_us >= self.largest_recv_time_us)
-            now_us - self.largest_recv_time_us
-        else
-            0;
-        const encoded_delay: u64 = delay_us >> @intCast(ack_delay_exponent);
+        // RFC 9000 section 13.2.5. Even an immediate Initial or Handshake ACK
+        // can be repeated on a much later PTO for the same largest packet.
+        const delay_us = now_us -| self.largest_recv_time_us;
+        const scaled = delay_us >> @intCast(ack_delay_exponent);
+        const encoded_delay = @min(scaled, max_packet_number);
         var ack = AckFrame{
             .largest_acknowledged = first.end,
             .ack_delay = encoded_delay,
@@ -570,7 +569,6 @@ pub const Recovery = struct {
         if (now_us < self.last_time_us) return error.TimeWentBackwards;
         assert(self.config.local_ack_delay_exponent <= max_ack_delay_exponent);
         const maybe_ack = sp.recv.build_ack(
-            space,
             now_us,
             self.config.local_ack_delay_exponent,
         );
@@ -634,7 +632,7 @@ pub const Recovery = struct {
         var rtt_updated = false;
         if (acked_info.largest_sent_time_us) |sent_time_us| {
             if (acked_info.includes_ack_eliciting and now_us >= sent_time_us) {
-                self.update_rtt(space, now_us - sent_time_us, ack.ack_delay, now_us);
+                self.update_rtt(now_us - sent_time_us, ack.ack_delay, now_us);
                 rtt_updated = true;
             }
         }
@@ -800,7 +798,6 @@ pub const Recovery = struct {
 
     fn update_rtt(
         self: *Recovery,
-        space: PacketSpace,
         latest_rtt_us: u64,
         encoded_ack_delay: u64,
         now_us: u64,
@@ -818,19 +815,22 @@ pub const Recovery = struct {
         }
         self.rtt.min_rtt_us = @min(self.rtt.min_rtt_us, latest_rtt_us);
 
-        var ack_delay_us: u64 = 0;
-        if (space == .application) {
-            const shift: u6 = @intCast(self.config.peer_ack_delay_exponent);
-            const scaled_delay = encoded_ack_delay *| (@as(u64, 1) << shift);
-            ack_delay_us = if (self.handshake_confirmed)
-                @min(scaled_delay, self.config.peer_max_ack_delay_us)
-            else
-                scaled_delay;
+        // RFC 9002 section 5.3. Never subtract through min_rtt. Before
+        // confirmation a repeated ACK may be much older than max_ack_delay.
+        const shift: u6 = @intCast(self.config.peer_ack_delay_exponent);
+        const scaled = encoded_ack_delay *| (@as(u64, 1) << shift);
+        const delay = if (self.handshake_confirmed)
+            @min(scaled, self.config.peer_max_ack_delay_us)
+        else
+            scaled;
+        const fits = delay <= latest_rtt_us - self.rtt.min_rtt_us;
+        // Keep fresh low samples even when the measured RTT sets a new minimum.
+        // An old, repeated handshake ACK must not inflate the next probe timer.
+        if (!fits and !self.handshake_confirmed and delay > self.config.peer_max_ack_delay_us) {
+            return;
         }
-        var adjusted_rtt = latest_rtt_us;
-        if (latest_rtt_us >= self.rtt.min_rtt_us +| ack_delay_us) {
-            adjusted_rtt = latest_rtt_us - ack_delay_us;
-        }
+        const adjusted_rtt = if (fits) latest_rtt_us - delay else latest_rtt_us;
+        assert(adjusted_rtt >= self.rtt.min_rtt_us);
         const diff = if (self.rtt.smoothed_rtt_us >= adjusted_rtt)
             self.rtt.smoothed_rtt_us - adjusted_rtt
         else
@@ -1787,4 +1787,44 @@ test "one-way traffic can send thousands of pure ACKs without exhausting its que
     const result = try rec.on_ack_received(.application, &ack, 4096, &.{}, &.{});
     try std.testing.expectEqual(0, result.acked_count);
     try std.testing.expectEqual(0, result.lost_count);
+}
+
+test "repeated Initial and Handshake ACKs encode elapsed time without arming new ACKs" {
+    const expect = std.testing.expect;
+    const eq = std.testing.expectEqual;
+    for ([_]PacketSpace{ .initial, .handshake }) |space| {
+        var rec = try Recovery.init(.{});
+        _ = try rec.on_packet_received(space, 11, 1_000, true);
+        try expect(rec.need_ack(space));
+        const first = (try rec.build_ack_frame(space, 1_000)).?;
+        try eq(@as(u64, 0), first.ack_delay);
+        try rec.on_ack_sent(space);
+        const repeated = (try rec.build_ack_frame(space, 801_000)).?;
+        try eq(@as(u64, 100_000), repeated.ack_delay);
+        try eq(first.largest_acknowledged, repeated.largest_acknowledged);
+        try expect(!rec.need_ack(space));
+        _ = try rec.on_packet_received(space, 10, 801_001, true);
+        const reordered = (try rec.build_ack_frame(space, 801_008)).?;
+        try eq(@as(u64, 100_001), reordered.ack_delay);
+        try eq(@as(u64, 1), reordered.first_ack_range);
+    }
+}
+
+test "probe RTT keeps a raw first sample and allows uncapped handshake delays above the floor" {
+    const eq = std.testing.expectEqual;
+    var rec = try Recovery.init(.{});
+    rec.update_rtt(50_000, 1_000, 50_000);
+    try eq(@as(u64, 50_000), rec.rtt.min_rtt_us);
+    try eq(@as(u64, 50_000), rec.rtt.smoothed_rtt_us);
+    rec.update_rtt(850_000, 100_000, 1_000_000);
+    try eq(@as(u64, 50_000), rec.rtt.smoothed_rtt_us);
+    try eq(@as(u64, 18_750), rec.rtt.rttvar_us);
+    // 800 ms of delay cannot fit a 840 ms sample with a 50 ms path minimum.
+    rec.update_rtt(840_000, 100_000, 1_900_000);
+    try eq(@as(u64, 50_000), rec.rtt.smoothed_rtt_us);
+    try eq(@as(u64, 18_750), rec.rtt.rttvar_us);
+    // A genuinely faster sample updates the floor even with a small encoded delay.
+    rec.update_rtt(42_000, 1, 2_000_000);
+    try eq(@as(u64, 42_000), rec.rtt.min_rtt_us);
+    try eq(@as(u64, 49_000), rec.rtt.smoothed_rtt_us);
 }

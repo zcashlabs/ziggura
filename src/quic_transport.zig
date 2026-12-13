@@ -30,6 +30,25 @@ const stream_bytes = 2 * 1024 * 1024;
 const ranges = 256;
 const in_flight = max_sent * 2;
 pub const max_coalesced = 64;
+pub const idle_timeout_us: u64 = 15 * std.time.us_per_s;
+
+// RFC 9000 section 10.1 starts a fresh interval on receipt and on the first
+// ack-eliciting send after receipt. A train of retransmissions cannot keep a
+// dead connection alive. Capture the PTO floor at the start of each interval.
+const Idle = struct {
+    period: u64 = idle_timeout_us,
+    expires: ?u64 = null,
+    allow_send: bool = true,
+
+    fn restart(self: *Idle, now: u64, pto: u64, received: bool) void {
+        assert(self.period > 0 and self.period <= idle_timeout_us);
+        assert(pto > 0);
+        if (!received and !self.allow_send) return;
+        self.allow_send = received;
+        self.expires = now +| @max(self.period, pto *| 3);
+        assert(self.expires.? >= now);
+    }
+};
 
 pub const Memory = struct {
     slots: [max_streams]streams.StreamSlot,
@@ -56,6 +75,7 @@ pub const Memory = struct {
 pub fn local_params(path: *const packet.Path) Error!params.TransportParameters {
     const original = if (path.role == .server) path.original.slice() else null;
     var p = try params.zakura_default(path.role, &path.source, original, max_streams / 2);
+    p.max_idle_timeout_ms = idle_timeout_us / std.time.us_per_ms;
     // Flow-control credit may never exceed the space reserved for the peer.
     p.initial_max_stream_data_bidi_local = stream_bytes;
     p.initial_max_stream_data_bidi_remote = stream_bytes;
@@ -88,6 +108,7 @@ pub const Transport = struct {
     mux: streams.StreamMux,
     memory: *Memory,
     stats: Stats,
+    idle: Idle,
     acked: [max_sent]loss.PacketEvent,
     lost: [max_sent]loss.PacketEvent,
     plain: [packet.max_datagram]u8,
@@ -102,6 +123,7 @@ pub const Transport = struct {
 
     pub fn init(self: *Transport, path: packet.Path, memory: *Memory) Error!void {
         self.path = path;
+        self.idle = .{};
         self.memory = memory;
         self.recovery = try loss.Recovery.init(.{ .is_client = path.role == .client });
         for (&self.flights) |*buffer| buffer.init();
@@ -129,6 +151,12 @@ pub const Transport = struct {
         assert(!self.path.ready(.application));
     }
 
+    pub fn idle_deadline(self: *const Transport, since: u64) u64 {
+        assert(self.idle.period > 0);
+        assert(self.idle.period <= idle_timeout_us);
+        return self.idle.expires orelse since +| self.idle.period;
+    }
+
     pub fn flight(self: *Transport, space: Space) *crypto.Stream {
         comptime assert(spaces.len == 3);
         assert(@intFromEnum(space) < self.flights.len);
@@ -146,6 +174,8 @@ pub const Transport = struct {
         });
         const local = try local_params(&self.path);
         const n = try params.negotiate(&local, self.path.role, &remote, peer);
+        assert(n.effective_idle_timeout_ms > 0);
+        self.idle.period = n.effective_idle_timeout_ms * std.time.us_per_ms;
         try self.recovery.set_peer_ack_params(
             n.peer_max_ack_delay_ms * 1000,
             @intCast(n.peer_ack_delay_exponent),
@@ -240,6 +270,7 @@ pub const Transport = struct {
             assert(decoded.consumed > 0);
             body = body[decoded.consumed..];
         }
+        self.idle.restart(now, self.recovery.pto_duration_us(space), true);
         return space;
     }
 
@@ -314,18 +345,30 @@ pub const Transport = struct {
         const r = try self.recovery.on_timeout(now, &self.lost);
         self.lose(r.space, r.lost_count);
         if (r.kind == .pto_probe) {
-            // Probe both handshake spaces when their keys are available. An
-            // endpoint lacking keys for the next space can still make progress.
-            const other: Space = if (r.space == .initial) .handshake else .initial;
-            const both = r.space != .application and self.path.ready(other) and
-                self.path.ready(r.space);
-            if (both) self.probe[@intFromEnum(other)] = 1;
-            const space = if (self.path.ready(r.space)) r.space else other;
-            if (!self.path.ready(space)) return;
-            self.probe[@intFromEnum(space)] = if (both) 1 else r.probe_packets;
+            self.schedule_probes(r.space, r.probe_packets);
         }
         assert(r.lost_count <= max_sent);
         assert(r.probe_packets <= 2);
+    }
+
+    fn schedule_probes(self: *Transport, due: Space, count: u8) void {
+        assert(count > 0 and count <= 2);
+        // RFC 9002 section 6.2.4 requires a probe in the expiring number space.
+        // Our hybrid ServerHello needs two datagrams. Until both arrive, a client
+        // cannot process any Handshake packet, even when the server has its keys.
+        const other: Space = if (due == .initial) .handshake else .initial;
+        const space = if (self.path.ready(due)) due else other;
+        if (!self.path.ready(space)) return;
+        const index = @intFromEnum(space);
+        self.probe[index] = count;
+        if (count < 2 or space == .application or space == other) return;
+        if (!self.path.ready(other)) return;
+        self.probe[@intFromEnum(other)] = 0;
+        if (space == .initial and self.flight(.initial).send_unacked() != 0) return;
+        if (self.flight(other).send_unacked() == 0) return;
+        self.probe[index] -= 1;
+        self.probe[@intFromEnum(other)] = 1;
+        assert(self.probe[index] == 1);
     }
 
     pub fn close(self: *Transport, out: *[mtu]u8, code: u64) Error![]const u8 {
@@ -348,6 +391,11 @@ pub const Transport = struct {
         if (self.close_code != null) return error.ConnectionClosed;
         for (spaces) |space| {
             if (!self.path.ready(space)) continue;
+            // The hybrid ServerHello needs two Initial packets. Sending the certificate
+            // chain before both arrive can exhaust the flight with undecryptable packets.
+            // A valid client Handshake also proves receipt and discards our Initial keys.
+            if (space == .handshake and self.path.role == .server and
+                self.path.ready(.initial) and self.flight(.initial).send_unacked() > 0) continue;
             const can_send = self.probe[@intFromEnum(space)] != 0 or self.recovery.can_send(mtu);
             const data = can_send and self.pending(space) and self.recovery.room(space);
             const ack_pending = self.recovery.need_ack(space);
@@ -372,7 +420,10 @@ pub const Transport = struct {
                 .in_flight = extra != 0 or space == .initial,
             });
             if (used != 0) try self.recovery.on_ack_sent(space);
-            if (extra != 0) self.probe[@intFromEnum(space)] -|= 1;
+            if (extra != 0) {
+                self.idle.restart(now, self.recovery.pto_duration_us(space), false);
+                self.probe[@intFromEnum(space)] -|= 1;
+            }
             if (space == .handshake and self.path.role == .client and self.path.ready(.initial)) {
                 try self.discard(.initial);
             }
@@ -406,7 +457,16 @@ pub const Transport = struct {
         const probing = self.probe[@intFromEnum(space)] != 0;
         if (probing) {
             self.stats.probes +|= 1;
-            if (!self.flight(space).pending()) self.flight(space).probe();
+            const stream = self.flight(space);
+            if (!stream.pending()) {
+                // In the same number space, cover two gaps before repeating the
+                // oldest one. ACK tracking remains attached to both original packets.
+                if (self.probe[@intFromEnum(space)] == 2) {
+                    stream.probe_pair();
+                } else {
+                    stream.probe();
+                }
+            }
             if (space == .application) {
                 if (self.done_packet != null) self.send_done = true;
                 if (!self.send_done) self.mux.probe();
@@ -605,4 +665,78 @@ test "a probe recovers a dropped standalone Initial ACK without an ACK loop" {
     try testing.expectEqual(Space.initial, try client.read(&input, 10));
     try testing.expect(try client.send(&out, 11) == null);
     try testing.expect(try server.send(&out, 12) == null);
+}
+
+test "a lost hybrid ServerHello needs both Initial fragments before Handshake data" {
+    const alloc = testing.allocator;
+    const client = try alloc.create(Transport);
+    defer alloc.destroy(client);
+    const server = try alloc.create(Transport);
+    defer alloc.destroy(server);
+    const ca = try alloc.create(Memory);
+    defer alloc.destroy(ca);
+    const sa = try alloc.create(Memory);
+    defer alloc.destroy(sa);
+    try client.init(try packet.Path.connect(@splat(1), @splat(2)), ca);
+    defer client.clear();
+    var out: [mtu]u8 = undefined;
+    try client.flight(.initial).write("hello");
+    const initial = (try client.send(&out, 1)).?;
+    const header = try wire.parse_long_header(initial);
+    try server.init(try packet.Path.accept(@splat(3), &header), sa);
+    defer server.clear();
+    var input = out[0..initial.len];
+    try testing.expectEqual(Space.initial, try server.read(&input, 2));
+    server.path.install(.handshake, .{ .client = @splat(0xc3), .server = @splat(0xc4) });
+    var hello: [1658]u8 = undefined;
+    for (&hello, 0..) |*b, i| b.* = @truncate(i);
+    try server.flight(.initial).write(&hello);
+    try server.flight(.handshake).write("certificate");
+    // Drop both Initial packets. Handshake data still waits for the peer to have keys.
+    for (3..5) |now| _ = (try server.send(&out, now)).?;
+    try testing.expect(try server.send(&out, 5) == null);
+    try testing.expectEqual(0, server.flight(.handshake).send_sent_high);
+    const timer = server.recovery.loss_timer().?;
+    try testing.expectEqual(Space.initial, timer.space);
+    try server.tick(timer.deadline_us);
+    try testing.expectEqualSlices(u8, &.{ 2, 0, 0 }, &server.probe);
+    for (0..2) |i| {
+        const part = (try server.send(&out, timer.deadline_us + i)).?;
+        input = out[0..part.len];
+        const got = try client.read(&input, timer.deadline_us + 10 + i);
+        try testing.expectEqual(Space.initial, got);
+    }
+    try testing.expectEqualSlices(u8, &hello, client.flight(.initial).readable());
+    try testing.expect(try server.send(&out, timer.deadline_us + 12) == null);
+    const ack = (try client.send(&out, timer.deadline_us + 14)).?;
+    input = out[0..ack.len];
+    try testing.expectEqual(Space.initial, try server.read(&input, timer.deadline_us + 20));
+    try testing.expectEqual(0, server.flight(.initial).send_unacked());
+    client.path.install(.handshake, .{ .client = @splat(0xc3), .server = @splat(0xc4) });
+    const cert = (try server.send(&out, timer.deadline_us + 21)).?;
+    input = out[0..cert.len];
+    const received = try client.read(&input, timer.deadline_us + 22);
+    try testing.expectEqual(Space.handshake, received);
+    try testing.expectEqualSlices(u8, "certificate", client.flight(.handshake).readable());
+    const next = server.recovery.loss_timer().?;
+    try testing.expectEqual(Space.handshake, next.space);
+    try server.tick(next.deadline_us);
+    try testing.expectEqualSlices(u8, &.{ 0, 2, 0 }, &server.probe);
+}
+
+test "idle clock restarts once on send and captures the PTO floor at that instant" {
+    var timer = Idle{ .period = 15_000_000 };
+    timer.restart(1_000, 10_000, true);
+    try testing.expectEqual(15_001_000, timer.expires.?);
+    timer.restart(4_000, 7_000_000, false);
+    try testing.expectEqual(21_004_000, timer.expires.?);
+    // A blackholed peer cannot keep extending the timer by making us probe.
+    timer.restart(19_000_000, 14_000_000, false);
+    try testing.expectEqual(21_004_000, timer.expires.?);
+    timer.restart(20_000_000, 100_000, true);
+    try testing.expectEqual(35_000_000, timer.expires.?);
+    timer.restart(20_050_000, 100_000, false);
+    try testing.expectEqual(35_050_000, timer.expires.?);
+    timer.restart(std.math.maxInt(u64) - 7, std.math.maxInt(u64), true);
+    try testing.expectEqual(std.math.maxInt(u64), timer.expires.?);
 }

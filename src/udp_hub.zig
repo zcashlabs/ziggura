@@ -48,7 +48,7 @@ pub const max_peers_cap: u32 = 4;
 
 /// Handshake and idle timeout bounds in microseconds (matching `src/udp_serve.zig`).
 pub const handshake_timeout_us: u64 = 10 * std.time.us_per_s;
-pub const idle_timeout_us: u64 = 15 * std.time.us_per_s;
+pub const idle_timeout_us: u64 = @import("quic_transport.zig").idle_timeout_us;
 
 comptime {
     assert(memory_budget_bytes == 384 * 1024 * 1024);
@@ -218,12 +218,12 @@ pub fn Core(comptime Host: type) type {
             var earliest: ?u64 = null;
             for (&self.slots) |*slot| {
                 if (slot.stage == .empty) continue;
-                var d = slot.last_received_us +| idle_timeout_us;
+                const srv = &slot.server;
+                const t = &srv.transport;
+                var d = t.idle_deadline(slot.last_received_us);
                 if (slot.stage == .handshaking) {
                     d = @min(d, slot.started_us +| handshake_timeout_us);
                 }
-                const srv = &slot.server;
-                const t = &srv.transport;
                 if (t.recovery.next_timer()) |tm| {
                     d = @min(d, tm.deadline_us);
                 }
@@ -610,7 +610,9 @@ pub fn Core(comptime Host: type) type {
                 if (now_us -| slot.started_us > handshake_timeout_us) return true;
             }
             assert(idle_timeout_us >= handshake_timeout_us);
-            return now_us -| slot.last_received_us > idle_timeout_us;
+            const srv = &slot.server;
+            const t = &srv.transport;
+            return now_us > t.idle_deadline(slot.last_received_us);
         }
 
         fn capture_tip_stamp(host: *const Host) TipStamp {
