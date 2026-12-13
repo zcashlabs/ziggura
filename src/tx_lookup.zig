@@ -20,8 +20,9 @@
 //!
 //! Provenance and licensing:
 //! - Zcash transaction ID (`txid`) and authorizing data commitment (`auth`) semantics: Zcash
-//!   Protocol Specification §7.1.2, ZIP 229, ZIP 239, ZIP 244 (Electric Coin Company,
-//!   CC-BY-SA-4.0 / Zcash ZIPs MIT) via local `src/digest.zig` and `src/transaction.zig`.
+//!   Protocol Specification §7.1.2, ZIP 229, ZIP 239, ZIP 244, ZIP 248 (v7), ZIP 273 (PQ)
+//!   (Electric Coin Company, CC-BY-SA-4.0 / Zcash ZIPs MIT) via local `src/digest.zig`,
+//!   `src/transaction.zig`, and `src/v7_block_tx.zig`.
 //! - Open-addressing backward-shift deletion (Algorithm R): D. E. Knuth, *The Art of Computer
 //!   Programming*, Vol. 3, §6.4 (standard textbook algorithm).
 //! - Non-cryptographic deterministic slot mixing: Zig standard library `std.hash.Wyhash` (MIT).
@@ -33,6 +34,8 @@ const digest = @import("digest.zig");
 const rules = @import("rules.zig");
 const block = @import("block.zig");
 const catalog = @import("catalog.zig");
+const block_tx = @import("v7_block_tx.zig");
+const v7 = @import("v7.zig");
 
 /// Explicit fail-closed error set for transaction indexing, rollback, and catalog lookups.
 pub const Error = catalog.Error || error{
@@ -390,12 +393,12 @@ pub const Index = struct {
         for (0..parsed.count) |i| {
             const tx_index: u32 = @intCast(i);
             const rel_start = reader.pos;
-            const decoded = try tx.Tx.read(&reader);
+            const decoded = try block_tx.BlockTx.read(&reader);
             const tx_offset: u32 = txs_start + rel_start;
-            const tx_len: u32 = @intCast(decoded.raw.len);
+            const tx_len: u32 = @intCast(decoded.raw_bytes().len);
             assert(tx_offset + tx_len <= raw_block.len);
 
-            const tx_ids = digest.ids(&decoded);
+            const tx_ids = decoded.ids();
             const entry_idx = try self.insert_tx_entry(.{
                 .txid = tx_ids.txid,
                 .auth = tx_ids.auth,
@@ -709,20 +712,56 @@ pub const Index = struct {
         return error.ProbeLimit;
     }
 
-    fn index_tx_spends(self: *Index, decoded: *const tx.Tx, spender_entry: u32) Error!void {
+    fn index_tx_spends(
+        self: *Index,
+        decoded: *const block_tx.BlockTx,
+        spender_entry: u32,
+    ) Error!void {
         assert(self.has_spend_index());
         assert(spender_entry < self.entry_count);
-        var reader = try c.Reader.init(decoded.inputs);
-        for (0..decoded.input_count) |i| {
-            const input = try tx.Input.read(&reader);
-            if (input.prev.is_null()) continue;
+        switch (decoded.*) {
+            .legacy => |*l| {
+                var reader = try c.Reader.init(l.inputs);
+                for (0..l.input_count) |i| {
+                    const input = try tx.Input.read(&reader);
+                    if (input.prev.is_null()) continue;
+                    try self.insert_spend_entry(.{
+                        .prev = input.prev,
+                        .spender_entry = spender_entry,
+                        .input_index = @intCast(i),
+                    });
+                }
+                assert(reader.left() == 0);
+            },
+            .v7 => |*v| try self.index_v7_spends(&v.view.transparent, spender_entry),
+        }
+    }
+
+    fn index_v7_spends(
+        self: *Index,
+        tr: *const v7.Transparent,
+        spender_entry: u32,
+    ) Error!void {
+        assert(self.has_spend_index());
+        assert(spender_entry < self.entry_count);
+        for (0..tr.input_count) |i| {
+            const inp = tr.legacy_input(@intCast(i));
+            if (inp.prev.is_null()) continue;
             try self.insert_spend_entry(.{
-                .prev = input.prev,
+                .prev = .{ .hash = inp.prev.hash, .index = inp.prev.index },
                 .spender_entry = spender_entry,
                 .input_index = @intCast(i),
             });
         }
-        assert(reader.left() == 0);
+        for (0..tr.pq_input_count) |j| {
+            const inp = tr.pq_input(@intCast(j));
+            if (inp.prev.is_null()) continue;
+            try self.insert_spend_entry(.{
+                .prev = .{ .hash = inp.prev.hash, .index = inp.prev.index },
+                .spender_entry = spender_entry,
+                .input_index = tr.input_count + @as(u32, @intCast(j)),
+            });
+        }
     }
 
     fn insert_spend_entry(self: *Index, entry: SpendEntry) Error!void {
@@ -1746,4 +1785,154 @@ test "exact 75% load ceiling, duplicate-at-full shadowing, malformed raw_block, 
     try std.testing.expect(!idx.is_spent(prev));
     try std.testing.expect(idx.lookup_spend(prev) == null);
     try std.testing.expect((try idx.lookup_spender_raw(&cat, prev)) == null);
+}
+
+const ModernRangeCtx = struct {
+    blocks: [2][]const u8,
+};
+
+fn modern_range_block_at(ctx: *const anyopaque, height: u32) ?[]const u8 {
+    const self: *const ModernRangeCtx = @ptrCast(@alignCast(ctx));
+    assert(self.blocks.len == 2);
+    if (height == 25) return self.blocks[0];
+    if (height == 26) return self.blocks[1];
+    assert(height < 25 or height > 26);
+    return null;
+}
+
+fn build_v7_spend_test_tx(
+    out: []u8,
+    legacy_prev: tx.OutPoint,
+    pq_prev: tx.OutPoint,
+) ![]const u8 {
+    assert(!legacy_prev.is_null());
+    assert(!pq_prev.is_null());
+    var tr_buf: [256]u8 = undefined;
+    var tw = c.Writer{ .bytes = &tr_buf };
+    try tw.compact(1); // 1 legacy input
+    try tw.put(&legacy_prev.hash);
+    try tw.int(u32, legacy_prev.index);
+    try tw.int(u32, 0xffff_ffff);
+    try tw.compact(0); // 0 legacy outputs
+    try tw.compact(1); // 1 PQ input
+    try tw.put(&pq_prev.hash);
+    try tw.int(u32, pq_prev.index);
+    try tw.int(u32, 0xffff_ffff);
+    try tw.compact(1); // 1 PQ output
+    try tw.int(u64, 5_000);
+    try tw.int(u8, v7.pq_format_0);
+    try tw.int(u8, v7.pq_scheme_bonsai);
+    try tw.put(&c.sha256d("v7-lookup-out"));
+    try tw.int(u32, 0);
+    const tr = tw.written();
+
+    var auth_buf: [64]u8 = undefined;
+    var aw = c.Writer{ .bytes = &auth_buf };
+    try aw.put(&[_]u8{ 0x01, v7.sighash_variant_0, 0x00 });
+    try aw.put(&[_]u8{ 0x01, v7.sighash_variant_0, 0x01, 0x51 });
+    const tr_auth = aw.written();
+
+    var w = c.Writer{ .bytes = out };
+    try w.int(u32, v7.header_word);
+    try w.int(u32, v7.version_group_id);
+    try w.int(u32, v7.nu8_branch_id);
+    try w.int(u32, 0);
+    try w.compact(2);
+    try w.compact(v7.bundle_transparent);
+    try w.compact(0);
+    try w.int(i64, 1_000);
+    try w.compact(v7.bundle_fee);
+    try w.compact(0);
+    try w.int(i64, -1_000);
+    try w.compact(1);
+    try w.compact(v7.bundle_transparent);
+    try w.compact(0);
+    try w.compact(tr.len);
+    try w.put(tr);
+    try w.compact(1);
+    try w.compact(v7.bundle_transparent);
+    try w.compact(0);
+    try w.compact(tr_auth.len);
+    try w.put(tr_auth);
+    return w.written();
+}
+
+test "v7 modern regtest blocks and v7 legacy+PQ spend indexing, rebuild, raw lookup, and unwind" {
+    const V7Mem = Memory(.{
+        .blocks = 16,
+        .entries = 32,
+        .slots = 64,
+        .spend_entries = 32,
+        .spend_slots = 64,
+    });
+    var mem: V7Mem = undefined;
+    var idx = mem.init(0x7777);
+
+    // 1. Rebuild & raw lookup over real stock modern Regtest NU8 blocks 25..26.
+    const b25 = @embedFile("testdata/modern-25.bin");
+    const b26 = @embedFile("testdata/modern-26.bin");
+    const src_ctx = ModernRangeCtx{ .blocks = .{ b25, b26 } };
+    const source = BlockSource{
+        .ctx = &src_ctx,
+        .network = .regtest,
+        .low_height = 25,
+        .high_height = 26,
+        .block_at_fn = modern_range_block_at,
+    };
+    try idx.rebuild_from_source(source);
+    assert_table_invariants(&idx);
+    try std.testing.expectEqual(@as(u32, 2), idx.block_count);
+    try std.testing.expectEqual(@as(u32, 2), idx.entry_count);
+
+    const p25 = try block.Parsed.parse(b25, .regtest);
+    const p26 = try block.Parsed.parse(b26, .regtest);
+    const cb25 = try block_tx.V7BlockTx.decode(p25.transactions);
+    const cb26 = try block_tx.V7BlockTx.decode(p26.transactions);
+    try std.testing.expectEqual(p25.header.merkle_root, cb25.tx_ids.txid);
+    try std.testing.expectEqual(p26.header.merkle_root, cb26.tx_ids.txid);
+
+    const loc25 = idx.lookup_wtx(cb25.tx_ids.txid, cb25.tx_ids.auth).?;
+    try std.testing.expectEqual(@as(u32, 25), loc25.height);
+    const raw25 = (try idx.lookup_raw_from(source, cb25.tx_ids.txid)).?;
+    try std.testing.expectEqualSlices(u8, p25.transactions, raw25.bytes);
+    const raw26 = (try idx.lookup_raw_from(source, cb26.tx_ids.txid)).?;
+    try std.testing.expectEqualSlices(u8, p26.transactions, raw26.bytes);
+
+    // 2. Append a synthetic NU8 block containing v7 coinbase + v7 tx spending legacy & PQ inputs.
+    const leg_prev = tx.OutPoint{ .hash = cb25.tx_ids.txid, .index = 0 };
+    const pq_prev = tx.OutPoint{ .hash = cb26.tx_ids.txid, .index = 1 };
+    var v7_sp_buf: [512]u8 = undefined;
+    const v7_sp = try build_v7_spend_test_tx(&v7_sp_buf, leg_prev, pq_prev);
+    const v7_sp_tx = try block_tx.V7BlockTx.decode(v7_sp);
+
+    var cat_entries: [8]catalog.Entry = undefined;
+    var cat_bytes: [32 * 1024]u8 = undefined;
+    var cat = try catalog.Catalog.init(.regtest, &cat_entries, &cat_bytes);
+    var blk_buf: [2048]u8 = undefined;
+    const cb_v7 = @embedFile("testdata/v7-vec-4.bin");
+    const blk1 = try build_regtest_block(&blk_buf, cat.tip(), 100, &.{ cb_v7, v7_sp });
+    const p1 = try block.Parsed.parse(blk1, .regtest);
+    cat.publish(&p1, blk1);
+
+    try idx.rebuild_from_catalog(&cat);
+    assert_table_invariants(&idx);
+    const raw_sp = (try idx.lookup_wtx_raw(&cat, v7_sp_tx.tx_ids.txid, v7_sp_tx.tx_ids.auth)).?;
+    try std.testing.expectEqualSlices(u8, v7_sp, raw_sp.bytes);
+
+    // Both legacy input (index 0) and PQ input (index 1) are indexed in spend lookup!
+    const sp_leg = idx.lookup_spend(leg_prev).?;
+    try std.testing.expectEqual(v7_sp_tx.tx_ids.txid, sp_leg.spender.txid);
+    try std.testing.expectEqual(@as(u32, 0), sp_leg.input_index);
+    const sp_pq = idx.lookup_spend(pq_prev).?;
+    try std.testing.expectEqual(v7_sp_tx.tx_ids.txid, sp_pq.spender.txid);
+    try std.testing.expectEqual(@as(u32, 1), sp_pq.input_index);
+    const raw_spender = (try idx.lookup_spender_raw(&cat, pq_prev)).?;
+    try std.testing.expectEqualSlices(u8, v7_sp, raw_spender.bytes);
+
+    // Unwind removes v7 tx and both legacy & PQ spend entries cleanly.
+    try idx.unwind_to(0);
+    assert_table_invariants(&idx);
+    try std.testing.expect(idx.lookup(v7_sp_tx.tx_ids.txid) == null);
+    try std.testing.expect(!idx.is_spent(leg_prev));
+    try std.testing.expect(!idx.is_spent(pq_prev));
 }

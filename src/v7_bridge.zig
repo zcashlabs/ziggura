@@ -42,14 +42,15 @@ const secp = @import("transparent_crypto.zig");
 const pools = @import("pools.zig");
 const idx = @import("index.zig");
 const v7 = @import("v7.zig");
+pub const block_tx = @import("v7_block_tx.zig");
 
 const coinbase_maturity: u32 = 100;
 const sapling_proof_len: u32 = 192;
 const shielded_v0_sig_stride: u32 = 66;
 const v0_sighash_tag = [2]u8{ 0x01, v7.sighash_variant_0 };
 
-pub const Error = v7.Error || tx.Error || rules.Error || sighash.Error ||
-    script.Error || sigops.Error || pools.Error || error{
+pub const Error = block_tx.Error || sighash.Error ||
+    script.Error || pools.Error || error{
     UnsupportedPqSpend,
     UnsupportedJoinSplit,
     TransparentValueMismatch,
@@ -574,6 +575,29 @@ pub const V7Tx = struct {
         };
     }
 
+    /// Zero-copy conversion from a cycle-free `v7_block_tx.V7BlockTx`.
+    pub fn from_block_tx(btx: block_tx.V7BlockTx) V7Tx {
+        assert(btx.view.version == v7.tx_version);
+        assert(btx.standard.input_count == 0);
+        return .{
+            .view = btx.view,
+            .standard = btx.standard,
+            .tx_ids = btx.tx_ids,
+            .requirements = build_v7_requirements(&btx.view),
+        };
+    }
+
+    /// Zero-copy projection to a cycle-free `v7_block_tx.V7BlockTx`.
+    pub fn to_block_tx(self: *const V7Tx) block_tx.V7BlockTx {
+        assert(self.view.version == v7.tx_version);
+        assert(self.standard.input_count == 0);
+        return .{
+            .view = self.view,
+            .standard = self.standard,
+            .tx_ids = self.tx_ids,
+        };
+    }
+
     /// Bridges an already-decoded `v7.Envelope` to a validated typed `V7Tx` (fails closed on
     /// unregistered/opaque bundles or invalid NU8 semantics).
     pub fn from_envelope(envelope: v7.Envelope) Error!V7Tx {
@@ -863,6 +887,13 @@ pub const V7Tx = struct {
         return total;
     }
 
+    pub fn pq_sigops(self: *const V7Tx) Error!u32 {
+        assert(self.view.version == v7.tx_version);
+        const count = try block_tx.v7_pq_sigops(&self.view);
+        assert(count <= self.view.transparent.pq_input_count * 20);
+        return count;
+    }
+
     pub fn p2sh_sigops(self: *const V7Tx, spent_legacy_locks: []const []const u8) Error!u32 {
         assert(self.view.version == v7.tx_version);
         if (self.is_coinbase()) {
@@ -1009,6 +1040,32 @@ pub const LedgerTx = union(enum) {
         assert(bridged.view.version == v7.tx_version);
         assert(bridged.view.raw.len == envelope.raw.len);
         return .{ .v7 = bridged };
+    }
+
+    pub fn from_block_tx(btx: block_tx.BlockTx) LedgerTx {
+        return switch (btx) {
+            .legacy => |l| blk: {
+                assert(l.version >= 1 and l.version <= 6);
+                break :blk .{ .legacy = l };
+            },
+            .v7 => |v| blk: {
+                assert(v.view.version == v7.tx_version);
+                break :blk .{ .v7 = V7Tx.from_block_tx(v) };
+            },
+        };
+    }
+
+    pub fn to_block_tx(self: *const LedgerTx) block_tx.BlockTx {
+        return switch (self.*) {
+            .legacy => |l| blk: {
+                assert(l.version >= 1 and l.version <= 6);
+                break :blk .{ .legacy = l };
+            },
+            .v7 => |*v| blk: {
+                assert(v.view.version == v7.tx_version);
+                break :blk .{ .v7 = v.to_block_tx() };
+            },
+        };
     }
 
     /// Reads one transaction of any supported version (v1..v6 or NU8 v7) without mutating
@@ -1606,57 +1663,9 @@ fn verify_legacy_tx_scripts(
 
 fn project_v7_to_tx(view: *const v7.View) tx.Tx {
     assert(view.version == v7.tx_version);
-    assert(view.transparent.output_value <= @as(u64, @intCast(c.max_money)));
-    var out: tx.Tx = .{
-        .raw = view.raw,
-        .header = view.header,
-        .version = view.version,
-        .branch = view.branch,
-        .lock_time = view.lock_time,
-        .expiry = view.expiry,
-        // Intentionally zero/empty: v7 separates 40B effecting inputs from `legacy_auth_raw`.
-        .input_count = 0,
-        .inputs = &.{},
-        .output_count = view.transparent.output_count,
-        .outputs = view.transparent.outputs,
-        .output_value = @intCast(view.transparent.output_value),
-    };
-    if (view.sapling.present) {
-        out.sapling = .{
-            .spends = view.sapling.spends,
-            .outputs = view.sapling.outputs,
-            .spend_count = view.sapling.spend_count,
-            .output_count = view.sapling.output_count,
-            .balance = view.deltas.sapling,
-            .anchor = view.sapling.anchor,
-            .auth = &.{},
-        };
-    }
-    if (view.orchard.present) {
-        out.orchard = project_v7_actions(&view.orchard, view.deltas.orchard);
-    }
-    if (view.ironwood.present) {
-        out.ironwood = project_v7_actions(&view.ironwood, view.deltas.ironwood);
-    }
+    const out = block_tx.project_v7_to_tx(view);
     assert(out.joinsplits.len == 0);
-    assert(out.sapling.auth.len == 0);
-    assert(out.orchard.auth.len == 0);
-    assert(out.ironwood.auth.len == 0);
     return out;
-}
-
-fn project_v7_actions(a: *const v7.Actions, balance: i64) tx.Actions {
-    assert(a.present);
-    assert(a.count > 0);
-    return .{
-        .items = a.items,
-        .count = a.count,
-        .flags = a.flags,
-        .balance = balance,
-        .anchor = a.anchor,
-        .proof = a.proof,
-        .auth = &.{},
-    };
 }
 
 fn build_v7_requirements(view: *const v7.View) AuthRequirements {
