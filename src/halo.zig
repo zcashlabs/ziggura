@@ -174,8 +174,10 @@ pub const Verifier = struct {
             self.tables.init(&self.keys);
             self.loaded = version;
         }
-        assert(self.tables.initialized);
-        assert(self.keys.version == version);
+        const tables = &self.tables;
+        const keys = &self.keys;
+        assert(tables.initialized);
+        assert(keys.version == version);
         try verify_equation(
             &self.workspace,
             &self.keys,

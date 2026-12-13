@@ -115,10 +115,14 @@ pub const Workspace = struct {
 
     /// Initialize both authorization paths before any block or mempool transaction.
     pub fn init(self: *Workspace) void {
-        self.verification.init();
-        self.typed_mem.init();
-        assert(self.verification.proofs.loaded == null);
-        assert(self.typed_mem.shielded.proofs.loaded == null);
+        const standard = &self.verification;
+        const typed_work = &self.typed_mem;
+        standard.init();
+        typed_work.init();
+        const a = &standard.proofs;
+        const b = &typed_work.shielded.proofs;
+        assert(a.loaded == null);
+        assert(b.loaded == null);
     }
 
     pub fn prepare(

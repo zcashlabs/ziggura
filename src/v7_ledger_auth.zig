@@ -344,8 +344,9 @@ pub fn verify_action_proof(
         slot.* = try orchard_auth.statement(bundle, @intCast(pos), auth_pool, true);
     }
     assert(statements.len == bundle.count);
-    try work.proofs.check(.post_nu6_3, statements, bundle.proof);
-    assert(work.proofs.loaded == .post_nu6_3);
+    const proofs = &work.proofs;
+    try proofs.check(.post_nu6_3, statements, bundle.proof);
+    assert(proofs.loaded == .post_nu6_3);
 }
 
 /// Full v7 Orchard or Ironwood verification: RedPallas Variant 0 signatures + Halo 2 proof.

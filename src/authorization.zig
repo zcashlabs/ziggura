@@ -61,8 +61,9 @@ pub const Workspace = struct {
             item.* = try actions.statement(bundle, @intCast(position), pool, post);
         }
         assert(inputs.len > 0);
-        try self.proofs.check(version, inputs, bundle.proof);
-        assert(self.proofs.loaded == version);
+        const proofs = &self.proofs;
+        try proofs.check(version, inputs, bundle.proof);
+        assert(proofs.loaded == version);
     }
 };
 
