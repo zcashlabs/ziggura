@@ -886,6 +886,7 @@ pub fn Link(comptime Host: type) type {
                         &self.exchange,
                         cand,
                         now_seconds,
+                        if (supports_relay) self.relay_ctl.owner else null,
                     ) catch |err| {
                         self.sync_closed();
                         return err;

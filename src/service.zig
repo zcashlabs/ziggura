@@ -9,6 +9,7 @@ const bridge = @import("v7_bridge.zig");
 const typed_admission = @import("v7_admission.zig");
 const node = @import("node.zig");
 const book = @import("catalog.zig");
+const reorg = @import("txpool_reorg.zig");
 const txpool = @import("txpool.zig");
 const admission = @import("admission.zig");
 const tx_lookup = @import("tx_lookup_service.zig");
@@ -29,6 +30,7 @@ pub const Memory = struct {
     assembly: regtest.Workspace,
     raw: [c.max_block]u8,
     generated: [max_generated]c.Hash,
+    replay: reorg.Queue,
     announcements: [(txpool.Limits{}).max_txs]txpool.Ids,
 };
 
@@ -43,6 +45,7 @@ pub fn Service(comptime Host: type) type {
         salt: u64,
         event_count: u32,
         changes: u64,
+        replay_failures: u64,
 
         pub fn init(self: *Self, host: *Host, memory: *Memory, seed: u64) Error!void {
             if (host.stopped) return error.RecoveryRequired;
@@ -50,6 +53,8 @@ pub fn Service(comptime Host: type) type {
             self.memory = memory;
             self.salt = seed;
             self.changes = 0;
+            self.replay_failures = 0;
+            memory.replay.reset();
             self.event_count = 0;
             self.pending = admission.Pending.init(
                 memory.storage.init(),
@@ -159,6 +164,37 @@ pub fn Service(comptime Host: type) type {
             assert(self.pending.pool.contains_wtxid(receipt.ids));
             assert(self.pending.stamp.same(h.index.stamp));
             return receipt;
+        }
+
+        /// Publication is irreversible once select_fork returns. Failure to
+        /// rebuild optional mempool state cannot change this consensus result.
+        pub fn select_fork(self: *Self, lease: @import("branch.zig").Lease) node.Error!u32 {
+            if (comptime !@hasField(Host, "competing")) return error.UnsupportedRule;
+            var snap = reorg.Snapshot.capture(self.host, lease) catch return error.StaleLease;
+            const removed = try self.host.select_fork(lease);
+            const replay = &self.memory.replay;
+            replay.start(&snap, self) catch {
+                replay.reset();
+                self.replay_failures +|= 1;
+            };
+            assert(removed == snap.removed_blocks());
+            assert(!self.host.competing);
+            return removed;
+        }
+
+        pub fn requeue_pending(self: *Self, now: u32) Error!void {
+            const replay = &self.memory.replay;
+            try self.refresh();
+            if (!replay.active()) return;
+            const before = replay.cursor;
+            replay.step(self, now) catch |err| {
+                replay.reset();
+                self.replay_failures +|= 1;
+                if (err == error.RecoveryRequired) return error.RecoveryRequired;
+                return;
+            };
+            assert(replay.cursor == before + 1);
+            assert(self.pending.stamp.same(self.host.index.stamp));
         }
 
         pub fn accept(self: *Self, raw: []const u8, now: u32) Error!void {

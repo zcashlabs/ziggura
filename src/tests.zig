@@ -13,6 +13,7 @@ test {
     _ = @import("v2_relay_link.zig");
     _ = @import("quic_lab.zig");
     _ = @import("state_digest.zig");
+    _ = @import("state_compare.zig");
     _ = @import("property.zig");
     _ = @import("v7_admission.zig");
     _ = @import("nu8_funding.zig");
@@ -46,6 +47,7 @@ test {
     _ = @import("bonsai.zig");
     _ = @import("powercut.zig");
     _ = @import("txpool.zig");
+    _ = @import("txpool_reorg.zig");
     _ = @import("admission.zig");
     _ = @import("sprout.zig");
     _ = @import("sprout_ledger.zig");

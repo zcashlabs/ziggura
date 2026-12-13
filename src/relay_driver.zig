@@ -231,6 +231,7 @@ pub fn Relay(comptime Host: type) type {
             assert(!owner.host.stopped);
             assert(owner.host.head.chain.height == owner.host.catalog.height);
             self.base = driver.Driver(Host).init(owner.host, role, nonce, port);
+            self.base.owner = owner;
             self.base.session.config.relay = true;
             self.reset_relay(owner, false, 0);
             self.mempool_requested = false;

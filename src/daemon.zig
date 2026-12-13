@@ -110,7 +110,11 @@ const Loop = struct {
         fds[streams + 1] = net.reader(&self.rpc_server);
         fds[streams + 2] = udp.interest();
         const limit = if (duration == 0) max_wait_ms else @min(max_wait_ms, duration - before);
-        const timeout = udp.wait_ms(self.timer.read() / std.time.ns_per_us, limit);
+        const replay = &self.state.replay;
+        const timeout = if (replay.active())
+            0
+        else
+            udp.wait_ms(self.timer.read() / std.time.ns_per_us, limit);
         const count = try p.poll(&fds, @intCast(timeout));
         assert(count <= fds.len);
         if (quitting.load(.monotonic)) return false;
@@ -120,6 +124,7 @@ const Loop = struct {
         if (duration != 0 and now >= duration) return false;
         const when = @import("driver.zig").Clock{ .ms = now, .seconds = try clock.seconds() };
         try udp.advance(self.owner.host, us, when.seconds, fds[streams + 2].revents);
+        try self.owner.requeue_pending(when.seconds);
         try slots.advance(fds[0..streams], when, &self.auth, udp);
         // Accept last so that a newly occupied slot cannot see a stale poll result.
         for (fds[streams..][0..2], 0..) |listener, i| {

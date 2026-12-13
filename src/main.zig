@@ -27,6 +27,7 @@ const help =
     \\  handshake PORT NODE_ID           verify a loopback p2p-v2/5 peer over QUIC
     \\  swarm SEED [CASES]                exercise simultaneous QUIC clients and faults
     \\  chaos SEED [CASES [strict]]       exercise authenticated QUIC with packet faults
+    \\  compare NETWORK LOG OTHER         locate the first divergent block and keys
     \\  fingerprint NETWORK LOG           hash logical state after complete recovery
     \\  proptest SEED [CASES]            check models and shrink counterexamples
     \\  simulate SEED [CASES]            replay selected network and crash cases
@@ -188,6 +189,7 @@ const Operation = enum {
     listen,
     daemon,
     fingerprint,
+    compare,
 };
 const Params = struct {
     port: u16 = 0,
@@ -195,12 +197,14 @@ const Params = struct {
     id: ?[32]u8 = null,
     connections: u16 = 1,
     listener: daemon.Config = .{},
+    other: ?[]const u8 = null,
 };
 
 fn options(op: Operation, args: *std.process.ArgIterator) !Params {
     if (op == .import or op == .mine or op == .load or op == .dump) return .{};
     if (op == .daemon) return .{ .listener = try daemon.Config.parse(args) };
     var params = Params{};
+    if (op == .compare) params.other = args.next() orelse return error.MissingPath;
     if (op == .serve or op == .sync or op == .quic or op == .listen) {
         const port = args.next() orelse return error.MissingPort;
         params.port = try std.fmt.parseUnsigned(u16, port, 10);
@@ -243,6 +247,50 @@ fn open_log(op: Operation, dir: std.fs.Dir, base: []const u8) !std.fs.File {
     return file;
 }
 
+const OpenFiles = struct {
+    dir: std.fs.Dir,
+    file: std.fs.File,
+    storage: @import("node_storage.zig").Storage,
+
+    fn close(self: *OpenFiles) void {
+        assert(self.dir.fd != self.file.handle);
+        assert(self.storage.mapping.len != 0);
+        self.storage.close();
+        self.file.close();
+        self.dir.close();
+    }
+};
+
+fn attach(
+    host: *node.Production,
+    path: []const u8,
+    op: Operation,
+    network: rules.Network,
+    modern: bool,
+) !OpenFiles {
+    var dir = try std.fs.cwd().openDir(std.fs.path.dirname(path) orelse ".", .{ .iterate = true });
+    errdefer dir.close();
+    const base = std.fs.path.basename(path);
+    const file = try open_log(op, dir, base);
+    errdefer file.close();
+    const storage = try @import("node_storage.zig").Storage.open(file);
+    errdefer storage.close();
+    var id: journal.JournalId = undefined;
+    std.crypto.random.bytes(&id);
+    try host.open_mapped(
+        storage.memory,
+        journal.FileStore.init(file),
+        network,
+        id,
+        try transport.seconds(),
+        modern,
+        storage.mapping,
+    );
+    assert(!host.stopped);
+    assert(host.network == network and host.modern == modern);
+    return .{ .dir = dir, .file = file, .storage = storage };
+}
+
 fn run_node(op: Operation, args: *std.process.ArgIterator) !void {
     const name = args.next() orelse return error.MissingNetwork;
     const modern = std.mem.eql(u8, name, "modern");
@@ -255,30 +303,15 @@ fn run_node(op: Operation, args: *std.process.ArgIterator) !void {
     const allocator = std.heap.page_allocator;
     const buffers = try allocator.create(transport.Memory);
     defer allocator.destroy(buffers);
-    var dir = try std.fs.cwd().openDir(std.fs.path.dirname(path) orelse ".", .{ .iterate = true });
-    defer dir.close();
-    const base = std.fs.path.basename(path);
-    const file = try open_log(op, dir, base);
-    defer file.close();
-    const storage = try @import("node_storage.zig").Storage.open(file);
-    defer storage.close();
-    var id: journal.JournalId = undefined;
-    std.crypto.random.bytes(&id);
     var host: node.Production = undefined;
-    try host.open_mapped(
-        storage.memory,
-        journal.FileStore.init(file),
-        network,
-        id,
-        try transport.seconds(),
-        modern,
-        storage.mapping,
-    );
-    assert(!host.stopped);
+    var files = try attach(&host, path, op, network, modern);
+    defer files.close();
+    const dir = files.dir;
     switch (op) {
         .init => try std.posix.fsync(dir.fd),
         .status => {},
         .fingerprint => try fingerprint(&host),
+        .compare => try compare(&host, params.other.?),
         .daemon => try daemon.run(&host, dir, params.listener),
         .import => try import_files(&host, args),
         .load, .dump => try handle_archive(&host, op, args),
@@ -502,6 +535,47 @@ fn fingerprint(host: *node.Production) !void {
     try print("state {x}\n", .{result});
     assert(host.index.stamp.same(stamp));
     assert(!host.stopped);
+}
+
+fn compare(left: *node.Production, path: []const u8) !void {
+    const diff = @import("state_compare.zig");
+    var right: node.Production = undefined;
+    var files = try attach(&right, path, .compare, left.network, left.modern);
+    defer files.close();
+    const allocator = std.heap.page_allocator;
+    const a = try allocator.alloc(u32, diff.required_workspace(left));
+    defer allocator.free(a);
+    const b = try allocator.alloc(u32, diff.required_workspace(&right));
+    defer allocator.free(b);
+    const r = try diff.compare(left, &right, a, b);
+    assert(left.network == right.network and left.modern == right.modern);
+    assert(r.left_height == left.catalog.height and r.right_height == right.catalog.height);
+    if (r.equal) {
+        try print("Equal state at height {d} digest {x}\n", .{ r.left_height, &r.left_digest });
+        return;
+    }
+    try print("Left {d} {x}\nRight {d} {x}\n", .{
+        r.left_height, &r.left_digest, r.right_height, &r.right_digest,
+    });
+    if (r.first_block_divergence) |first| {
+        try print("First differing height {d}\n", .{first.height});
+        if (first.left_hash) |id| try print("Left block {s}\n", .{&c.display(id)});
+        if (first.right_hash) |id| try print("Right block {s}\n", .{&c.display(id)});
+    }
+    try print("Missing on left {d} right {d}. Changed coins {d} anchors {d} nullifiers {d}\n", .{
+        r.missing_in_left,    r.missing_in_right, r.changed_coins, r.changed_anchors,
+        r.changed_nullifiers,
+    });
+    if (r.first_key_diff) |key| {
+        try print("First key {x} {s}\n", .{ &key.key, @tagName(key.kind) });
+    }
+    for (r.balances.left_balances, r.balances.right_balances, 0..) |x, y, i| {
+        if (x != y) try print("Pool {d} left {d} right {d}\n", .{ i, x, y });
+    }
+    try print("History differs {}. Note tree mask {d}. Balance mask {d}\n", .{
+        r.history_differs, r.note_trees_diff_mask, r.balances.mask,
+    });
+    return error.StateMismatch;
 }
 
 fn chaos(args: *std.process.ArgIterator) !void {

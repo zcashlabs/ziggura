@@ -209,6 +209,7 @@ pub const Controller = struct {
         exchange: *v2_exchange.Exchange,
         cand: *const v2_exchange.CandidateBlock,
         now_seconds: u64,
+        owner: ?*@import("service.zig").Service(Host),
     ) !BlockApplyResult {
         assert(self.initialized and self.download.active);
         if (cand.height != self.download.next_height or cand.height > self.download.end_height) {
@@ -244,7 +245,10 @@ pub const Controller = struct {
         };
         self.download.next_height += 1;
         if (self.download.next_height > self.download.end_height) {
-            const removed = host.select_fork(self.download.lease) catch |err| {
+            if (owner) |svc| assert(svc.host == host);
+            const lease = self.download.lease;
+            const selected = if (owner) |svc| svc.select_fork(lease) else host.select_fork(lease);
+            const removed = selected catch |err| {
                 exchange.reject_candidate_block();
                 return err;
             };

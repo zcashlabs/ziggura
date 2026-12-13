@@ -31,6 +31,7 @@ pub fn Driver(comptime Host: type) type {
         blocks: u32 = 0,
         removed: u32 = 0,
         fork: ?branch.Lease = null,
+        owner: ?*@import("service.zig").Service(Host) = null,
         served: u32 = 0,
 
         pub fn init(host: *const Host, role: Role, nonce: u64, listening_port: u16) Self {
@@ -179,7 +180,11 @@ pub fn Driver(comptime Host: type) type {
                 try self.download.committed(&candidate.catalog, when.ms);
                 if (self.download.phase == .body) return;
                 const added = candidate.catalog.height - candidate.base;
-                self.removed += try host.select_fork(lease);
+                if (self.owner) |owner| assert(owner.host == host);
+                self.removed += if (self.owner) |owner|
+                    try owner.select_fork(lease)
+                else
+                    try host.select_fork(lease);
                 self.blocks += added;
                 self.fork = null;
             } else {
