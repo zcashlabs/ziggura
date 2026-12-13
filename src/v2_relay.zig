@@ -31,7 +31,7 @@ const bridge = @import("v7_bridge.zig");
 const digest = @import("digest.zig");
 const index = @import("index.zig");
 const ledger = @import("ledger.zig");
-const tx_lookup = @import("tx_lookup.zig");
+const tx_lookup = @import("tx_lookup_service.zig");
 const txpool = @import("txpool.zig");
 const v2 = @import("v2.zig");
 
@@ -202,7 +202,7 @@ pub const Buffers = struct {
 /// Read-only host context supplied on event/action pumps (`Relay` never mutates `pool`).
 pub const HostContext = struct {
     pool: *const txpool.Pool,
-    tx_index: ?*const tx_lookup.Index = null,
+    tx_index: ?*const tx_lookup.QueryIndex = null,
 };
 
 /// Verified-hash untrusted transaction body emitted for separate host admission validation.

@@ -11,7 +11,7 @@ const node = @import("node.zig");
 const book = @import("catalog.zig");
 const txpool = @import("txpool.zig");
 const admission = @import("admission.zig");
-const tx_lookup = @import("tx_lookup.zig");
+const tx_lookup = @import("tx_lookup_service.zig");
 const regtest = @import("regtest.zig");
 
 pub const Error = node.Error || tx_lookup.Error || regtest.Error || admission.Error ||
@@ -38,7 +38,7 @@ pub fn Service(comptime Host: type) type {
         host: *Host,
         memory: *Memory,
         pending: admission.Pending,
-        lookup: tx_lookup.Index,
+        lookup: tx_lookup.QueryIndex,
         indexed: bool,
         salt: u64,
         event_count: u32,
@@ -66,7 +66,15 @@ pub fn Service(comptime Host: type) type {
             assert(!self.host.stopped);
             self.indexed = false;
             self.lookup.rebuild_from_catalog(&self.host.catalog) catch return;
+            // The archive filter can exclude old confirmations without a chain
+            // scan during admission. Fill it once from the verified catalog.
+            const remaining = self.lookup.seed_archive_step(
+                &self.host.catalog,
+                self.lookup.base_height(),
+            ) catch return;
+            if (remaining != 0) return;
             self.indexed = true;
+            assert(self.lookup.archive_covers_prefix());
             assert(self.lookup.tip_height().? == self.host.catalog.height);
         }
 
@@ -123,7 +131,7 @@ pub fn Service(comptime Host: type) type {
             const h = self.host;
             if (!self.indexed) return error.QueryIndexUnavailable;
             const t = try bridge.LedgerTx.decode(bytes);
-            if (self.lookup.lookup(t.ids().txid) != null) return error.AlreadyConfirmed;
+            try self.lookup.ensure_not_confirmed(t.ids().txid);
             const receipt: admission.Receipt = if (t == .legacy)
                 try self.memory.validation.submit(
                     &self.pending.pool,

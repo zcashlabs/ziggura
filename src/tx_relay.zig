@@ -4,7 +4,7 @@
 //! Design and safety invariants:
 //! - Strictly bounded per-peer fixed-capacity arrays: zero heap allocation, zero recursion, zero
 //!   networking I/O, and zero automatic admission of untrusted transactions.
-//! - Read-only access to `txpool.Pool`, optional `tx_lookup.Index`, and optional `catalog.Catalog`
+//! - Read-only `txpool.Pool`, optional `tx_lookup.QueryIndex`, and optional `catalog.Catalog`
 //!   (`*const` pointers in `Context`): inbound `"tx"` frames are decoded, checked for coinbase
 //!   prohibition, matched against pending `MSG_TX` / `MSG_WTX` requests, and emitted as an
 //!   untrusted `CandidateTx` event for the caller's separate validation and admission service.
@@ -34,7 +34,7 @@ const digest = @import("digest.zig");
 const wire = @import("wire.zig");
 const peer = @import("peer.zig");
 const txpool = @import("txpool.zig");
-const tx_lookup = @import("tx_lookup.zig");
+const tx_lookup = @import("tx_lookup_service.zig");
 const catalog = @import("catalog.zig");
 const bridge = @import("v7_bridge.zig");
 const v7_relay = @import("tx_relay_v7.zig");
@@ -193,7 +193,7 @@ pub const Config = struct {
 /// Read-only node state passed into relay operations. `tx_relay` never mutates any of these.
 pub const Context = struct {
     pool: *const txpool.Pool,
-    tx_index: ?*const tx_lookup.Index = null,
+    tx_index: ?*const tx_lookup.QueryIndex = null,
     cat: ?*const catalog.Catalog = null,
 };
 
@@ -1286,7 +1286,7 @@ test "serving confirmed txs from tx_lookup + Catalog, consolidated notfound, and
     defer std.testing.allocator.destroy(mem);
     var pool = mem.init();
 
-    // Populate real mainnet Catalog (blocks 0..2) and tx_lookup.Index.
+    // Populate real mainnet Catalog (blocks 0..2) and tx_lookup.QueryIndex.
     var cat_entries: [8]catalog.Entry = undefined;
     var cat_bytes: [16 * 1024]u8 = undefined;
     var cat = try catalog.Catalog.init(.mainnet, &cat_entries, &cat_bytes);
@@ -1297,7 +1297,10 @@ test "serving confirmed txs from tx_lookup + Catalog, consolidated notfound, and
     cat.publish(&p1, blk1);
     cat.publish(&p2, blk2);
 
-    const LookupMem = tx_lookup.Memory(.{ .blocks = 8, .entries = 16, .slots = 32 });
+    const LookupMem = tx_lookup.Memory(.{
+        .window = .{ .per_bank = .{ .blocks = 8, .entries = 16, .slots = 32 } },
+        .archive_filter_bytes = 1024,
+    });
     var lmem: LookupMem = undefined;
     var tidx = lmem.init(0x1111);
     try tidx.rebuild_from_catalog(&cat);

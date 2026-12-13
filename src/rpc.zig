@@ -221,7 +221,7 @@ pub const Workspace = struct {
             }
         }
         if (!owner.indexed and call.* == .getrawtransaction) {
-            return reject(.database, "Transaction index is full");
+            return reject(.database, "Transaction index is unavailable");
         }
         var result = query.query(&self.reader, owner.host, &owner.lookup, call) catch |err|
             return .{ .failure = query.to_rpc_error(err) };

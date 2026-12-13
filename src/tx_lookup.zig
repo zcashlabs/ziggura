@@ -37,12 +37,32 @@ const catalog = @import("catalog.zig");
 const block_tx = @import("v7_block_tx.zig");
 const v7 = @import("v7.zig");
 
+pub const window = @import("tx_lookup_window.zig");
+pub const Window = window.Window;
+pub const WindowLimits = window.Limits;
+pub const WindowConfig = window.Config;
+pub const WindowMemory = window.Memory;
+pub const WindowStats = window.Stats;
+pub const LookupResult = window.LookupResult;
+pub const RawLookupResult = window.RawLookupResult;
+pub const SpendLookupResult = window.SpendLookupResult;
+pub const SpendRawLookupResult = window.SpendRawLookupResult;
+pub const AppendOutcome = window.AppendOutcome;
+pub const SyncOutcome = window.SyncOutcome;
+pub const scan_block_for_tx = window.scan_block_for_tx;
+pub const scan_block_for_wtx = window.scan_block_for_wtx;
+pub const scan_block_for_spend = window.scan_block_for_spend;
+pub const scan_block_for_tx_from = window.scan_block_for_tx_from;
+pub const scan_block_for_wtx_from = window.scan_block_for_wtx_from;
+pub const scan_block_for_spend_from = window.scan_block_for_spend_from;
+
 /// Explicit fail-closed error set for transaction indexing, rollback, and catalog lookups.
 pub const Error = catalog.Error || error{
     InvalidConfig,
     EmptyIndex,
     InvalidHeight,
     UnexpectedHeight,
+    BelowWindow,
     MalformedBlock,
     BlockCapacity,
     EntryCapacity,
@@ -219,7 +239,7 @@ pub const BlockSource = struct {
     }
 };
 
-/// Zero-allocation `BlockSource` adapter backed by a `catalog.Catalog`.
+/// Zero-allocation `BlockSource` adapter backed by a `catalog.Catalog` over `0..=cat.height`.
 pub fn catalog_source(cat: *const catalog.Catalog) BlockSource {
     assert(cat.height < cat.entries.len);
     assert(cat.used <= cat.bodies.len);
@@ -228,6 +248,25 @@ pub fn catalog_source(cat: *const catalog.Catalog) BlockSource {
         .network = cat.network,
         .low_height = 0,
         .high_height = cat.height,
+        .block_at_fn = catalog_block_at,
+        .hash_at_fn = catalog_hash_at,
+    };
+}
+
+/// Zero-allocation `BlockSource` adapter over an explicit subrange `low_height..=high_height`.
+pub fn catalog_source_range(
+    cat: *const catalog.Catalog,
+    low_height: u32,
+    high_height: u32,
+) Error!BlockSource {
+    assert(cat.height < cat.entries.len);
+    assert(cat.used <= cat.bodies.len);
+    if (low_height > high_height or high_height > cat.height) return error.InvalidHeight;
+    return .{
+        .ctx = @ptrCast(cat),
+        .network = cat.network,
+        .low_height = low_height,
+        .high_height = high_height,
         .block_at_fn = catalog_block_at,
         .hash_at_fn = catalog_hash_at,
     };
@@ -334,6 +373,29 @@ pub const Index = struct {
         const hash = self.blocks[self.block_count - 1].block_hash;
         assert(self.tip_height() != null);
         return hash;
+    }
+
+    /// True iff this index covers the complete chain from genesis (`0..=tip_height`).
+    pub fn is_complete(self: *const Index) bool {
+        assert(self.block_count <= self.blocks.len);
+        const complete = self.block_count > 0 and self.base_height == 0;
+        assert(!complete or self.tip_height().? + 1 == self.block_count);
+        return complete;
+    }
+
+    /// True iff `height` falls inside `[base_height..=tip_height]`.
+    pub fn covers_height(self: *const Index, height: u32) bool {
+        assert(self.block_count <= self.blocks.len);
+        const covered = self.block_slot(height) != null;
+        assert(!covered or height >= self.base_height);
+        return covered;
+    }
+
+    /// Returns the indexed block hash at `height`, or null if `height` is not covered.
+    pub fn block_hash_at(self: *const Index, height: u32) ?c.Hash {
+        const slot = self.block_slot(height) orelse return null;
+        assert(slot < self.block_count);
+        return self.blocks[slot].block_hash;
     }
 
     pub fn stats(self: *const Index) Stats {
@@ -447,6 +509,7 @@ pub const Index = struct {
     /// Rebuilds the entire index from `source.low_height..=source.high_height` (fail-closed).
     pub fn rebuild_from_source(self: *Index, source: BlockSource) Error!void {
         if (source.low_height > source.high_height) return error.InvalidHeight;
+        if (source.high_height == std.math.maxInt(u32)) return error.InvalidHeight;
         self.clear();
         errdefer self.clear();
 
@@ -467,6 +530,106 @@ pub const Index = struct {
         }
         assert(self.base_height == source.low_height);
         assert(self.tip_height().? == source.high_height);
+    }
+
+    /// Rebuilds the maximal newest suffix `[start..=cat.height]` that fits in this `Index`
+    /// in O(window_capacity) time without scanning older blocks. When the full chain fits,
+    /// `base_height == 0` (`is_complete() == true`), identical to `rebuild_from_catalog`.
+    pub fn rebuild_tail_from_catalog(self: *Index, cat: *const catalog.Catalog) Error!void {
+        try self.rebuild_tail_from_source(catalog_source(cat));
+        assert(self.block_count >= 1);
+        assert(self.tip_height().? == cat.height);
+        assert(std.mem.eql(u8, &self.tip_hash().?, &cat.tip()));
+    }
+
+    /// Rebuilds the maximal newest suffix `[start..=source.high_height]` that fits in this
+    /// `Index` in O(window_capacity) time (never O(chain)). Atomic fail-closed on error.
+    pub fn rebuild_tail_from_source(self: *Index, source: BlockSource) Error!void {
+        if (source.low_height > source.high_height) return error.InvalidHeight;
+        if (source.high_height == std.math.maxInt(u32)) return error.InvalidHeight;
+        errdefer self.clear();
+
+        var cur_start = try self.plan_tail_start(source);
+        for (0..32) |_| {
+            const sub = BlockSource{
+                .ctx = source.ctx,
+                .network = source.network,
+                .low_height = cur_start,
+                .high_height = source.high_height,
+                .block_at_fn = source.block_at_fn,
+                .hash_at_fn = source.hash_at_fn,
+            };
+            self.rebuild_from_source(sub) catch |err| {
+                if (!is_capacity_error(err) or cur_start == source.high_height) return err;
+                const remaining = source.high_height - cur_start;
+                cur_start += @max(@as(u32, 1), remaining / 2);
+                continue;
+            };
+            assert(self.base_height == cur_start);
+            assert(self.tip_height().? == source.high_height);
+            return;
+        }
+        return error.ProbeLimit;
+    }
+
+    fn plan_tail_start(self: *const Index, source: BlockSource) Error!u32 {
+        assert(source.low_height <= source.high_height);
+        assert(self.blocks.len >= 1 and self.entries.len >= 1);
+        const entry_cap: u32 = @intCast(self.entries.len);
+        const slot_cap = max_load(self.slots.len);
+        const spend_cap: u32 = @intCast(self.spend_entries.len);
+        const spend_slot_cap: u32 = if (self.has_spend_index())
+            max_load(self.spend_slots.len)
+        else
+            0;
+
+        var h = source.high_height;
+        var start_height = source.high_height;
+        var planned_blocks: u32 = 0;
+        var planned_entries: u32 = 0;
+        var planned_spends: u32 = 0;
+        var expected_parent: c.Hash = undefined;
+
+        while (planned_blocks < self.blocks.len) {
+            const raw = source.block_at(h) orelse return error.SourceMissingBlock;
+            const parsed = try block.Parsed.parse(raw, source.network);
+            if (source.hash_at(h)) |expected_hash| {
+                if (!std.mem.eql(u8, &parsed.header.hash, &expected_hash)) {
+                    return error.CatalogMismatch;
+                }
+            }
+            if (planned_blocks > 0 and !std.mem.eql(u8, &parsed.header.hash, &expected_parent)) {
+                return error.WrongParent;
+            }
+            if (planned_blocks == 0) {
+                if (parsed.count > entry_cap) return error.EntryCapacity;
+            } else {
+                if (parsed.count > entry_cap - planned_entries) break;
+                if (parsed.count > slot_cap -| planned_entries) break;
+            }
+            const blk_spends: u32 = if (self.has_spend_index())
+                try count_block_spends(&parsed, raw)
+            else
+                0;
+            if (self.has_spend_index()) {
+                if (planned_blocks == 0) {
+                    if (blk_spends > spend_cap) return error.SpendCapacity;
+                } else {
+                    if (blk_spends > spend_cap - planned_spends) break;
+                    if (blk_spends > spend_slot_cap -| planned_spends) break;
+                }
+            }
+            start_height = h;
+            expected_parent = parsed.header.parent;
+            planned_blocks += 1;
+            planned_entries += parsed.count;
+            planned_spends += blk_spends;
+            if (h == source.low_height) break;
+            h -= 1;
+        }
+        assert(planned_blocks >= 1 and planned_blocks <= self.blocks.len);
+        assert(start_height >= source.low_height and start_height <= source.high_height);
+        return start_height;
     }
 
     /// Unwinds the index to keep `base_height..=target_height`, restoring any shadowed txids.
@@ -618,27 +781,7 @@ pub const Index = struct {
         } else if (height == std.math.maxInt(u32)) {
             return error.InvalidHeight;
         }
-        if (raw_block.len == 0 or raw_block.len > c.max_block) return error.MalformedBlock;
-        if (parsed.count == 0 or parsed.transactions.len == 0) return error.MalformedBlock;
-        const hdr_len = parsed.header.raw.len;
-        const count_len = c.compact_len(parsed.count);
-        if (hdr_len + count_len + parsed.transactions.len != raw_block.len) {
-            return error.MalformedBlock;
-        }
-        const txs_start: u32 = @intCast(hdr_len + count_len);
-        if (parsed.header.raw.ptr != raw_block.ptr or
-            parsed.transactions.ptr != raw_block.ptr + txs_start)
-        {
-            if (!std.mem.eql(u8, parsed.header.raw, raw_block[0..hdr_len])) {
-                return error.MalformedBlock;
-            }
-            if (!std.mem.eql(u8, parsed.transactions, raw_block[txs_start..])) {
-                return error.MalformedBlock;
-            }
-        }
-        assert(txs_start < raw_block.len);
-        assert(raw_block.len - txs_start == parsed.transactions.len);
-        return txs_start;
+        return validate_block_layout(parsed, raw_block);
     }
 
     fn slice_from_catalog(
@@ -956,7 +1099,82 @@ fn entry_to_location(entry: *const Entry) Location {
     };
 }
 
-fn checked_tx_slice(raw_block: []const u8, offset: u32, len: u32) Error![]const u8 {
+/// Returns true if `err` represents a bounded table/block/entry capacity ceiling.
+pub fn is_capacity_error(err: Error) bool {
+    return switch (err) {
+        error.BlockCapacity,
+        error.EntryCapacity,
+        error.TableFull,
+        error.ProbeLimit,
+        error.SpendCapacity,
+        error.SpendTableFull,
+        error.SpendProbeLimit,
+        => true,
+        else => false,
+    };
+}
+
+/// Validates block framing consistency between `parsed` and `raw_block`, returning the byte
+/// offset of the first transaction within `raw_block`.
+pub fn validate_block_layout(parsed: *const block.Parsed, raw_block: []const u8) Error!u32 {
+    if (raw_block.len == 0 or raw_block.len > c.max_block) return error.MalformedBlock;
+    if (parsed.count == 0 or parsed.transactions.len == 0) return error.MalformedBlock;
+    const hdr_len = parsed.header.raw.len;
+    const count_len = c.compact_len(parsed.count);
+    if (hdr_len + count_len + parsed.transactions.len != raw_block.len) {
+        return error.MalformedBlock;
+    }
+    const txs_start: u32 = @intCast(hdr_len + count_len);
+    if (parsed.header.raw.ptr != raw_block.ptr or
+        parsed.transactions.ptr != raw_block.ptr + txs_start)
+    {
+        if (!std.mem.eql(u8, parsed.header.raw, raw_block[0..hdr_len])) {
+            return error.MalformedBlock;
+        }
+        if (!std.mem.eql(u8, parsed.transactions, raw_block[txs_start..])) {
+            return error.MalformedBlock;
+        }
+    }
+    assert(txs_start < raw_block.len);
+    assert(raw_block.len - txs_start == parsed.transactions.len);
+    return txs_start;
+}
+
+/// Counts non-null transparent inputs across non-coinbase transactions in one block without
+/// hashing transactions. Matches the exact spend count indexed by `Index.append_block`.
+pub fn count_block_spends(parsed: *const block.Parsed, raw_block: []const u8) Error!u32 {
+    const txs_start = try validate_block_layout(parsed, raw_block);
+    var reader = try c.Reader.init(raw_block[txs_start..]);
+    var spends: u32 = 0;
+    for (0..parsed.count) |i| {
+        const decoded = try block_tx.BlockTx.read(&reader);
+        if (i == 0) continue;
+        switch (decoded) {
+            .legacy => |*l| {
+                var ir = try c.Reader.init(l.inputs);
+                for (0..l.input_count) |_| {
+                    const inp = try tx.Input.read(&ir);
+                    if (!inp.prev.is_null()) spends += 1;
+                }
+                assert(ir.left() == 0);
+            },
+            .v7 => |*v| {
+                const tr = &v.view.transparent;
+                for (0..tr.input_count) |j| {
+                    if (!tr.legacy_input(@intCast(j)).prev.is_null()) spends += 1;
+                }
+                for (0..tr.pq_input_count) |j| {
+                    if (!tr.pq_input(@intCast(j)).prev.is_null()) spends += 1;
+                }
+            },
+        }
+    }
+    if (reader.left() != 0) return error.TrailingData;
+    assert(spends <= raw_block.len / 36);
+    return spends;
+}
+
+pub fn checked_tx_slice(raw_block: []const u8, offset: u32, len: u32) Error![]const u8 {
     if (len == 0 or offset > raw_block.len or len > raw_block.len - offset) {
         return error.CatalogMismatch;
     }
@@ -973,7 +1191,7 @@ fn probe_limit(slot_count: usize) u32 {
     return limit;
 }
 
-fn max_load(slot_count: usize) u32 {
+pub fn max_load(slot_count: usize) u32 {
     assert(slot_count >= 4 and std.math.isPowerOfTwo(slot_count));
     const limit: u32 = @intCast((slot_count * 3) / 4);
     assert(limit >= 3 and limit < slot_count);
@@ -997,7 +1215,7 @@ fn hash_outpoint(seed: u64, prev: *const tx.OutPoint) u32 {
     return @truncate(h ^ (h >> 32));
 }
 
-fn outpoint_eql(a: *const tx.OutPoint, b: *const tx.OutPoint) bool {
+pub fn outpoint_eql(a: *const tx.OutPoint, b: *const tx.OutPoint) bool {
     comptime assert(@sizeOf(c.Hash) == 32);
     comptime assert(@sizeOf(u32) == 4);
     return a.index == b.index and std.mem.eql(u8, &a.hash, &b.hash);
@@ -1935,4 +2153,8 @@ test "v7 modern regtest blocks and v7 legacy+PQ spend indexing, rebuild, raw loo
     try std.testing.expect(idx.lookup(v7_sp_tx.tx_ids.txid) == null);
     try std.testing.expect(!idx.is_spent(leg_prev));
     try std.testing.expect(!idx.is_spent(pq_prev));
+}
+
+test {
+    _ = @import("tx_lookup_window_test.zig");
 }

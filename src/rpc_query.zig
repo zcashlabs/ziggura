@@ -2,7 +2,7 @@
 //! `modern_regtest.Profile.phase7_default()` (`head.modern == true`) host view.
 //!
 //! Pure single-owner view into live `host.catalog`, `host.head`, `host.index`, and a
-//! synchronized `tx_lookup.Index`. No OS calls, no dynamic allocator, no recursion. All
+//! synchronized `tx_lookup.QueryIndex`. No OS calls, no dynamic allocator, no recursion. All
 //! returned slices and pointers inside `rpc_wire.Reply` borrow directly from `work` and
 //! `host.catalog` until the next `query()` call or chain mutation.
 //!
@@ -10,7 +10,7 @@
 //! - `getblockcount`, `getbestblockhash`, `getblockhash`
 //! - `getblockheader`, `getblock` (verbosity 0, 1, and 2 across v1..v6 and NU8 v7 blocks)
 //! - `getblockchaininfo`, `getinfo`, `z_gettreestate`
-//! - `getrawtransaction` (confirmed v1..v6 and v7 transactions incl. genesis via `tx_lookup.Index`)
+//! - `getrawtransaction` (v1..v7 and genesis via `tx_lookup.QueryIndex`)
 //!
 //! Server/mempool/mining methods (`getpeerinfo`, `getrawmempool`, `submitblock`, `generate`,
 //! `sendrawtransaction`) return `error.UnsupportedMethod` so the server layer handles them.
@@ -46,7 +46,7 @@ const peer = @import("peer.zig");
 const sapling = @import("sapling_tree.zig");
 const sprout = @import("sprout.zig");
 const block_tx = @import("v7_block_tx.zig");
-const tx_lookup = @import("tx_lookup.zig");
+const tx_lookup = @import("tx_lookup_service.zig");
 const rpc = @import("rpc_wire.zig");
 pub const trees = @import("rpc_query_trees.zig");
 pub const v7_profile = @import("rpc_query_v7.zig");
@@ -136,6 +136,7 @@ pub const Error = error{
     HeightOutOfRange,
     BlockNotFound,
     TransactionNotFound,
+    BlockHashRequired,
     UnsupportedVerbosity,
     UnsupportedTransactionVersion,
     HistoricalStateUnavailable,
@@ -226,6 +227,10 @@ pub fn to_rpc_error(err: Error) rpc.RpcError {
             .invalid_address_or_key,
             "Block not found",
         ),
+        error.BlockHashRequired => rpc.RpcError.from_code(
+            .invalid_parameter,
+            "Supply the block hash to check transactions outside the local index",
+        ),
         error.TransactionNotFound => rpc.RpcError.from_code(
             .invalid_address_or_key,
             "No such mempool or blockchain transaction",
@@ -314,7 +319,7 @@ pub fn bits_to_difficulty(network: rules.Network, bits: u32) Error!f64 {
 pub fn query(
     work: *Workspace,
     host: anytype,
-    lookup: *const tx_lookup.Index,
+    lookup: *const tx_lookup.QueryIndex,
     call: *const rpc.Call,
 ) Error!rpc.Reply {
     const view = try extract_view(host);
@@ -373,7 +378,7 @@ fn extract_view(host: anytype) Error!HostView {
 fn dispatch(
     work: *Workspace,
     view: *const HostView,
-    lookup: *const tx_lookup.Index,
+    lookup: *const tx_lookup.QueryIndex,
     call: *const rpc.Call,
 ) Error!rpc.Reply {
     assert(view.catalog.height == view.chain.height);
@@ -736,13 +741,20 @@ fn handle_z_gettreestate(
 fn handle_getrawtransaction(
     work: *Workspace,
     view: *const HostView,
-    lookup: *const tx_lookup.Index,
+    lookup: *const tx_lookup.QueryIndex,
     p: rpc.GetRawTransactionParams,
 ) Error!rpc.Reply {
-    const found = if (p.block_hash) |bh|
-        try lookup_tx_in_block(view.catalog, lookup, p.txid, bh)
-    else
-        try lookup_tx_any(view.catalog, lookup, p.txid);
+    const found = lookup.lookup_with_block(
+        view.catalog,
+        p.txid,
+        p.block_hash,
+    ) catch |err| switch (err) {
+        error.CatalogMismatch, error.IndexOutOfSync => return error.IndexOutOfSync,
+        error.TransactionNotFound => return error.TransactionNotFound,
+        error.BlockNotFound => return error.BlockNotFound,
+        error.CannotExcludeHistory => return error.BlockHashRequired,
+        else => return error.CorruptBlock,
+    };
 
     assert(found.location.height <= view.catalog.height);
     assert(found.bytes.len == found.location.len);
@@ -793,66 +805,6 @@ fn handle_getrawtransaction(
     };
 }
 
-fn lookup_tx_any(
-    cat: *const catalog.Catalog,
-    lookup: *const tx_lookup.Index,
-    txid: c.Hash,
-) Error!tx_lookup.RawTx {
-    if (lookup.block_count == 0 or lookup.base_height != 0) return error.IndexOutOfSync;
-    const tip_h = lookup.tip_height() orelse return error.IndexOutOfSync;
-    const tip_hash = lookup.tip_hash() orelse return error.IndexOutOfSync;
-    if (tip_h != cat.height) return error.IndexOutOfSync;
-    if (!std.mem.eql(u8, &tip_hash, &cat.tip())) return error.IndexOutOfSync;
-
-    const raw_opt = lookup.lookup_raw(cat, txid) catch |err| {
-        return if (err == error.CatalogMismatch) error.IndexOutOfSync else error.CorruptBlock;
-    };
-    const raw = raw_opt orelse return error.TransactionNotFound;
-    assert(raw.location.height <= cat.height);
-    assert(std.mem.eql(u8, &raw.location.txid, &txid));
-    return raw;
-}
-
-fn lookup_tx_in_block(
-    cat: *const catalog.Catalog,
-    lookup: *const tx_lookup.Index,
-    txid: c.Hash,
-    block_hash: c.Hash,
-) Error!tx_lookup.RawTx {
-    const height = cat.height_of(block_hash) orelse return error.BlockNotFound;
-    const tx_count = lookup.block_tx_count(height) orelse return error.IndexOutOfSync;
-    const slot = height - lookup.base_height;
-    if (!std.mem.eql(u8, &lookup.blocks[slot].block_hash, &block_hash)) {
-        return error.IndexOutOfSync;
-    }
-    const fast = lookup.lookup_raw(cat, txid) catch |err| {
-        return if (err == error.CatalogMismatch) error.IndexOutOfSync else error.CorruptBlock;
-    };
-    if (fast) |hit| {
-        if (hit.location.height == height) {
-            assert(std.mem.eql(u8, &hit.location.txid, &txid));
-            return hit;
-        }
-    }
-    const raw_block = cat.at(height) catch return error.CorruptBlock;
-    var i: u32 = 0;
-    while (i < tx_count) : (i += 1) {
-        const loc = lookup.block_entry(height, i) orelse return error.IndexOutOfSync;
-        if (std.mem.eql(u8, &loc.txid, &txid)) {
-            if (loc.len == 0 or
-                loc.offset > raw_block.len or
-                loc.len > raw_block.len - loc.offset)
-            {
-                return error.CorruptBlock;
-            }
-            const bytes = raw_block[loc.offset..][0..loc.len];
-            assert(bytes.len == loc.len);
-            return .{ .location = loc, .bytes = bytes };
-        }
-    }
-    return error.TransactionNotFound;
-}
-
 fn map_tree_error(err: trees.Error) Error {
     comptime assert(@intFromEnum(rules.Epoch.nu7) > @intFromEnum(rules.Epoch.nu6_3));
     return switch (err) {
@@ -876,9 +828,8 @@ const never: u64 = std.math.maxInt(u32);
 const test_journal_id: journal.JournalId = @splat(0x42);
 
 const TestTxMem = tx_lookup.Memory(.{
-    .blocks = 512,
-    .entries = 4096,
-    .slots = 8192,
+    .window = .{ .per_bank = .{ .blocks = 256, .entries = 2048, .slots = 4096 } },
+    .archive_filter_bytes = 1024,
 });
 
 fn expect_reply_encodes_valid_json(reply: rpc.Reply, out: []u8) ![]const u8 {
@@ -893,20 +844,20 @@ test "query compiles cleanly for both node.Production and node.Trial pointers" {
     const ProdFn = *const fn (
         *Workspace,
         *const node.Production,
-        *const tx_lookup.Index,
+        *const tx_lookup.QueryIndex,
         *const rpc.Call,
     ) Error!rpc.Reply;
     const TrialFn = *const fn (
         *Workspace,
         *node.Trial,
-        *const tx_lookup.Index,
+        *const tx_lookup.QueryIndex,
         *const rpc.Call,
     ) Error!rpc.Reply;
     const p: ProdFn = &struct {
         fn call(
             w: *Workspace,
             h: *const node.Production,
-            l: *const tx_lookup.Index,
+            l: *const tx_lookup.QueryIndex,
             req: *const rpc.Call,
         ) Error!rpc.Reply {
             return query(w, h, l, req);
@@ -916,7 +867,7 @@ test "query compiles cleanly for both node.Production and node.Trial pointers" {
         fn call(
             w: *Workspace,
             h: *node.Trial,
-            l: *const tx_lookup.Index,
+            l: *const tx_lookup.QueryIndex,
             req: *const rpc.Call,
         ) Error!rpc.Reply {
             return query(w, h, l, req);

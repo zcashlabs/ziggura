@@ -1,7 +1,7 @@
 //! Comprehensive tests for Zakura P2P v2 authenticated transaction relay (`v2_relay*.zig`).
 //!
 //! Exercises real public Mainnet v5 and v6 transactions loaded at runtime from `fixtures/nu7.zref`
-//! via `src/reference.zig`, full `admission.Workspace` + `txpool.Pool` + `tx_lookup.Index`
+//! via `src/reference.zig`, full `admission.Workspace` + `txpool.Pool` + `tx_lookup.QueryIndex`
 //! integration, protocol violation close rows, `HAVE_RATE` metering across `reopen`, two-stage
 //! request deadlines / park / readmitted stall close, stream resets, and deterministic seeded
 //! sequences with split-chunk framing.
@@ -19,7 +19,7 @@ const index = @import("index.zig");
 const ledger = @import("ledger.zig");
 const reference = @import("reference.zig");
 const tx = @import("transaction.zig");
-const tx_lookup = @import("tx_lookup.zig");
+const tx_lookup = @import("tx_lookup_service.zig");
 const txpool = @import("txpool.zig");
 const v2 = @import("v2.zig");
 const relay = @import("v2_relay.zig");
@@ -210,7 +210,10 @@ test "v2_relay: real Mainnet v5/v6 txs from nu7.zref with tx_lookup filter" {
     defer h.destroy();
     try h.handshake(1_000);
 
-    const LookupMem = tx_lookup.Memory(.{ .blocks = 8, .entries = 64, .slots = 128 });
+    const LookupMem = tx_lookup.Memory(.{
+        .window = .{ .per_bank = .{ .blocks = 8, .entries = 64, .slots = 128 } },
+        .archive_filter_bytes = 1024,
+    });
     const lmem = try testing.allocator.create(LookupMem);
     defer testing.allocator.destroy(lmem);
     var tx_idx = lmem.init(0xdead_beef);

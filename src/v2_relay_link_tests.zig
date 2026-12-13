@@ -1,7 +1,7 @@
 //! Deterministic tests for `v2_relay_link.zig` and `v2_relay_link_mux.zig`.
 //!
 //! Exercises actual `quic_streams.StreamMux` wire frame exchange (zero UDP/OS sockets),
-//! real `service.Trial` (`admission.Workspace` + `txpool.Pool` + `tx_lookup.Index`) validation,
+//! Trial (`admission.Workspace` + `txpool.Pool` + `tx_lookup.QueryIndex`) validation,
 //! chain tip changes, side-by-side coexistence with `v2_link.Link(node.Trial)` on a shared
 //! `StreamMux`, real public Mainnet v5/v6 transactions loaded at runtime from `fixtures/nu7.zref`
 //! via `src/reference.zig`, split-byte `accept_handoff` with coalesced `Hello`, and stream
@@ -22,7 +22,7 @@ const quic_wire_frame = @import("quic_wire_frame.zig");
 const reference = @import("reference.zig");
 const service = @import("service.zig");
 const tx = @import("transaction.zig");
-const tx_lookup = @import("tx_lookup.zig");
+const tx_lookup = @import("tx_lookup_service.zig");
 const txpool = @import("txpool.zig");
 const v2 = @import("v2.zig");
 const v2_link = @import("v2_link.zig");
@@ -564,7 +564,7 @@ const PoolOnlyValidator = struct {
 fn pump_nu7_context_pair(
     a_pool: *txpool.Pool,
     b_pool: *txpool.Pool,
-    b_idx: *const tx_lookup.Index,
+    b_idx: *const tx_lookup.QueryIndex,
 ) !struct { a_adm: u32, b_adm: u32 } {
     assert(a_pool.count > 0 and b_pool.count > 0);
     const Peer = TestMuxPeer(8, 8192);
@@ -638,7 +638,10 @@ test "v2_relay_link: real Mainnet v5 and v6 txs from nu7.zref over StreamMux" {
     var a_pool = a_pmem.init();
     var b_pool = b_pmem.init();
 
-    const LookupMem = tx_lookup.Memory(.{ .blocks = 8, .entries = 64, .slots = 128 });
+    const LookupMem = tx_lookup.Memory(.{
+        .window = .{ .per_bank = .{ .blocks = 8, .entries = 64, .slots = 128 } },
+        .archive_filter_bytes = 1024,
+    });
     const lmem = try testing.allocator.create(LookupMem);
     defer testing.allocator.destroy(lmem);
     var b_idx = lmem.init(0xcafe_babe);

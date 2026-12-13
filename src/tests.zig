@@ -16,6 +16,7 @@ test {
     _ = @import("v7_admission.zig");
     _ = @import("nu8_funding.zig");
     _ = @import("tx_lookup.zig");
+    _ = @import("tx_lookup_service.zig");
     _ = @import("modern_regtest.zig");
     _ = @import("v7_bridge.zig");
     _ = @import("v7_ledger.zig");
