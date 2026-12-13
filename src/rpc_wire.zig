@@ -74,6 +74,7 @@ pub const NodeInfo = encode.NodeInfo;
 pub const PoolTreeState = encode.PoolTreeState;
 pub const TreeStateInfo = encode.TreeStateInfo;
 pub const PeerInfo = encode.PeerInfo;
+pub const DiscoveryInfo = encode.DiscoveryInfo;
 pub const SubmitBlockReply = encode.SubmitBlockReply;
 
 pub const Method = call_codec.Method;

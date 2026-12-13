@@ -9,6 +9,10 @@ const tls = @import("quic_tls.zig");
 const Hub = @import("udp_hub.zig").Hub;
 const Host = @import("node.zig").Production;
 const PeerInfo = @import("rpc_wire.zig").PeerInfo;
+const DiscoveryInfo = @import("rpc_wire.zig").DiscoveryInfo;
+const discovery = @import("discovery_session.zig");
+const local_record = @import("discovery_local.zig");
+const attachment = @import("v2_link_discovery.zig");
 const quantum = 32;
 const dial_mod = @import("udp_dial.zig");
 const Service = @import("service.zig").Production;
@@ -20,6 +24,11 @@ pub const Endpoint = struct {
     hub: Hub,
     dial: dial_mod.Dial,
     relays: [Hub.max_peers]Relay,
+    directory: discovery.Book,
+    publisher: local_record.Local,
+    inbound: [Hub.max_peers]discovery.Session,
+    outbound: discovery.Session,
+    pruned_at: u64,
     dial_first: bool,
     identity: tls.ZakuraIdentity,
     fd: p.socket_t,
@@ -51,6 +60,8 @@ pub const Endpoint = struct {
         errdefer identity.wipe();
         try identity.init_in_place(seed);
         self.node_id = std.fmt.bytesToHex(identity.node_id, .lower);
+        self.publisher = .{};
+        self.pruned_at = 0;
         self.hub.init(owner.host, identity);
         self.hub.enable_relay(owner, &self.relays);
         self.dial_first = true;
@@ -58,6 +69,35 @@ pub const Endpoint = struct {
         self.reschedule = false;
         assert(self.port != 0);
         assert(port == 0 or self.port == port);
+    }
+
+    pub fn enable_discovery(self: *Endpoint, dir: std.fs.Dir, seconds: u64) !void {
+        assert(self.port != 0 and self.fd >= 0);
+        const publisher = &self.publisher;
+        const hub = &self.hub;
+        try publisher.init(&self.directory, &self.identity, .{
+            .dir = dir,
+            .network = hub.network,
+            .port = self.port,
+        }, seconds, std.crypto.random);
+        hub.enable_discovery(&self.directory, &self.inbound);
+        self.dial.enable_discovery(&self.directory, &self.outbound);
+        assert(self.directory.local_record() != null);
+    }
+
+    fn maintain_discovery(self: *Endpoint, seconds: u64) !void {
+        const publisher = &self.publisher;
+        if (!publisher.initialized) return;
+        const hub = &self.hub;
+        assert(hub.directory == &self.directory);
+        if (seconds != self.pruned_at) {
+            _ = self.directory.prune_expired(seconds);
+            self.pruned_at = seconds;
+        }
+        if (!publisher.is_fresh(seconds)) {
+            _ = try publisher.renew(&self.directory, &self.identity, seconds, std.crypto.random);
+        }
+        assert(publisher.next_renew_at() > seconds);
     }
 
     pub fn close(self: *Endpoint) void {
@@ -134,6 +174,7 @@ pub const Endpoint = struct {
     }
 
     pub fn advance(self: *Endpoint, host: *Host, now: u64, seconds: u64, events: i16) !void {
+        try self.maintain_discovery(seconds);
         self.hub.wall_seconds = seconds;
         if (events & (net.fatal | net.hup) != 0) return error.DatagramFailed;
         if (events & net.input != 0) {
@@ -160,6 +201,22 @@ pub const Endpoint = struct {
         self.reschedule = true;
     }
 
+    fn discovery_info(self: *Endpoint, ctl: *const attachment.Attachment) ?DiscoveryInfo {
+        const session = ctl.session() orelse return null;
+        assert(ctl.directory == &self.directory);
+        const progress = session.stats();
+        const entry = self.directory.get(session.peer_id);
+        assert(entry == null or !entry.?.is_local);
+        return .{
+            .hello_verified = progress.hellos_accepted > 0 and entry != null and entry.?.confirmed,
+            .remote_sequence = if (entry) |e| e.sequence else null,
+            .peers_received = progress.peers_received,
+            .records_imported = progress.records_imported,
+            .services_received = progress.services_received,
+            .known_peers = self.directory.count(),
+        };
+    }
+
     pub fn info(self: *Endpoint) []const PeerInfo {
         var n: u32 = 0;
         const hub = &self.hub;
@@ -168,7 +225,13 @@ pub const Endpoint = struct {
             const addr = std.fmt.bufPrint(&self.labels[n], "127.0.0.1:{d}", .{
                 slot.port,
             }) catch unreachable;
-            self.peers[n] = .{ .addr = addr, .inbound = true, .subver = "p2p-v2/5" };
+            const link = &slot.peer;
+            self.peers[n] = .{
+                .addr = addr,
+                .inbound = true,
+                .subver = "p2p-v2/5",
+                .discovery = self.discovery_info(&link.discovery_ctl),
+            };
             n += 1;
         }
         assert(n <= hub.count());
@@ -176,7 +239,13 @@ pub const Endpoint = struct {
             const remote = self.dial.active_port().?;
             const addr = std.fmt.bufPrint(&self.labels[n], "127.0.0.1:{d}", .{remote}) catch
                 unreachable;
-            self.peers[n] = .{ .addr = addr, .inbound = false, .subver = "p2p-v2/5" };
+            const link = &self.dial.peer;
+            self.peers[n] = .{
+                .addr = addr,
+                .inbound = false,
+                .subver = "p2p-v2/5",
+                .discovery = self.discovery_info(&link.discovery_ctl),
+            };
             n += 1;
         }
         assert(n <= capacity);

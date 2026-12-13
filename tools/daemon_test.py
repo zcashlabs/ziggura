@@ -88,8 +88,10 @@ class Rpc:
 
 
 @contextlib.contextmanager
-def serve(binary, chain, upstream=0, network="regtest", seeds=(), port=0):
+def serve(binary, chain, upstream=0, network="regtest", seeds=(), port=0, discover=False):
     command = [binary, "daemon", network, chain, str(port), "0", "0", str(upstream), *seeds]
+    if discover:
+        command.append("--discover")
     node = None
     with subprocess.Popen(command, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True) as process:

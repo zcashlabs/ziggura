@@ -14,6 +14,11 @@ test {
     _ = @import("endpoint.zig");
     _ = @import("transport.zig");
     _ = @import("peer_discovery.zig");
+    _ = @import("discovery_book.zig");
+    _ = @import("discovery_local.zig");
+    _ = @import("discovery_session.zig");
+    _ = @import("discovery_record.zig");
+    _ = @import("discovery_wire.zig");
     _ = @import("udp_dial.zig");
     _ = @import("v2_relay_link.zig");
     _ = @import("quic_lab.zig");

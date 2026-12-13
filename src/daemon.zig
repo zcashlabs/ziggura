@@ -25,6 +25,7 @@ pub const Config = struct {
     upstream: u16 = 0,
     seeds: [8]Seed = undefined,
     seed_count: u8 = 0,
+    discover: bool = false,
 
     pub fn parse(args: *std.process.ArgIterator) !Config {
         const peer = args.next() orelse return error.MissingPort;
@@ -36,6 +37,11 @@ pub const Config = struct {
         if (args.next()) |ms| config.duration_ms = try std.fmt.parseUnsigned(u64, ms, 10);
         if (args.next()) |port| config.upstream = try std.fmt.parseUnsigned(u16, port, 10);
         while (args.next()) |arg| {
+            if (std.mem.eql(u8, arg, "--discover")) {
+                if (config.discover) return error.DuplicateOption;
+                config.discover = true;
+                continue;
+            }
             if (config.seed_count == config.seeds.len) return error.SeedLimit;
             const split = std.mem.indexOfScalar(u8, arg, '@') orelse return error.InvalidSeed;
             const id = try @import("udp.zig").node_id(arg[0..split]);
@@ -146,6 +152,7 @@ const Loop = struct {
         const udp = &self.udp;
         try udp.init(&self.owner, dir, config.peer_port);
         defer udp.close();
+        if (config.discover) try udp.enable_discovery(dir, try clock.seconds());
         for (config.seeds[0..config.seed_count]) |seed| {
             if (seed.port == udp.port) return error.SelfConnection;
             try udp.dial.add(seed.port, seed.id);

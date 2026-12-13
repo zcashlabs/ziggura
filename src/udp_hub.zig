@@ -30,6 +30,7 @@
 //!   `zakura-network` (MIT OR Apache-2.0).
 
 const std = @import("std");
+const discovery = @import("discovery_session.zig");
 const assert = std.debug.assert;
 const c = @import("codec.zig");
 const rules = @import("rules.zig");
@@ -137,6 +138,8 @@ pub fn Core(comptime Host: type) type {
         stats_val: Stats,
         service: ?*Service,
         relays: ?*[max_peers]Relay,
+        directory: ?*discovery.Book,
+        sessions: ?*[max_peers]discovery.Session,
         wall_seconds: ?u64,
 
         /// Initializes `self` in place without copying large per-slot buffers onto the stack.
@@ -148,6 +151,8 @@ pub fn Core(comptime Host: type) type {
             self.identity = identity;
             self.service = null;
             self.relays = null;
+            self.directory = null;
+            self.sessions = null;
             self.wall_seconds = null;
             self.network = host.network;
             self.active_count = 0;
@@ -178,6 +183,17 @@ pub fn Core(comptime Host: type) type {
             self.service = owner;
             self.relays = relays;
             for (relays) |*relay| relay.disable();
+        }
+
+        pub fn enable_discovery(
+            self: *Self,
+            directory: *discovery.Book,
+            sessions: *[max_peers]discovery.Session,
+        ) void {
+            assert(self.initialized and self.active_count == 0);
+            assert(self.directory == null and self.sessions == null);
+            self.directory = directory;
+            self.sessions = sessions;
         }
 
         pub fn announce(self: *Self, ids: @import("txpool.zig").Ids) void {
@@ -512,6 +528,10 @@ pub fn Core(comptime Host: type) type {
                 const relays = self.relays.?;
                 assert(owner.host == host);
                 peer.enable_relay(owner, &relays[idx]);
+            }
+            if (self.directory) |directory| {
+                const sessions = self.sessions.?;
+                peer.enable_discovery(directory, &sessions[idx]);
             }
             slot.served_stamp = capture_tip_stamp(host);
             slot.stage = .serving;

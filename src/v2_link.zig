@@ -23,6 +23,7 @@ const v2_relay_link = @import("v2_relay_link.zig");
 const link_mux = @import("v2_link_mux.zig");
 const link_relay = @import("v2_link_relay.zig");
 const link_sync = @import("v2_link_sync.zig");
+const discovery = @import("v2_link_discovery.zig");
 
 pub const Role = v2_exchange.Role;
 pub const CloseAction = v2_exchange.CloseAction;
@@ -145,6 +146,7 @@ pub fn Link(comptime Host: type) type {
         exchange: v2_exchange.Exchange = undefined,
         sync_ctl: SyncField = if (supports_reorg) .{} else {},
         relay_ctl: RelayField = if (supports_relay) .{} else {},
+        discovery_ctl: discovery.Attachment = .{},
         discards: link_mux.DiscardSet = .{},
         pending_tx: link_mux.PendingTx = .{},
         tx_buf: [link_mux.max_tx_bytes]u8 = undefined,
@@ -173,6 +175,8 @@ pub fn Link(comptime Host: type) type {
             if (config.handshake_override) |hs| ex_cfg.handshake = hs;
             // Negotiate `cap_tx_relay` ONLY when the caller explicitly invokes `enable_relay`.
             ex_cfg.handshake.supported_capabilities &= ~v2_relay.cap_tx_relay;
+            ex_cfg.handshake.supported_capabilities &= ~discovery.capability;
+            self.discovery_ctl = .{};
             ex_cfg.selected_protocol = proto;
             ex_cfg.limits = config.limits;
             ex_cfg.control_timeout_ms = config.control_timeout_ms;
@@ -232,6 +236,19 @@ pub fn Link(comptime Host: type) type {
             assert(self.relay_ctl.is_attached());
         }
 
+        /// Enable signed records before either side writes the control greeting.
+        pub fn enable_discovery(
+            self: *Self,
+            book: *discovery.Book,
+            storage: *discovery.Session,
+        ) void {
+            comptime assert(supports_relay);
+            assert(self.phase == .handshaking);
+            assert(self.exchange.ctrl.phase == .sending_hello or
+                self.exchange.ctrl.phase == .awaiting_control_stream);
+            self.discovery_ctl.enable(&self.exchange, book, storage);
+        }
+
         /// Queues one newly admitted mempool transaction for immediate `Have` announcement.
         pub fn announce_tx(self: *Self, ids: txpool.Ids) bool {
             assert(self.discards.len <= link_mux.max_discard_streams);
@@ -280,13 +297,16 @@ pub fn Link(comptime Host: type) type {
         pub fn next_wake_ms(self: *const Self, now_ms: u64) ?u64 {
             assert(self.discards.len <= link_mux.max_discard_streams);
             if (comptime !supports_relay) return null;
-            if (self.is_closed() or !self.relay_ctl.is_attached()) return null;
-            const d = self.relay_ctl.next_wake_ms(
+            if (self.is_closed()) return null;
+            var next = self.relay_ctl.next_wake_ms(
                 now_ms,
                 self.exchange.ctrl.config.prelude_timeout_ms,
             );
-            assert(self.relay_ctl.is_attached());
-            return d;
+            if (self.discovery_ctl.session()) |s| {
+                if (s.next_wake_ms(now_ms)) |wake| next = @min(wake, next orelse wake);
+            }
+            assert(self.phase != .closed);
+            return next;
         }
 
         /// Returns whether proactive sync streams have been opened so relay may open bidi streams.
@@ -389,6 +409,7 @@ pub fn Link(comptime Host: type) type {
                 };
             }
             if (comptime supports_relay) self.relay_ctl.close_local();
+            self.discovery_ctl.close();
             self.pending_tx.clear();
             assert(self.is_closed());
         }
@@ -419,7 +440,7 @@ pub fn Link(comptime Host: type) type {
             }
             if (self.exchange.is_established()) {
                 self.phase = .established;
-                try self.init_relay_if_ready(now_ms);
+                try self.start_services(mux.config.role, now_ms, now_seconds);
             }
 
             // Step 2: admit any pipelined peer service/relay streams and read all active ones.
@@ -431,7 +452,7 @@ pub fn Link(comptime Host: type) type {
             // Step 3: plan follow requests (if applicable) and drain outbound actions.
             if (self.exchange.is_established()) {
                 self.phase = .established;
-                try self.init_relay_if_ready(now_ms);
+                try self.start_services(mux.config.role, now_ms, now_seconds);
                 if (self.mode == .follow) {
                     if (comptime supports_reorg) {
                         self.sync_ctl.plan_step(
@@ -453,6 +474,7 @@ pub fn Link(comptime Host: type) type {
             }
             try self.drain_outbound(host, mux, now_ms);
             try self.pump_relay(mux, now_ms, now_seconds);
+            try self.pump_discovery(host, mux, now_ms, now_seconds);
             _ = mux.reap_closed();
             self.refresh_progress(host);
             assert(self.exchange.ctrl.rx_buf.ptr == (&self.control_rx).ptr);
@@ -550,7 +572,7 @@ pub fn Link(comptime Host: type) type {
                 );
                 self.seen_peer_bidi_seq += 1;
                 if (comptime supports_relay) {
-                    if (self.relay_ctl.needs_sniffing()) {
+                    if (self.relay_ctl.needs_sniffing() or self.discovery_ctl.active) {
                         if (!self.relay_ctl.sniffer.add(sid, now_ms)) {
                             self.discards.add(sid);
                             link_mux.abort_mux_stream(mux, sid, v2_exchange.control.close_resource);
@@ -974,9 +996,20 @@ pub fn Link(comptime Host: type) type {
             assert(self.discards.len <= link_mux.max_discard_streams);
         }
 
-        fn init_relay_if_ready(self: *Self, now_ms: u64) Error!void {
+        fn start_services(
+            self: *Self,
+            role: quic_streams.Role,
+            now_ms: u64,
+            now_seconds: u64,
+        ) Error!void {
             assert(self.exchange.is_established());
             if (comptime !supports_relay) return;
+            self.discovery_ctl.activate(
+                &self.exchange,
+                role,
+                now_ms,
+                now_seconds,
+            ) catch return self.discovery_fault();
             if (!self.relay_ctl.is_attached() or self.relay_ctl.initialized) return;
             const neg = self.exchange.negotiated() orelse return;
             const relay_role: v2_relay.Role = if (self.role == .initiator)
@@ -998,7 +1031,8 @@ pub fn Link(comptime Host: type) type {
             now_seconds: u64,
         ) Error!void {
             if (comptime !supports_relay) return;
-            if (!self.relay_ctl.is_attached() or self.is_closed()) return;
+            if (self.is_closed()) return;
+            if (!self.relay_ctl.is_attached() and !self.discovery_ctl.active) return;
             const timeout_ms = self.exchange.ctrl.config.prelude_timeout_ms;
             for (0..link_relay.max_sniff_streams) |_| {
                 if (self.is_closed()) return;
@@ -1011,6 +1045,16 @@ pub fn Link(comptime Host: type) type {
                 switch (out) {
                     .none => break,
                     .relay_handoff => |handoff| {
+                        if (!self.relay_ctl.needs_sniffing()) {
+                            self.discards.add(handoff.stream_id);
+                            link_mux.abort_mux_stream(
+                                mux,
+                                handoff.stream_id,
+                                v2_exchange.control.close_bad_prelude,
+                            );
+                            self.progress.streams_rejected +|= 1;
+                            continue;
+                        }
                         const ad = self.relay_ctl.adapter.?;
                         ad.accept_handoff(handoff, now_ms) catch {
                             self.discards.add(handoff.stream_id);
@@ -1048,6 +1092,13 @@ pub fn Link(comptime Host: type) type {
             now_seconds: u64,
         ) Error!void {
             assert(es.len <= link_relay.sniff_bytes);
+            const handled = self.discovery_ctl.accept(
+                es.stream_id,
+                es.bytes[0..es.len],
+                es.fin,
+                now_ms,
+            ) catch return self.discovery_fault();
+            if (handled) return;
             self.exchange.on_stream_opened(es.stream_id, now_ms) catch |err| switch (err) {
                 error.PendingStreamsFull => {
                     self.discards.add(es.stream_id);
@@ -1099,6 +1150,35 @@ pub fn Link(comptime Host: type) type {
             }
             assert(self.discards.len <= link_mux.max_discard_streams);
             assert(!ad.is_closed());
+        }
+
+        fn pump_discovery(
+            self: *Self,
+            host: *Host,
+            mux: *quic_streams.StreamMux,
+            now_ms: u64,
+            now_seconds: u64,
+        ) Error!void {
+            if (comptime !supports_relay) return;
+            const s = self.discovery_ctl.session() orelse return;
+            if (!self.can_open_relay_streams()) return;
+            assert(self.exchange.is_established());
+            s.set_local_summaries(discovery.summaries(&self.exchange, &host.catalog));
+            s.pump(mux, now_ms, now_seconds) catch return self.discovery_fault();
+            assert(self.discovery_ctl.active);
+        }
+
+        fn discovery_fault(self: *Self) error{Closed} {
+            assert(self.discovery_ctl.directory != null);
+            self.discovery_ctl.close();
+            self.close_info = .{
+                .error_code = v2_exchange.control.close_bad_prelude,
+                .reason = .stream_protocol_fault,
+            };
+            self.phase = .closed;
+            self.pending_tx.clear();
+            assert(self.is_closed());
+            return error.Closed;
         }
 
         fn close_from_relay(self: *Self) void {

@@ -282,7 +282,17 @@ pub const TreeStateInfo = struct {
     ironwood: ?PoolTreeState = null,
 };
 
+pub const DiscoveryInfo = struct {
+    hello_verified: bool,
+    remote_sequence: ?u64,
+    peers_received: u32,
+    records_imported: u32,
+    services_received: u32,
+    known_peers: u16,
+};
+
 pub const PeerInfo = struct {
+    discovery: ?DiscoveryInfo = null,
     addr: []const u8,
     subver: ?[]const u8 = null,
     version: ?u32 = null,
@@ -1080,6 +1090,25 @@ fn write_peer_info(w: *json.Writer, peer: *const PeerInfo) Error!void {
     try w.put_bool(peer.inbound);
     try w.put_key("startingheight", false);
     try w.put_int(i64, peer.starting_height);
+    if (peer.discovery) |d| {
+        try w.put_key("discovery", false);
+        try w.put_byte('{');
+        try w.put_key("hello_verified", true);
+        try w.put_bool(d.hello_verified);
+        if (d.remote_sequence) |sequence| {
+            try w.put_key("remote_sequence", false);
+            try w.put_int(u64, sequence);
+        }
+        try w.put_key("peers_received", false);
+        try w.put_int(u32, d.peers_received);
+        try w.put_key("records_imported", false);
+        try w.put_int(u32, d.records_imported);
+        try w.put_key("services_received", false);
+        try w.put_int(u32, d.services_received);
+        try w.put_key("known_peers", false);
+        try w.put_int(u16, d.known_peers);
+        try w.put_byte('}');
+    }
     if (peer.ping_time) |pt| {
         try w.put_key("pingtime", false);
         try w.put_f64(pt);

@@ -10,6 +10,7 @@ from pathlib import Path
 
 from daemon_test import run, serve
 from interop import LAB, NODE, Reference, terminate
+from signed_discovery_test import discovery
 
 
 def wait_for(api, name, expected, timeout=30):
@@ -70,18 +71,21 @@ def relay(source, target, transactions, known, label):
     print("PASS", label, len(transactions), "signed transactions, raw bytes matched", flush=True)
 
 
-def exercise(ref, binary, root, tip, payments, quic, zig_mines):
+def exercise(ref, binary, root, tip, payments, quic, zig_mines, discover):
     chain = root / "zig.db"
     run(binary, "init", chain, network="modern")
     ref.wait(1800)
     assert ref.call("getbestblockhash") == tip
     peers = (f"{NODE}@{ref.udp}",) if quic else ()
     upstream = 0 if quic else ref.tcp
-    with serve(binary, chain, upstream, "modern", peers) as zig:
+    with serve(binary, chain, upstream, "modern", peers, discover=discover) as zig:
         wait_for(zig, "getbestblockhash", tip, 90)
         print("PASS initial sync", "QUIC" if quic else "TCP", "height 1800", flush=True)
         for api in (zig, ref):
             wait_for(api, "getrawmempool", set())
+        if discover:
+            discovery(zig, False, ref)
+            print("PASS signed stock Hello, Peers and Services", flush=True)
         known = set()
         half = len(payments) // 2
         relay(zig, ref, payments[:half], known, "Zig to stock")
@@ -110,10 +114,13 @@ def main():
     parser.add_argument("--payments", type=Path, required=True)
     parser.add_argument("--bin", type=Path, default=Path("zig-out/bin/zakura-zig"))
     parser.add_argument("--quic", action="store_true")
+    parser.add_argument("--discover", action="store_true")
     parser.add_argument("--zig-mines", action="store_true")
     parser.add_argument("--count", type=int, default=1, choices=range(1, 17), metavar="N",
                         help="transactions per kind and direction")
     args = parser.parse_args()
+    if args.discover and not args.quic:
+        parser.error("--discover requires --quic")
     LAB.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=LAB, prefix="stock-relay-") as directory:
         root = Path(directory)
@@ -122,7 +129,7 @@ def main():
                         force_mempool=True, quic=args.quic)
         try:
             exercise(ref, args.bin.resolve(strict=True), root, tip, payments, args.quic,
-                     args.zig_mines)
+                     args.zig_mines, args.discover)
         except BaseException:
             print(ref.log.read_text(errors="replace")[-1400:])
             raise

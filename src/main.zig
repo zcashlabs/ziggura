@@ -34,7 +34,7 @@ const help =
     \\  proptest SEED [CASES [MODEL]]    use core, headers, pool, v7, or all
     \\  simulate SEED [CASES]            replay selected network and crash cases
     \\  powercut SEED [STEPS]            test reordered, short and failed disk operations
-    \\  daemon NETWORK LOG PORT RPC_PORT [DURATION_MS [TCP_PORT [QUIC_ID@PORT ...]]]
+    \\  daemon NETWORK LOG PORT RPC_PORT [DURATION_MS [TCP_PORT [QUIC_ID@PORT ...] [--discover]]]
     \\  init NETWORK LOG                 create a new chain at genesis
     \\  status NETWORK LOG               reopen and verify the selected chain
     \\  import NETWORK LOG BLOCK...      verify and commit from raw block files

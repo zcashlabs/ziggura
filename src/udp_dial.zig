@@ -28,6 +28,7 @@
 //!   `zakura-quic` v3.0.0 and `zakura-network` (MIT OR Apache-2.0).
 
 const std = @import("std");
+const discovery = @import("discovery_session.zig");
 const assert = std.debug.assert;
 const rules = @import("rules.zig");
 const node = @import("node.zig");
@@ -104,6 +105,8 @@ pub fn Core(comptime Host: type) type {
         client: quic.Client,
         peer: Link,
         relay: Relay,
+        directory: ?*discovery.Book,
+        discovery_storage: ?*discovery.Session,
         inbox: [quic.max_datagram]u8,
         book: Book,
         owner: *Service,
@@ -144,6 +147,8 @@ pub fn Core(comptime Host: type) type {
             rel.disable();
             @memset(&self.inbox, 0);
             self.owner = owner;
+            self.directory = null;
+            self.discovery_storage = null;
             self.identity = identity;
             self.network = host.network;
             self.stage = .idle;
@@ -159,6 +164,17 @@ pub fn Core(comptime Host: type) type {
             self.initialized = true;
             assert(self.stage == .idle and self.active_lease_id == 0);
             assert(book.count() == 0);
+        }
+
+        pub fn enable_discovery(
+            self: *Self,
+            directory: *discovery.Book,
+            storage: *discovery.Session,
+        ) void {
+            assert(self.initialized and self.stage == .idle);
+            assert(self.directory == null and self.discovery_storage == null);
+            self.directory = directory;
+            self.discovery_storage = storage;
         }
 
         /// Registers a configured private loopback seed `(127.0.0.1:port, authenticated_id)`.
@@ -451,6 +467,9 @@ pub fn Core(comptime Host: type) type {
                 return;
             };
             peer.enable_relay(self.owner, &self.relay);
+            if (self.directory) |directory| {
+                peer.enable_discovery(directory, self.discovery_storage.?);
+            }
             self.stage = .following;
             self.last_keepalive_us = now_us;
             self.link_established_reported = false;
