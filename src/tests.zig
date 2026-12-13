@@ -1,6 +1,7 @@
 test {
     _ = @import("reference.zig");
     _ = @import("chain_stream.zig");
+    _ = @import("early_chain_test.zig");
     _ = @import("rpc_wire.zig");
     _ = @import("rpc.zig");
     _ = @import("relay_driver.zig");

@@ -32,7 +32,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const codec = @import("codec.zig");
-const digest = @import("digest.zig");
+const sighash = @import("sighash.zig");
 const rules = @import("rules.zig");
 const tx = @import("transaction.zig");
 
@@ -41,8 +41,6 @@ pub const ed25519 = @import("sprout_ed25519.zig");
 
 pub const Tree = tree.Tree;
 pub const Ed25519Rule = ed25519.Rule;
-
-const Sha256 = std.crypto.hash.sha2.Sha256;
 
 /// Sprout note commitment Merkle tree depth (29).
 pub const merkle_depth: u8 = tree.depth;
@@ -77,10 +75,6 @@ const off_vmac1: u32 = 272;
 const off_proof: u32 = 304;
 
 const overwinter_flag: u32 = 0x8000_0000;
-const sighash_all: u32 = 0x01;
-const sapling_spend_v4_stride: u32 = 384;
-const sapling_spend_v4_prefix: u32 = 320;
-const sapling_output_v4_stride: u32 = 948;
 
 comptime {
     assert(off_proof == 304);
@@ -343,13 +337,12 @@ pub fn groth16_primary_input_bytes(
 /// spent transparent `Coin` metadata.
 pub fn joinsplit_sighash(t: *const tx.Tx, branch_id: u32) Error!codec.Hash {
     if (t.version < 2 or t.version > 4) return error.UnsupportedVersion;
-    try validate_tx_for_sighash(t, branch_id);
-    const out = if (t.version == 2)
-        try legacy_v2_sighash(t)
-    else blk: {
-        assert(t.version == 3 or t.version == 4);
-        break :blk try overwinter_v3_v4_sighash(t, branch_id);
+    _ = try Bundle.from_tx(t);
+    const out = sighash.joinsplit(t, branch_id) catch |err| switch (err) {
+        error.InvalidBranch => return error.InvalidBranch,
+        else => return error.MalformedTransaction,
     };
+    assert(t.version >= 2 and t.version <= 4);
     assert(out.len == 32);
     return out;
 }
@@ -400,211 +393,6 @@ fn is_coinbase_safe(t: *const tx.Tx) Error!bool {
     assert(t.inputs.len >= 41);
     assert(t.input_count == 1);
     return prev.is_null();
-}
-
-fn validate_tx_for_sighash(t: *const tx.Tx, branch_id: u32) Error!void {
-    assert(t.version >= 2 and t.version <= 4);
-    if (t.raw.len > codec.max_block) return error.MalformedTransaction;
-    if (t.inputs.len > codec.max_block or t.outputs.len > codec.max_block) {
-        return error.MalformedTransaction;
-    }
-
-    const expected_hdr_len: u32 = if (t.version == 2) 4 else 8;
-    if (t.header.len != expected_hdr_len) return error.MalformedTransaction;
-    const expected_ver: u32 = if (t.version >= 3) overwinter_flag | t.version else t.version;
-    if (std.mem.readInt(u32, t.header[0..4], .little) != expected_ver) {
-        return error.MalformedTransaction;
-    }
-    if (t.version == 2) {
-        if (t.branch != 0 or t.expiry != 0) return error.MalformedTransaction;
-    } else {
-        if (std.mem.readInt(u32, t.header[4..8], .little) != tx.groups[t.version]) {
-            return error.MalformedTransaction;
-        }
-        if (t.branch != 0) return error.MalformedTransaction;
-        if (branch_id == 0) return error.InvalidBranch;
-    }
-
-    var out_reader = codec.Reader.init(t.outputs) catch return error.MalformedTransaction;
-    var out_i: u32 = 0;
-    while (out_i < t.output_count) : (out_i += 1) {
-        _ = tx.Output.read(&out_reader) catch return error.MalformedTransaction;
-    }
-    if (out_reader.left() != 0) return error.MalformedTransaction;
-
-    if (t.version == 4) {
-        try validate_v4_sapling_slices(&t.sapling);
-    } else if (!is_empty_sapling(&t.sapling)) {
-        return error.MalformedTransaction;
-    }
-    if (!is_empty_actions(&t.orchard) or !is_empty_actions(&t.ironwood)) {
-        return error.MalformedTransaction;
-    }
-    _ = try Bundle.from_tx(t);
-    assert(out_reader.pos == t.outputs.len);
-}
-
-fn is_empty_sapling(s: *const tx.Sapling) bool {
-    const empty = s.spend_count == 0 and s.output_count == 0 and s.balance == 0 and
-        s.spends.len == 0 and s.outputs.len == 0 and s.anchor.len == 0 and s.auth.len == 0;
-    if (empty) assert(s.spends.len == 0 and s.outputs.len == 0);
-    return empty;
-}
-
-fn is_empty_actions(a: *const tx.Actions) bool {
-    const empty = a.count == 0 and a.items.len == 0 and a.flags == 0 and a.balance == 0 and
-        a.anchor.len == 0 and a.proof.len == 0 and a.auth.len == 0;
-    if (empty) assert(a.items.len == 0 and a.auth.len == 0);
-    return empty;
-}
-
-fn validate_v4_sapling_slices(s: *const tx.Sapling) Error!void {
-    if (s.balance < -codec.max_money or s.balance > codec.max_money) {
-        return error.MalformedTransaction;
-    }
-    if (s.anchor.len != 0) return error.MalformedTransaction;
-    if (s.spends.len != @as(u64, s.spend_count) * sapling_spend_v4_stride) {
-        return error.MalformedTransaction;
-    }
-    if (s.outputs.len != @as(u64, s.output_count) * sapling_output_v4_stride) {
-        return error.MalformedTransaction;
-    }
-    const expected_auth: u32 = if (s.spend_count + s.output_count > 0) 64 else 0;
-    if (s.auth.len != expected_auth) return error.MalformedTransaction;
-    assert(s.spends.len <= codec.max_block);
-    assert(s.outputs.len <= codec.max_block);
-}
-
-fn legacy_v2_sighash(t: *const tx.Tx) Error!codec.Hash {
-    assert(t.version == 2 and t.header.len == 4);
-    var hasher = Sha256.init(.{});
-    hasher.update(t.header);
-
-    update_sha_compact(&hasher, t.input_count);
-    var reader = codec.Reader.init(t.inputs) catch return error.MalformedTransaction;
-    var i: u32 = 0;
-    while (i < t.input_count) : (i += 1) {
-        const tx_in = tx.Input.read(&reader) catch return error.MalformedTransaction;
-        hasher.update(tx_in.raw[0..36]);
-        hasher.update(&[_]u8{0});
-        hasher.update(tx_in.raw[tx_in.raw.len - 4 ..]);
-    }
-    if (reader.left() != 0) return error.MalformedTransaction;
-
-    update_sha_compact(&hasher, t.output_count);
-    hasher.update(t.outputs);
-    update_sha_u32(&hasher, t.lock_time);
-
-    const js_count: u32 = @intCast(@divExact(t.joinsplits.len, joinsplit_v2_len));
-    update_sha_compact(&hasher, js_count);
-    if (js_count > 0) {
-        assert(t.join_key.len == 32);
-        // zcashd CTransactionSignatureSerializer serializes 64 zero bytes for joinSplitSig.
-        const zero_sig: [64]u8 = @splat(0);
-        hasher.update(t.joinsplits);
-        hasher.update(t.join_key);
-        hasher.update(&zero_sig);
-    }
-    update_sha_u32(&hasher, sighash_all);
-
-    var first: codec.Hash = undefined;
-    var second: codec.Hash = undefined;
-    hasher.final(&first);
-    Sha256.hash(&first, &second, .{});
-    assert(reader.pos == t.inputs.len);
-    return second;
-}
-
-fn overwinter_v3_v4_sighash(t: *const tx.Tx, branch_id: u32) Error!codec.Hash {
-    assert((t.version == 3 or t.version == 4) and t.header.len == 8);
-    assert(branch_id != 0);
-
-    var prevouts = codec.hash_init("ZcashPrevoutHash".*);
-    var sequences = codec.hash_init("ZcashSequencHash".*);
-    var reader = codec.Reader.init(t.inputs) catch return error.MalformedTransaction;
-    var i: u32 = 0;
-    while (i < t.input_count) : (i += 1) {
-        const tx_in = tx.Input.read(&reader) catch return error.MalformedTransaction;
-        prevouts.update(tx_in.raw[0..36]);
-        sequences.update(tx_in.raw[tx_in.raw.len - 4 ..]);
-    }
-    if (reader.left() != 0) return error.MalformedTransaction;
-
-    const hash_prevouts = digest.finish(&prevouts);
-    const hash_sequences = digest.finish(&sequences);
-    const hash_outputs = codec.digest("ZcashOutputsHash", .{t.outputs});
-    const hash_joinsplits = if (t.joinsplits.len > 0)
-        codec.digest("ZcashJSplitsHash", .{ t.joinsplits, t.join_key })
-    else
-        codec.zero;
-
-    var h = codec.hash_init(digest.personal("ZcashSigHash", branch_id));
-    h.update(t.header);
-    h.update(&hash_prevouts);
-    h.update(&hash_sequences);
-    h.update(&hash_outputs);
-    h.update(&hash_joinsplits);
-    if (t.version == 4) {
-        const spends_h = hash_sapling_v4_spends(&t.sapling);
-        const outputs_h = if (t.sapling.output_count > 0)
-            codec.digest("ZcashSOutputHash", .{t.sapling.outputs})
-        else
-            codec.zero;
-        h.update(&spends_h);
-        h.update(&outputs_h);
-    }
-    update_blake_u32(&h, t.lock_time);
-    update_blake_u32(&h, t.expiry);
-    if (t.version == 4) update_blake_i64(&h, t.sapling.balance);
-    update_blake_u32(&h, sighash_all);
-    assert(reader.pos == t.inputs.len);
-    return digest.finish(&h);
-}
-
-fn hash_sapling_v4_spends(s: *const tx.Sapling) codec.Hash {
-    assert(s.spends.len == @as(u64, s.spend_count) * sapling_spend_v4_stride);
-    if (s.spend_count == 0) return codec.zero;
-    var hasher = codec.hash_init("ZcashSSpendsHash".*);
-    var i: u32 = 0;
-    while (i < s.spend_count) : (i += 1) {
-        const off: u32 = i * sapling_spend_v4_stride;
-        hasher.update(s.spends[off .. off + sapling_spend_v4_prefix]);
-    }
-    assert(i == s.spend_count);
-    return digest.finish(&hasher);
-}
-
-fn update_sha_u32(h: *Sha256, value: u32) void {
-    comptime assert(@sizeOf(u32) == 4);
-    var buf: [4]u8 = undefined;
-    std.mem.writeInt(u32, &buf, value, .little);
-    assert(std.mem.readInt(u32, &buf, .little) == value);
-    h.update(&buf);
-}
-
-fn update_sha_compact(h: *Sha256, value: u64) void {
-    var buf: [9]u8 = undefined;
-    var writer = codec.Writer{ .bytes = &buf };
-    writer.compact(value) catch unreachable;
-    assert(writer.pos >= 1 and writer.pos <= 9);
-    assert(writer.written().len == writer.pos);
-    h.update(writer.written());
-}
-
-fn update_blake_u32(h: *codec.Blake, value: u32) void {
-    comptime assert(@sizeOf(u32) == 4);
-    var buf: [4]u8 = undefined;
-    std.mem.writeInt(u32, &buf, value, .little);
-    assert(std.mem.readInt(u32, &buf, .little) == value);
-    h.update(&buf);
-}
-
-fn update_blake_i64(h: *codec.Blake, value: i64) void {
-    comptime assert(@sizeOf(i64) == 8);
-    var buf: [8]u8 = undefined;
-    std.mem.writeInt(i64, &buf, value, .little);
-    assert(std.mem.readInt(i64, &buf, .little) == value);
-    h.update(&buf);
 }
 
 // -----------------------------------------------------------------------------
@@ -863,7 +651,6 @@ pub fn validate_tx(
 // Unit, Known-Answer, Real-Transaction (Mainnet / Testnet / nu7.zref), and Property Tests
 // -----------------------------------------------------------------------------
 
-const sighash = @import("sighash.zig");
 const block = @import("block.zig");
 const reference = @import("reference.zig");
 const vectors = @import("sprout_vectors.zig");
@@ -1092,6 +879,23 @@ test "real Mainnet V2 block 396 JoinSplit: decode, sighash, Ed25519, tree, and s
     );
     const sh_got = try joinsplit_sighash(&parsed, 0);
     try std.testing.expectEqualSlices(u8, &sh_want, &sh_got);
+
+    // The transparent input signs the same zero placeholder. The expected
+    // digest comes from a separate Python serialization of the h285 spend.
+    var p2pk: [35]u8 = undefined;
+    _ = try std.fmt.hexToBytes(
+        &p2pk,
+        "2102bdbbb2eb3066bb138d31349ce32b7f05871ac08cfb382023155249b213417d82ac",
+    );
+    const coins = [_]sighash.Coin{.{ .value = 14_250_000, .script = &p2pk }};
+    const transparent = try sighash.compute(&parsed, 0, &coins, .{
+        .index = 0,
+        .hash_type = sighash.all,
+        .script_code = &p2pk,
+    });
+    try std.testing.expectEqual(hex_to_hash(
+        "3e4e984c94f6772ee5cbf57bc9a19280e75aa4342353af84df9c003802885b14",
+    ), transparent);
 
     // Verify real Mainnet Ed25519 signature under both historical pre-ZIP-215 and ZIP 215.
     try verify_signature(&parsed, .sprout);

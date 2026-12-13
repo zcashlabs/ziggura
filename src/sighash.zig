@@ -226,6 +226,25 @@ pub fn compute(t: *const tx.Tx, branch: u32, coins: []const Coin, input: ?Input)
     return prepared.compute(t, coins, input);
 }
 
+/// JoinSplit signatures do not need UTXO data. The V2 hash serializes the same
+/// zero signature as a transparent input. V3 and V4 omit the input-specific part.
+pub fn joinsplit(t: *const tx.Tx, branch: u32) Error!Hash {
+    if (t.version < 2 or t.version > 4) return error.UnsupportedVersion;
+    try validate_tx(t, branch);
+    const data: Precomputed = if (t.version == 2)
+        .{ .legacy = {} }
+    else
+        .{ .overwinter = try precompute_overwinter(t) };
+    const prepared = build_prepared(t, branch, is_coinbase_slice(t), data);
+    assert(prepared.version == t.version);
+    assert(prepared.input_count == t.input_count);
+    return switch (prepared.data) {
+        .legacy => compute_legacy(&prepared, null, t, null),
+        .overwinter => |*ov| compute_overwinter(&prepared, ov, null, t, &.{}, null),
+        .modern => unreachable,
+    };
+}
+
 pub fn is_canonical_hash_type(hash_type: u8) bool {
     const base = hash_type & ~anyone_can_pay;
     const valid = base == all or base == none or base == single;
@@ -895,6 +914,8 @@ fn compute_legacy(
             assert(t.join_key.len == 32);
             hasher.update(t.joinsplits);
             hasher.update(t.join_key);
+            // Legacy signatures commit to a 64-byte zero placeholder (Mainnet 396).
+            hasher.update(&([_]u8{0} ** 64));
         }
     }
     update_sha_u32(&hasher, hash_type);
@@ -1718,6 +1739,7 @@ fn reference_legacy_sighash(t: *const tx.Tx, input: ?Input) !Hash {
         if (js_count > 0) {
             try w.put(t.joinsplits);
             try w.put(t.join_key);
+            try w.put(&([_]u8{0} ** 64));
         }
     }
     try w.int(u32, ht);

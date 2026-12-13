@@ -2,3 +2,4 @@
 /zig-out/
 /.lab/
 /.toolchain/
+__pycache__/
