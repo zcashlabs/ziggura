@@ -141,8 +141,9 @@ pub const Connection = struct {
         std.debug.print("key updates {d} last drop {any}\n", .{
             t.path.rotation.count, t.stats.last_drop,
         });
+        const session = &self.client.session;
         std.debug.print("QUIC {s}, sent {d} received {d} dropped {d} probes {d} close {?d}\n", .{
-            @tagName(self.client.session.state),
+            @tagName(session.state),
             t.stats.sent,
             t.stats.packets,
             t.stats.dropped,

@@ -93,7 +93,8 @@ pub const Transport = struct {
     plain: [packet.max_datagram]u8,
     response: ?[8]u8,
     close_code: ?u64,
-    probe: [3]bool,
+    probe: [3]u8,
+    amplification_limited: bool,
     online: bool,
     confirmed: bool,
     send_done: bool,
@@ -107,7 +108,8 @@ pub const Transport = struct {
         self.stats = .{};
         self.response = null;
         self.close_code = null;
-        self.probe = @splat(false);
+        self.probe = @splat(0);
+        self.amplification_limited = false;
         self.online = false;
         self.confirmed = false;
         self.send_done = false;
@@ -168,7 +170,6 @@ pub const Transport = struct {
             .peer_initial_max_streams_uni = n.send_max_streams_uni,
         });
         self.online = true;
-        self.recovery.set_peer_validated();
         if (!client) {
             self.send_done = true;
             try self.confirm();
@@ -181,7 +182,7 @@ pub const Transport = struct {
         assert(space != .application);
         self.path.discard(space);
         self.flight(space).clear();
-        self.probe[@intFromEnum(space)] = false;
+        self.probe[@intFromEnum(space)] = 0;
         try self.recovery.discard_space(space);
         assert(!self.path.ready(space));
     }
@@ -308,15 +309,20 @@ pub const Transport = struct {
         self.path.expire(now, self.recovery.pto_duration_us(.application));
         const timer = self.recovery.loss_timer() orelse return;
         if (timer.deadline_us > now) return;
+        // A server barred from sending has no actual probe to back off.
+        if (timer.kind == .pto_probe and self.amplification_limited) return;
         const r = try self.recovery.on_timeout(now, &self.lost);
         self.lose(r.space, r.lost_count);
         if (r.kind == .pto_probe) {
-            const space = if (self.path.ready(r.space)) r.space else Space.handshake;
+            // Probe both handshake spaces when their keys are available. An
+            // endpoint lacking keys for the next space can still make progress.
+            const other: Space = if (r.space == .initial) .handshake else .initial;
+            const both = r.space != .application and self.path.ready(other) and
+                self.path.ready(r.space);
+            if (both) self.probe[@intFromEnum(other)] = 1;
+            const space = if (self.path.ready(r.space)) r.space else other;
             if (!self.path.ready(space)) return;
-            self.probe[@intFromEnum(space)] = true;
-            self.flight(space).probe();
-            self.stats.probes +|= 1;
-            if (space == .application and self.done_packet != null) self.send_done = true;
+            self.probe[@intFromEnum(space)] = if (both) 1 else r.probe_packets;
         }
         assert(r.lost_count <= max_sent);
         assert(r.probe_packets <= 2);
@@ -342,7 +348,7 @@ pub const Transport = struct {
         if (self.close_code != null) return error.ConnectionClosed;
         for (spaces) |space| {
             if (!self.path.ready(space)) continue;
-            const can_send = self.probe[@intFromEnum(space)] or self.recovery.can_send(mtu);
+            const can_send = self.probe[@intFromEnum(space)] != 0 or self.recovery.can_send(mtu);
             const data = can_send and self.pending(space) and self.recovery.room(space);
             const ack_pending = self.recovery.need_ack(space);
             if (!data and !ack_pending) continue;
@@ -362,7 +368,7 @@ pub const Transport = struct {
                 .in_flight = extra != 0 or space == .initial,
             });
             if (used != 0) try self.recovery.on_ack_sent(space);
-            if (extra != 0) self.probe[@intFromEnum(space)] = false;
+            if (extra != 0) self.probe[@intFromEnum(space)] -|= 1;
             if (space == .handshake and self.path.role == .client and self.path.ready(.initial)) {
                 try self.discard(.initial);
             }
@@ -384,7 +390,7 @@ pub const Transport = struct {
 
     fn pending(self: *Transport, space: Space) bool {
         assert(self.path.ready(space));
-        if (self.probe[@intFromEnum(space)] or self.flight(space).pending()) return true;
+        if (self.probe[@intFromEnum(space)] != 0 or self.flight(space).pending()) return true;
         if (space != .application) return false;
         assert(self.online);
         return self.send_done or self.response != null or self.mux.has_pending_frames();
@@ -393,6 +399,15 @@ pub const Transport = struct {
     fn elicit(self: *Transport, space: Space, pn: u64, out: []u8) Error!u32 {
         assert(self.path.ready(space));
         if (out.len < 32) return 0;
+        const probing = self.probe[@intFromEnum(space)] != 0;
+        if (probing) {
+            self.stats.probes +|= 1;
+            if (!self.flight(space).pending()) self.flight(space).probe();
+            if (space == .application) {
+                if (self.done_packet != null) self.send_done = true;
+                if (!self.send_done) self.mux.probe();
+            }
+        }
         if (try self.flight(space).poll(pn, out)) |n| return n;
         if (space == .application) {
             if (self.send_done) {
@@ -411,7 +426,7 @@ pub const Transport = struct {
                 return f.bytes_written;
             }
         }
-        if (!self.probe[@intFromEnum(space)]) return 0;
+        if (!probing) return 0;
         const f = try frames.encode_frame(out, &.ping, space);
         assert(f.len == 1);
         return 1;

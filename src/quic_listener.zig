@@ -85,7 +85,8 @@ pub const Server = struct {
         self.transport.clear();
         self.session.wipe_secrets();
         std.crypto.secureZero(u8, &self.output);
-        assert(!self.transport.online);
+        const t = &self.transport;
+        assert(!t.online);
         assert(self.output[0] == 0);
     }
 
@@ -109,6 +110,7 @@ pub const Server = struct {
             if (remaining.len == 0) break;
         } else return error.TooManyPackets;
         if (!self.validated and t.stats.packets > start) self.allowance +|= datagram.len * 3;
+        t.amplification_limited = !self.validated and self.allowance < mtu;
         assert(!t.online or self.validated);
     }
 
@@ -118,6 +120,7 @@ pub const Server = struct {
         assert(bytes.len > 0 and bytes.len <= mtu);
         assert(self.validated or self.allowance >= bytes.len);
         if (!self.validated) self.allowance -= bytes.len;
+        self.transport.amplification_limited = !self.validated and self.allowance < mtu;
         return bytes;
     }
 

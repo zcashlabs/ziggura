@@ -80,7 +80,8 @@ pub const Client = struct {
         assert(initial.data.ptr == &self.hello);
         self.hello_len = @intCast(initial.data.len);
         try self.transport.flight(.initial).write(initial.data);
-        assert(!self.transport.online);
+        const t = &self.transport;
+        assert(!t.online);
     }
 
     pub fn clear(self: *Client) void {
@@ -88,7 +89,8 @@ pub const Client = struct {
         self.session.wipe_secrets();
         std.crypto.secureZero(u8, &self.hello);
         std.crypto.secureZero(u8, &self.finish);
-        assert(!self.transport.online);
+        const t = &self.transport;
+        assert(!t.online);
         assert(self.hello[0] == 0);
     }
 

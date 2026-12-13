@@ -63,10 +63,11 @@ const Inbound = struct {
         entropy.fill(std.crypto.random);
         defer entropy.clear();
         const now = self.time();
-        try self.server.init(&self.memory, &self.identity, &entropy, self.inbox[0..n], now);
+        const server = &self.server;
+        try server.init(&self.memory, &self.identity, &entropy, self.inbox[0..n], now);
         self.last_received = now;
         assert(n >= quic.mtu);
-        assert(!self.server.validated);
+        assert(!server.validated);
     }
 
     fn time(self: *Inbound) u64 {

@@ -29,6 +29,7 @@ const quic_transport = @import("quic_transport.zig");
 const tls = @import("quic_tls.zig");
 const v2 = @import("v2_link.zig");
 const Random = @import("seed.zig").Random;
+const Budget = @import("quic_reconnect.zig").Budget;
 const net_mod = @import("quic_lab_net.zig");
 
 pub const Profile = net_mod.Profile;
@@ -78,6 +79,9 @@ pub const Report = struct {
     old_injected: u64 = 0,
     handshakes: u64 = 0,
     restarts: u64 = 0,
+    reconnects: u64 = 0,
+    resumed_blocks: u64 = 0,
+    retried_cases: u64 = 0,
     client_bytes_out: u64 = 0,
     server_bytes_out: u64 = 0,
     client_drops: u64 = 0,
@@ -94,6 +98,8 @@ pub const FailureInfo = struct {
     now_us: u64 = 0,
     target_height: u32 = 0,
     follower_height: u32 = 0,
+    client_pto: u64 = 0,
+    server_pto: u64 = 0,
     client_online: bool = false,
     client_confirmed: bool = false,
     server_started: bool = false,
@@ -168,6 +174,7 @@ pub const Lab = struct {
     server_memory: *quic.Memory,
     arena: *Arena,
     last_failure: ?FailureInfo = null,
+    strict: bool = false,
 
     /// Allocates both `quic.Memory` pools and the stable `Arena` once at startup.
     pub fn init(allocator: std.mem.Allocator) std.mem.Allocator.Error!Lab {
@@ -245,6 +252,7 @@ pub const Lab = struct {
         trace: *c.Blake,
     ) Error!void {
         const a = self.arena;
+        const follower = &a.follower.host;
         try a.source.init();
         try a.follower.init();
 
@@ -264,34 +272,66 @@ pub const Lab = struct {
         std.crypto.secureZero(u8, &c_seed);
         std.crypto.secureZero(u8, &s_seed);
 
-        var client_entropy: quic.Entropy = undefined;
-        client_entropy.fill(prng.random());
-        defer client_entropy.clear();
-        var st: CaseState = .{
-            .case_seed = case_seed,
-            .case_index = case_index,
-            .profile = profile,
-            .target_height = height,
-            .rng = rng,
-            .server_entropy = undefined,
-        };
-        st.server_entropy.fill(prng.random());
-        defer st.server_entropy.clear();
+        // A seed always denotes the same schedule, even in a longer run.
+        // Retain original packets across reconnects to test old-key rejection.
+        a.archive.reset();
+        var budget = Budget{};
+        for (0..@import("quic_reconnect.zig").max_reconnects + 1) |_| {
+            var st = CaseState{
+                .case_seed = case_seed,
+                .case_index = case_index,
+                .profile = profile,
+                .target_height = height,
+                .rng = rng,
+                .server_entropy = undefined,
+            };
+            self.attempt(&st, prng.random(), report, trace) catch |err| {
+                if (self.strict or !budget.reconnect(err)) return err;
+                if (follower.stopped or follower.catalog.height >= height) return err;
+                try check_prefix(&a.source.host, follower);
+                try a.follower.restart();
+                if (budget.used == 1) report.retried_cases += 1;
+                report.reconnects += 1;
+                report.resumed_blocks += follower.catalog.height;
+                report.restarts += 1;
+                trace.update("reconnect");
+                rng = st.rng;
+                self.last_failure = null;
+                continue;
+            };
+            assert(follower.catalog.height == height);
+            assert(st.client_link_ready and st.server_link_ready);
+            return;
+        }
+        unreachable;
+    }
 
+    fn attempt(
+        self: *Lab,
+        st: *CaseState,
+        random: std.Random,
+        report: *Report,
+        trace: *c.Blake,
+    ) Error!void {
+        const a = self.arena;
+        var client_entropy: quic.Entropy = undefined;
+        client_entropy.fill(random);
+        defer client_entropy.clear();
+        st.server_entropy.fill(random);
+        defer st.server_entropy.clear();
         try a.client.init(self.client_memory, &a.client_id, a.server_id.node_id, &client_entropy);
         defer a.client.clear();
         defer if (st.server_started) a.server.clear();
         reset_links(a);
-        a.net.reset(profile);
-
-        self.drive_case(&st, trace) catch |err| {
-            self.record_failure(&st);
+        a.net.reset(st.profile);
+        defer self.count_packets(report, st.server_started);
+        self.drive_case(st, trace) catch |err| {
+            self.record_failure(st);
             return err;
         };
-
-        try self.finish_and_verify(&st, report, trace);
-        assert(a.follower.host.catalog.height == height);
-        assert(st.client_link_ready and st.server_link_ready);
+        try self.finish_and_verify(st, report, trace);
+        assert(st.server_started);
+        assert(self.last_failure == null);
     }
 
     fn drive_case(self: *Lab, st: *CaseState, trace: *c.Blake) Error!void {
@@ -327,8 +367,10 @@ pub const Lab = struct {
 
     fn maybe_start_links(self: *Lab, st: *CaseState) Error!void {
         const a = self.arena;
+        const client = &a.client.transport;
+        const server = &a.server.transport;
         const now_ms = st.now_us / 1_000;
-        if (st.server_started and a.server.transport.confirmed and !st.server_link_ready) {
+        if (st.server_started and server.confirmed and !st.server_link_ready) {
             const peer = a.server.session.peer_node_id() orelse return error.IdentityMismatch;
             if (!std.mem.eql(u8, &peer, &a.client_id.node_id)) return error.IdentityMismatch;
             const alpn = a.server.session.negotiated_alpn() orelse return error.ProtocolMismatch;
@@ -345,7 +387,7 @@ pub const Lab = struct {
             }, now_ms);
             st.server_link_ready = true;
         }
-        if (a.client.transport.confirmed and !st.client_link_ready) {
+        if (client.confirmed and !st.client_link_ready) {
             const peer = a.client.session.peer_node_id() orelse return error.IdentityMismatch;
             if (!std.mem.eql(u8, &peer, &a.server_id.node_id)) return error.IdentityMismatch;
             const alpn = a.client.session.negotiated_alpn() orelse return error.ProtocolMismatch;
@@ -362,8 +404,8 @@ pub const Lab = struct {
             }, now_ms);
             st.client_link_ready = true;
         }
-        assert(!st.client_link_ready or a.client.transport.online);
-        assert(!st.server_link_ready or a.server.transport.online);
+        assert(!st.client_link_ready or client.online);
+        assert(!st.server_link_ready or server.online);
     }
 
     fn pump_links(self: *Lab, st: *CaseState) Error!void {
@@ -426,6 +468,7 @@ pub const Lab = struct {
 
     fn try_accept_server(self: *Lab, st: *CaseState, buf: []u8) Error!void {
         const a = self.arena;
+        const server = &a.server.transport;
         assert(!st.server_started);
         // Never let a stale prior-case Initial hijack accept before this case's client starts.
         if (a.delivery.old_packet) return;
@@ -442,7 +485,7 @@ pub const Lab = struct {
             return err;
         };
         st.server_started = true;
-        assert(a.server.transport.stats.packets > 0);
+        assert(server.stats.packets > 0);
     }
 
     fn finish_and_verify(
@@ -452,21 +495,39 @@ pub const Lab = struct {
         trace: *c.Blake,
     ) Error!void {
         const a = self.arena;
+        const client = &a.client.transport;
+        const server = &a.server.transport;
+        const follower = &a.follower.host;
         // Exercise authenticated QUIC application close cleanly on completion.
-        const close_pkt = try a.client.transport.close(&a.outbox, 0);
+        const close_pkt = try client.close(&a.outbox, 0);
         if (a.server.receive(a.outbox[0..close_pkt.len], st.now_us + 1_000)) {
             return error.FailedConvergence;
         } else |err| {
-            if (err != error.ConnectionClosed or a.server.transport.close_code != 0) return err;
+            if (err != error.ConnectionClosed or server.close_code != 0) return err;
         }
 
         try a.follower.restart();
         try compare_machines(&a.source, &a.follower);
 
-        const ns = a.net.stats;
-        const cs = a.client.transport.stats;
-        const ss = a.server.transport.stats;
         report.blocks += st.target_height;
+        report.handshakes += 1;
+        report.restarts += 1;
+        trace.update(&a.client_id.node_id);
+        trace.update(&a.server_id.node_id);
+        trace.update(&follower.catalog.tip());
+        assert(follower.catalog.height == st.target_height);
+        assert(server.close_code == 0);
+    }
+
+    fn count_packets(self: *Lab, report: *Report, started: bool) void {
+        const a = self.arena;
+        const client = &a.client.transport;
+        const server = &a.server.transport;
+        const network = &a.net;
+        const ns = &network.stats;
+        const cs = &client.stats;
+        const empty = quic_transport.Stats{};
+        const ss = if (started) &server.stats else &empty;
         report.packets += ns.packets;
         report.delivered += ns.delivered;
         report.dropped += ns.dropped;
@@ -474,8 +535,6 @@ pub const Lab = struct {
         report.corrupted += ns.corrupted;
         report.reordered += ns.reordered;
         report.old_injected += ns.old_injected;
-        report.handshakes += 1;
-        report.restarts += 1;
         report.client_bytes_out += cs.stream_bytes_out;
         report.server_bytes_out += ss.stream_bytes_out;
         report.client_drops += cs.dropped;
@@ -483,15 +542,18 @@ pub const Lab = struct {
         report.client_probes += cs.probes;
         report.server_probes += ss.probes;
 
-        trace.update(&a.client_id.node_id);
-        trace.update(&a.server_id.node_id);
-        trace.update(&a.follower.host.catalog.tip());
-        assert(a.follower.host.catalog.height == st.target_height);
-        assert(a.server.transport.close_code == 0);
+        assert(report.dropped <= report.packets);
+        assert(report.handshakes <= report.restarts);
     }
 
     fn record_failure(self: *Lab, st: *const CaseState) void {
         const a = self.arena;
+        const client = &a.client.transport;
+        const server = &a.server.transport;
+        const outgoing = &a.client_link;
+        const incoming = &a.server_link;
+        const follower = &a.follower.host;
+        const network = &a.net;
         assert(st.target_height >= 3);
         self.last_failure = .{
             .case_seed = st.case_seed,
@@ -499,33 +561,40 @@ pub const Lab = struct {
             .profile = st.profile,
             .now_us = st.now_us,
             .target_height = st.target_height,
-            .follower_height = a.follower.host.catalog.height,
-            .client_online = a.client.transport.online,
-            .client_confirmed = a.client.transport.confirmed,
+            .follower_height = follower.catalog.height,
+            .client_pto = client.recovery.pto_duration_us(.application),
+            .server_pto = if (st.server_started)
+                server.recovery.pto_duration_us(.application)
+            else
+                0,
+            .client_online = client.online,
+            .client_confirmed = client.confirmed,
             .server_started = st.server_started,
-            .server_online = if (st.server_started) a.server.transport.online else false,
-            .server_confirmed = if (st.server_started) a.server.transport.confirmed else false,
-            .client_link_phase = a.client_link.phase,
-            .server_link_phase = a.server_link.phase,
-            .client_stats = a.client.transport.stats,
-            .server_stats = if (st.server_started) a.server.transport.stats else .{},
-            .net_stats = a.net.stats,
+            .server_online = if (st.server_started) server.online else false,
+            .server_confirmed = if (st.server_started) server.confirmed else false,
+            .client_link_phase = outgoing.phase,
+            .server_link_phase = incoming.phase,
+            .client_stats = client.stats,
+            .server_stats = if (st.server_started) server.stats else .{},
+            .net_stats = network.stats,
         };
         assert(self.last_failure != null);
     }
 };
 
 fn reset_links(a: *Arena) void {
-    a.client_link.phase = .uninitialized;
-    a.client_link.discards = .{};
-    a.client_link.progress = .{};
-    a.client_link.close_info = null;
-    a.server_link.phase = .uninitialized;
-    a.server_link.discards = .{};
-    a.server_link.progress = .{};
-    a.server_link.close_info = null;
-    assert(a.client_link.phase == .uninitialized);
-    assert(a.server_link.phase == .uninitialized);
+    const client = &a.client_link;
+    const server = &a.server_link;
+    client.phase = .uninitialized;
+    client.discards = .{};
+    client.progress = .{};
+    client.close_info = null;
+    server.phase = .uninitialized;
+    server.discards = .{};
+    server.progress = .{};
+    server.close_info = null;
+    assert(client.phase == .uninitialized);
+    assert(server.phase == .uninitialized);
 }
 
 fn generate_blocks(source: *Machine, count: u32, rng: *Random) Error!void {
@@ -539,6 +608,14 @@ fn generate_blocks(source: *Machine, count: u32, rng: *Random) Error!void {
         _ = try source.host.accept(raw, wall_now);
     }
     assert(source.host.catalog.height == target);
+}
+
+fn check_prefix(source: *const Host, follower: *const Host) Error!void {
+    assert(!source.stopped);
+    assert(!follower.stopped);
+    if (follower.catalog.height > source.catalog.height) return error.LostPrefix;
+    const hash = source.catalog.entries[follower.catalog.height].hash;
+    if (!std.mem.eql(u8, &hash, &follower.catalog.tip())) return error.LostPrefix;
 }
 
 fn compare_machines(source: *const Machine, follower: *const Machine) Error!void {
@@ -797,4 +874,33 @@ test "runtime fixtures/nu7.zref mainnet transactions cross lossy mutual-auth QUI
         pos += 4 + len;
     }
     try testing.expectEqual(rx_len, pos);
+}
+
+test "anti-amplification and lost STREAM data make progress within one connection" {
+    var lab = try Lab.init(testing.allocator);
+    defer lab.deinit();
+    lab.strict = true;
+    const cases = [_]u64{ 5, 18, 19, 29, 33, 43, 50, 71, 103, 116, 348, 360 };
+    for (cases) |seed| {
+        const r = try lab.run(seed, 1);
+        try testing.expectEqual(0, r.reconnects);
+        try testing.expectEqual(1, r.handshakes);
+        try testing.expect(r.blocks >= 3);
+    }
+}
+
+test "a long silence reconnects with fresh keys against the same source" {
+    var lab = try Lab.init(testing.allocator);
+    defer lab.deinit();
+    const first = try lab.run(334, 1);
+    const repeated = try lab.run(334, 1);
+    try testing.expectEqualDeep(first, repeated);
+    try testing.expectEqual(1, repeated.cases);
+    try testing.expectEqual(3, repeated.blocks);
+    try testing.expectEqual(1 + repeated.reconnects, repeated.restarts);
+    if (repeated.reconnects != 0) {
+        lab.strict = true;
+        try testing.expectError(error.HandshakeTimeout, lab.run(334, 1));
+        try testing.expectEqual(334, lab.last_failure.?.case_seed);
+    }
 }

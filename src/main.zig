@@ -24,7 +24,7 @@ const help =
     \\  inspect NETWORK HEIGHT PATH      inspect a raw block and proof of work
     \\
     \\  handshake PORT NODE_ID           verify a loopback p2p-v2/5 peer over QUIC
-    \\  chaos SEED [CASES]                exercise authenticated QUIC with packet faults
+    \\  chaos SEED [CASES [strict]]       exercise authenticated QUIC with packet faults
     \\  simulate SEED [CASES]            replay selected network and crash cases
     \\  powercut SEED [STEPS]            test reordered, short and failed disk operations
     \\  init NETWORK LOG                 create a new chain at genesis
@@ -458,20 +458,41 @@ fn chaos(args: *std.process.ArgIterator) !void {
     const value = args.next() orelse return error.MissingSeed;
     const seed = try std.fmt.parseUnsigned(u64, value, 0);
     const count = try std.fmt.parseUnsigned(u32, args.next() orelse "32", 10);
+    const strict = if (args.next()) |arg| blk: {
+        if (!std.mem.eql(u8, arg, "strict")) return error.InvalidArguments;
+        break :blk true;
+    } else false;
     if (args.next() != null) return error.InvalidArguments;
     var lab = try @import("quic_lab.zig").Lab.init(std.heap.page_allocator);
     defer lab.deinit();
+    lab.strict = strict;
     const s = lab.run(seed, count) catch |err| {
-        if (lab.last_failure) |f| std.debug.print(
-            "Failure at seed {d}, profile {s}, after {d} us, height {d}/{d}\n",
-            .{ f.case_seed, @tagName(f.profile), f.now_us, f.follower_height, f.target_height },
-        );
+        if (lab.last_failure) |f| {
+            std.debug.print(
+                "Failure at seed {d}, profile {s}, after {d} us, height {d}/{d}\n",
+                .{ f.case_seed, @tagName(f.profile), f.now_us, f.follower_height, f.target_height },
+            );
+            std.debug.print(
+                "Client and server phases {s}/{s}, sent {d}/{d}, probes {d}/{d}, PTO {d}/{d} us\n",
+                .{
+                    @tagName(f.client_link_phase),
+                    @tagName(f.server_link_phase),
+                    f.client_stats.sent,
+                    f.server_stats.sent,
+                    f.client_stats.probes,
+                    f.server_stats.probes,
+                    f.client_pto,
+                    f.server_pto,
+                },
+            );
+        }
         return err;
     };
     assert(s.cases == count);
     assert(s.seed == seed);
     try print(
         "QUIC seed {d} cases {d} handshakes {d} blocks {d} restarts {d}\n" ++
+            "Cases retried {d}, reconnects {d}, previously committed blocks {d}\n" ++
             "Packets {d} dropped {d} duplicated {d} corrupt {d} reordered {d} old {d}\n" ++
             "Digest {x}\n",
         .{
@@ -480,6 +501,9 @@ fn chaos(args: *std.process.ArgIterator) !void {
             s.handshakes,
             s.blocks,
             s.restarts,
+            s.retried_cases,
+            s.reconnects,
+            s.resumed_blocks,
             s.packets,
             s.dropped,
             s.duplicated,

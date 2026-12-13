@@ -368,7 +368,10 @@ pub const Recovery = struct {
                 .recovery_start_us = null,
                 .ca_accumulator = 0,
             },
-            .peer_validated = config.is_client,
+            // RFC 9002 section 6.2.2.1. The client must unblock a server whose
+            // amplification allowance ran out. This is distinct from our own
+            // address validation, enforced by the listener before each send.
+            .peer_validated = !config.is_client,
         };
     }
 
@@ -395,7 +398,7 @@ pub const Recovery = struct {
         assert(self.peer_validated);
     }
 
-    /// Marks peer address validation complete (relevant for servers, RFC 9002 Section 6.2.2.1).
+    /// The peer can send without an amplification limit (RFC 9002 section 6.2.2.1).
     pub fn set_peer_validated(self: *Recovery) void {
         self.peer_validated = true;
         assert(self.peer_validated);
@@ -642,6 +645,7 @@ pub const Recovery = struct {
         if (!loss.persistent) {
             self.apply_acked_cwnd(acked_out[0..acked_info.count]);
         }
+        if (space == .handshake) self.set_peer_validated();
         if (self.peer_validated) {
             self.pto_count = 0;
         }
@@ -1686,9 +1690,15 @@ test "three spaces isolate PNs, handshake confirmation gates app PTO, and ack_de
     });
 
     // Server before peer validation with no in-flight packets arms anti-deadlock Initial PTO.
-    const anti_deadlock = srv.loss_timer().?;
+    try std.testing.expect(srv.loss_timer() == null);
+    var client = try Recovery.init(.{ .is_client = true });
+    const anti_deadlock = client.loss_timer().?;
     try std.testing.expectEqual(TimerKind.pto_probe, anti_deadlock.kind);
     try std.testing.expectEqual(PacketSpace.initial, anti_deadlock.space);
+    try client.discard_space(.initial);
+    try std.testing.expectEqual(PacketSpace.handshake, client.loss_timer().?.space);
+    client.set_handshake_confirmed();
+    try std.testing.expect(client.loss_timer() == null);
 
     // Send pn=0 in all three spaces independently.
     const p_init = try srv.next_packet_number(.initial);

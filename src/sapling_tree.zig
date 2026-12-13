@@ -96,20 +96,23 @@ const Precomputed = struct {
 };
 
 var precomputed_storage: Precomputed = undefined;
+const root_table = &precomputed_storage.empty_roots;
+const pair_tables = &precomputed_storage.pairs;
+const single_tables = &precomputed_storage.singles;
 var precomputed_once = std.once(init_precomputed_tables);
 
 /// Explicitly initializes the bounded static PedersenHash and empty-root tables.
 pub fn precompute() void {
     precomputed_once.call();
-    assert(is_canonical_node(precomputed_storage.empty_roots[0]));
-    assert(is_canonical_node(precomputed_storage.empty_roots[depth]));
+    assert(is_canonical_node(root_table[0]));
+    assert(is_canonical_node(root_table[depth]));
 }
 
 /// Returns the precomputed empty Sapling subtree root at `level` (0..=32).
 pub fn empty_root(level: u8) [32]u8 {
     assert(level <= depth);
     precomputed_once.call();
-    const node = precomputed_storage.empty_roots[level];
+    const node = root_table[level];
     assert(is_canonical_node(node));
     return node;
 }
@@ -219,14 +222,14 @@ pub const Tree = struct {
         precomputed_once.call();
 
         if (self.leaf_count == 0) {
-            return precomputed_storage.empty_roots[depth];
+            return root_table[depth];
         }
 
         const pos: u64 = self.leaf_count - 1;
         const right_node = if ((pos & 1) == 1)
             self.right
         else
-            precomputed_storage.empty_roots[0];
+            root_table[0];
         var cur = merkle_hash_canonical(0, self.left, right_node);
 
         const parents_mask: u32 = @intCast(pos >> 1);
@@ -236,7 +239,7 @@ pub const Tree = struct {
             if ((parents_mask & bit) != 0) {
                 cur = merkle_hash_canonical(d + 1, self.parents[d], cur);
             } else {
-                cur = merkle_hash_canonical(d + 1, cur, precomputed_storage.empty_roots[d + 1]);
+                cur = merkle_hash_canonical(d + 1, cur, root_table[d + 1]);
             }
         }
         assert(is_canonical_node(cur));
@@ -373,34 +376,34 @@ fn init_precomputed_tables() void {
     var p_idx: u32 = 0;
     var k: u32 = 0;
     while (k < seg0_pairs) : (k += 1) {
-        cur = build_pair_table(cur, &precomputed_storage.pairs[p_idx]);
+        cur = build_pair_table(cur, &pair_tables[p_idx]);
         p_idx += 1;
     }
-    build_single_table(cur, &precomputed_storage.singles[0]);
+    build_single_table(cur, &single_tables[0]);
 
     cur = g1;
     k = 0;
     while (k < seg1_pairs) : (k += 1) {
-        cur = build_pair_table(cur, &precomputed_storage.pairs[p_idx]);
+        cur = build_pair_table(cur, &pair_tables[p_idx]);
         p_idx += 1;
     }
-    build_single_table(cur, &precomputed_storage.singles[1]);
+    build_single_table(cur, &single_tables[1]);
 
     cur = g2;
     k = 0;
     while (k < seg2_pairs) : (k += 1) {
-        cur = build_pair_table(cur, &precomputed_storage.pairs[p_idx]);
+        cur = build_pair_table(cur, &pair_tables[p_idx]);
         p_idx += 1;
     }
     assert(p_idx == total_pairs);
 
-    precomputed_storage.empty_roots[0] = uncommitted_leaf;
+    root_table[0] = uncommitted_leaf;
     var lvl: u8 = 0;
     while (lvl < depth) : (lvl += 1) {
-        const prev = precomputed_storage.empty_roots[lvl];
-        precomputed_storage.empty_roots[lvl + 1] = merkle_hash_canonical(lvl, prev, prev);
+        const prev = root_table[lvl];
+        root_table[lvl + 1] = merkle_hash_canonical(lvl, prev, prev);
     }
-    assert(is_canonical_node(precomputed_storage.empty_roots[depth]));
+    assert(is_canonical_node(root_table[depth]));
 }
 
 fn pedersen_generator(segment_index: u32) Point {
@@ -559,7 +562,7 @@ fn accum_pairs(
         const bits6 = extract_bits(words, bit_pos, 6);
         const negate = (bits6 & 0x20) != 0;
         const entry_idx: u32 = if (negate) (bits6 & 0x1f) ^ 0x04 else (bits6 & 0x1f);
-        acc = add_niels(acc, precomputed_storage.pairs[pair_idx.*][entry_idx], negate);
+        acc = add_niels(acc, pair_tables[pair_idx.*][entry_idx], negate);
         pair_idx.* += 1;
         bit_pos += 6;
     }
@@ -573,7 +576,7 @@ fn accum_single(start: Point, words: *const [9]u64, bit_pos: u32, single_idx: u3
     const bits3 = extract_bits(words, bit_pos, 3);
     const negate = (bits3 & 0x04) != 0;
     const entry_idx: u32 = bits3 & 0x03;
-    const out = add_niels(start, precomputed_storage.singles[single_idx][entry_idx], negate);
+    const out = add_niels(start, single_tables[single_idx][entry_idx], negate);
     assert(!out.z.is_zero());
     return out;
 }

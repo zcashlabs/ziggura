@@ -133,6 +133,7 @@ pub const Lab = struct {
     }
 
     fn scenario(self: *Lab) Error!void {
+        const host = &self.follower.host;
         self.random = .{ .state = self.current };
         self.clock = .{ .ms = 0, .seconds = now };
         try self.source.init(&self.source_memory);
@@ -152,7 +153,7 @@ pub const Lab = struct {
                 .duplicate => self.at,
                 else => self.at - 1,
             };
-            if (self.follower.host.catalog.height != accepted) return error.LostPrefix;
+            if (host.catalog.height != accepted) return error.LostPrefix;
             self.report.rejected += 1;
             try self.follower.restart();
             self.report.restarts += 1;
@@ -161,22 +162,23 @@ pub const Lab = struct {
         try self.follower.restart();
         self.report.restarts += 1;
         try self.compare();
-        self.trace.update(&self.follower.host.catalog.tip());
+        self.trace.update(&host.catalog.tip());
         self.report.blocks += height;
-        assert(self.follower.host.catalog.height == height);
+        assert(host.catalog.height == height);
     }
 
     fn generate(self: *Lab, count: u32) Error!void {
-        const height = self.source.host.catalog.height + count;
+        const host = &self.source.host;
+        const height = host.catalog.height + count;
         assert(count >= 3);
         assert(height <= max_height);
         var bytes: [512]u8 = undefined;
         for (0..count) |_| {
             const params = regtest.Params{ .tag = self.random.next(), .nonce = self.random.next() };
-            const raw = try regtest.candidate(&self.source.host.head, params, &bytes);
-            _ = try self.source.host.accept(raw, now);
+            const raw = try regtest.candidate(&host.head, params, &bytes);
+            _ = try host.accept(raw, now);
         }
-        assert(self.source.host.catalog.height == height);
+        assert(host.catalog.height == height);
     }
 
     fn compare(self: *Lab) Error!void {
