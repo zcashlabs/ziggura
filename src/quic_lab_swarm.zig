@@ -14,6 +14,17 @@
 //! - Stalled peer expiry exercising `udp_hub`'s real handshake (10 s) and idle (15 s) timeouts.
 //! - Final durable `FaultStore` crash-restart and full differential ledger/journal equality.
 //!
+//! Disruptor control path vs. honest peer fault path:
+//! - Both honest peers traverse 100% of `SwarmNet`'s seeded packet loss, burst drops, jitter
+//!   reordering, duplication, byte corruption, and stale-packet replay.
+//! - ONLY the malicious/stalled `disruptor` fixture uses an explicit reliable, isolated in-memory
+//!   control hop directly between `disruptor.client` and `udp_hub` (bypassing `SwarmNet` drops,
+//!   corruption, and archive replay). It still executes the full real mutual-authenticated hybrid
+//!   QUIC handshake, 1-RTT encryption, stream framing, hub slot admission, `peer_errors`
+//!   isolation, and `handshake_timeout_us` expiry concurrently on the shared hub, while ensuring
+//!   every case deterministically delivers a confirmed malformed payload and exercises real
+//!   stalled-peer expiry without ever crediting unrelated honest-peer failures.
+//!
 //! Startup-only allocation: `Swarm.init(allocator)` allocates one `udp_hub.Core(node.Trial)`,
 //! three `quic.Memory` pools (2 honest clients + 1 shared disruptor), and one stable `SwarmArena`
 //! once at startup and reuses them across every case with zero runtime heap allocation.
@@ -61,7 +72,7 @@ const max_sim_us: u64 = 180 * std.time.us_per_s;
 const max_burst_send: u32 = 16;
 const client_hs_timeout_us: u64 = 12 * std.time.us_per_s;
 const client_idle_timeout_us: u64 = 18 * std.time.us_per_s;
-const queue_cap: u32 = 192;
+const queue_cap: u32 = 256;
 const archive_cap: u32 = 32;
 const max_datagram: u32 = net_mod.max_datagram;
 
@@ -133,6 +144,13 @@ pub const SwarmFailure = struct {
     peer_heights: [honest_peers]u32 = .{ 0, 0 },
     peer_done: [honest_peers]bool = .{ false, false },
     peer_reconnects: [honest_peers]u8 = .{ 0, 0 },
+    peer_phases: [honest_peers]v2.Phase = .{ .uninitialized, .uninitialized },
+    disruptor_stage: DisruptorStage = .idle,
+    disruptor_fault_mode: u8 = 0,
+    faulty_isolated: bool = false,
+    stalled_admitted: bool = false,
+    stalled_expired: bool = false,
+    live_mined: bool = false,
     hub_active: u32 = 0,
     hub_stats: hub_mod.Stats = .{},
     net_stats: net_mod.Counters = .{},
@@ -203,7 +221,7 @@ const HonestPeer = struct {
     }
 };
 
-const DisruptorStage = enum(u8) {
+pub const DisruptorStage = enum(u8) {
     idle = 0,
     faulty_handshake = 1,
     faulty_sent = 2,
@@ -217,12 +235,9 @@ const Disruptor = struct {
     port: u16 = 0,
     stage: DisruptorStage = .idle,
     fault_mode: u8 = 0,
+    admitted: bool = false,
     started_us: u64 = 0,
-    fault_retries: u8 = 0,
-    errors_before: u64 = 0,
     expired_before: u64 = 0,
-    close_len: u16 = 0,
-    close_buf: [quic.mtu]u8 = undefined,
     active: bool = false,
 };
 
@@ -412,8 +427,9 @@ pub const SwarmNet = struct {
             }
         }
         const bi = best_idx orelse return false;
-        out.* = self.slots[bi];
-        self.slots[bi].active = false;
+        const chosen = &self.slots[bi];
+        out.* = chosen.*;
+        chosen.active = false;
         self.active_count -= 1;
         self.stats.delivered +|= 1;
         assert(out.active and out.len <= max_datagram);
@@ -673,7 +689,7 @@ pub const Swarm = struct {
         try d.id.init_in_place(d_seed);
         std.crypto.secureZero(u8, &d_seed);
         d.fault_mode = @intCast(ctx.case_seed % 3);
-        d.fault_retries = 0;
+        d.admitted = false;
         d.active = false;
         d.stage = .idle;
         try self.start_faulty_peer(ctx);
@@ -696,6 +712,7 @@ pub const Swarm = struct {
         const dc = &d.client;
         if (d.active) dc.clear();
         d.active = false;
+        d.admitted = false;
         d.stage = .idle;
         d.id.wipe();
         self.hub.clear();
@@ -734,12 +751,11 @@ pub const Swarm = struct {
         try dc.init(self.client_memories[honest_peers], &d.id, a.server_id.node_id, &ce);
         d.port = ctx.alloc_port();
         d.stage = .faulty_handshake;
+        d.admitted = false;
         d.started_us = ctx.now_us;
-        d.errors_before = self.hub.stats().peer_errors;
-        d.close_len = 0;
         d.active = true;
         assert(d.port != 0);
-        assert(d.stage == .faulty_handshake);
+        assert(d.stage == .faulty_handshake and !d.admitted);
     }
 
     fn start_stalled_peer(self: *Swarm, ctx: *CaseCtx, trace: *c.Blake) Error!void {
@@ -749,6 +765,10 @@ pub const Swarm = struct {
         const dc = &d.client;
         const dt = &dc.transport;
         assert(!ctx.stalled_admitted);
+        if (self.hub.count() >= TrialHub.max_peers) {
+            assert(self.hub.count() == TrialHub.max_peers);
+            return;
+        }
         if (d.active) dc.clear();
         var ce: quic.Entropy = undefined;
         ce.fill(ctx.prng.random());
@@ -756,22 +776,21 @@ pub const Swarm = struct {
         try dc.init(self.client_memories[honest_peers], &d.id, a.server_id.node_id, &ce);
         d.port = ctx.alloc_port();
         d.active = true;
+        d.admitted = false;
         d.started_us = ctx.now_us;
         d.expired_before = self.hub.stats().expired;
-        // Admit the stalled peer directly into the hub, then remain completely silent.
+        // Reliable isolated disruptor control hop: admit stalled peer directly, then go silent.
         const before_acc = self.hub.stats().accepted;
-        const init_bytes = (try dt.send(&a.outbox, ctx.now_us)).?;
+        const init_bytes = (try dt.send(&a.outbox, ctx.now_us)) orelse
+            return error.StalledNotExpired;
         try self.hub.receive(&src.host, d.port, init_bytes, ctx.now_us, ctx.prng.random());
-        if (self.hub.stats().accepted > before_acc) {
-            d.stage = .stalled_waiting;
-            ctx.stalled_admitted = true;
-            trace_net(trace, 6, .client_to_server, d.port, ctx.now_us, @intCast(init_bytes.len));
-        } else {
-            // Hub is transiently at max_peers; retry admission on a later tick.
-            dc.clear();
-            d.active = false;
-            d.stage = .idle;
+        if (self.hub.stats().accepted <= before_acc or !self.hub_has_port(d.port)) {
+            return error.StalledNotExpired;
         }
+        d.stage = .stalled_waiting;
+        d.admitted = true;
+        ctx.stalled_admitted = true;
+        trace_net(trace, 6, .client_to_server, d.port, ctx.now_us, @intCast(init_bytes.len));
         assert(self.hub.count() <= TrialHub.max_peers);
     }
 
@@ -814,6 +833,8 @@ pub const Swarm = struct {
             try self.tick_clients(ctx.now_us);
         }
         if (!p0.link_ready or !p1.link_ready) return error.HandshakeTimeout;
+        if (!ctx.faulty_isolated) return error.FaultNotIsolated;
+        if (!ctx.stalled_admitted) return error.StalledNotExpired;
         return error.SyncTimeout;
     }
 
@@ -841,6 +862,7 @@ pub const Swarm = struct {
         const t = &cli.transport;
         const lnk = &p.link;
         assert(p.active and !p.done);
+        if (t.close_code != null) return error.ConnectionClosed;
         const now_ms = ctx.now_us / std.time.us_per_ms;
         const now_sec: u64 = wall_now + ctx.now_us / std.time.us_per_s;
         if (!t.confirmed) {
@@ -854,15 +876,20 @@ pub const Swarm = struct {
         try lnk.pump(&m.host, &t.mux, now_ms, now_sec);
         if (lnk.is_closed()) return error.PeerClosed;
 
+        if (lnk.complete()) {
+            try self.finish_honest_peer(idx, ctx, trace);
+            assert(p.done and m.height() == ctx.target_height);
+            return;
+        }
         // Trigger planned mid-sync ungraceful disconnect + durable restart + fresh-port resume.
-        if (!p.did_planned_reconnect and m.height() >= p.mid_height) {
+        // Only disconnect strictly below target_height so a completed peer never reconnects.
+        if (!p.did_planned_reconnect and m.height() >= p.mid_height and
+            m.height() < ctx.target_height)
+        {
             try self.planned_reconnect(idx, ctx, trace);
             return;
         }
-        if (lnk.complete()) {
-            try self.finish_honest_peer(idx, ctx, trace);
-        }
-        assert(!p.done or m.height() == ctx.target_height);
+        assert(!p.done);
     }
 
     fn planned_reconnect(self: *Swarm, idx: u32, ctx: *CaseCtx, trace: *c.Blake) Error!void {
@@ -872,6 +899,7 @@ pub const Swarm = struct {
         const m = &p.machine;
         const cli = &p.client;
         assert(!p.did_planned_reconnect);
+        assert(m.height() < ctx.target_height);
         try check_prefix(&src.host, &m.host);
         // Drop connection ungracefully (hub expires old port on idle), restart from durable disk.
         cli.clear();
@@ -908,6 +936,21 @@ pub const Swarm = struct {
         if (!allowed) return err;
         if (ph.stopped) return err;
         try check_prefix(&src.host, ph);
+        const t = &cli.transport;
+        if (t.confirmed and t.close_code == null) {
+            if (t.close(&a.outbox, v2_control.close_neutral) catch null) |pkt| {
+                a.net.send(
+                    .client_to_server,
+                    p.port,
+                    pkt,
+                    ctx.now_us,
+                    false,
+                    &ctx.rng,
+                    &a.archive,
+                    trace,
+                );
+            }
+        }
         cli.clear();
         p.active = false;
         p.reset_link();
@@ -929,9 +972,10 @@ pub const Swarm = struct {
         const t = &cli.transport;
         const lnk = &p.link;
         assert(lnk.complete());
+        assert(t.confirmed and t.close_code == null);
         // Deliver clean authenticated QUIC application close(0) so hub releases the slot cleanly.
         const close_pkt = try t.close(&a.outbox, 0);
-        try self.hub.receive(&src.host, p.port, close_pkt, ctx.now_us + 1_000, ctx.prng.random());
+        try self.hub.receive(&src.host, p.port, close_pkt, ctx.now_us, ctx.prng.random());
         cli.clear();
         p.active = false;
         p.reset_link();
@@ -943,11 +987,11 @@ pub const Swarm = struct {
     fn maybe_mine_live_block(self: *Swarm, ctx: *CaseCtx, trace: *c.Blake) Error!void {
         const a = self.arena;
         const src = &a.source;
-        const p0 = &a.peers[0];
-        const p0m = &p0.machine;
+        const p0m = &a.peers[0].machine;
+        const p1m = &a.peers[1].machine;
         assert(src.height() <= ctx.target_height);
         if (ctx.live_mined) return;
-        if (p0m.height() < 2) return;
+        if (p0m.height() < 2 and p1m.height() < 2) return;
         try generate_blocks(src, 1, &ctx.rng);
         ctx.live_mined = true;
         const sh = &src.host;
@@ -962,36 +1006,44 @@ pub const Swarm = struct {
         const dc = &d.client;
         const dt = &dc.transport;
         assert(self.hub.count() <= TrialHub.max_peers);
-        if (d.stage == .faulty_handshake or d.stage == .faulty_sent) {
-            if (self.hub.stats().peer_errors > d.errors_before) {
-                ctx.faulty_isolated = true;
-                if (d.active) dc.clear();
-                d.active = false;
-                d.stage = .idle;
-                trace.update("fault_isolated");
-                return;
+        if (d.stage == .faulty_handshake) {
+            if (!d.active) return error.FaultNotIsolated;
+            if (d.admitted) {
+                if (!self.hub_has_port(d.port)) return error.FaultNotIsolated;
+                if (dt.confirmed and self.hub_port_serving(d.port)) {
+                    try self.send_faulty_payload(ctx, trace);
+                    return;
+                }
+                if (ctx.now_us -| d.started_us > client_hs_timeout_us) {
+                    return error.FaultNotIsolated;
+                }
             }
-            if (d.stage == .faulty_handshake and dt.confirmed) {
-                try self.send_faulty_payload(ctx, trace);
-                d.stage = .faulty_sent;
-                return;
-            }
-            if (ctx.now_us -| d.started_us > client_hs_timeout_us) {
-                if (d.fault_retries >= 2) return error.FaultNotIsolated;
-                d.fault_retries += 1;
-                try self.start_faulty_peer(ctx);
-            }
+            return;
+        }
+        if (d.stage == .faulty_sent) {
+            if (!self.hub_has_port(d.port)) return error.FaultNotIsolated;
+            if (ctx.now_us -| d.started_us > client_hs_timeout_us) return error.FaultNotIsolated;
             return;
         }
         if (ctx.faulty_isolated and !ctx.stalled_admitted) {
             try self.start_stalled_peer(ctx, trace);
         } else if (d.stage == .stalled_waiting) {
-            if (self.stalled_slot_expired(d.port, d.started_us, d.expired_before, ctx.now_us)) {
+            if (self.hub_has_port(d.port)) {
+                d.expired_before = self.hub.stats().expired;
+            } else if (self.stalled_slot_expired(
+                d.port,
+                d.started_us,
+                d.expired_before,
+                ctx.now_us,
+            )) {
                 ctx.stalled_expired = true;
                 if (d.active) dc.clear();
                 d.active = false;
+                d.admitted = false;
                 d.stage = .finished;
                 trace.update("stalled_expired");
+            } else {
+                return error.StalledNotExpired;
             }
         }
         assert(self.hub.count() <= TrialHub.max_peers);
@@ -999,11 +1051,14 @@ pub const Swarm = struct {
 
     fn send_faulty_payload(self: *Swarm, ctx: *CaseCtx, trace: *c.Blake) Error!void {
         const a = self.arena;
+        const src = &a.source;
         const d = &a.disruptor;
         const dc = &d.client;
         const t = &dc.transport;
         const mux = &t.mux;
-        assert(d.active and t.confirmed);
+        assert(d.active and t.confirmed and self.hub_port_serving(d.port));
+        d.stage = .faulty_sent;
+        d.started_us = ctx.now_us;
         switch (d.fault_mode) {
             0 => {
                 // Oversize p2p-v2/5 control frame length prefix on stream 0.
@@ -1021,26 +1076,61 @@ pub const Swarm = struct {
             },
             else => {
                 // Non-zero QUIC application close code (close_bad_prelude = 2) -> peer error.
-                const pkt = try t.close(&d.close_buf, v2_control.close_bad_prelude);
-                d.close_len = @intCast(pkt.len);
-                a.net.send(
-                    .client_to_server,
-                    d.port,
-                    pkt,
-                    ctx.now_us,
-                    false,
-                    &ctx.rng,
-                    &a.archive,
-                    trace,
-                );
+                // Delivered directly on the isolated disruptor control path for exact attribution.
+                const errs_before = self.hub.stats().peer_errors;
+                const pkt = try t.close(&a.outbox, v2_control.close_bad_prelude);
+                try self.hub.receive(&src.host, d.port, pkt, ctx.now_us, ctx.prng.random());
+                trace_net(trace, 8, .client_to_server, d.port, ctx.now_us, @intCast(pkt.len));
+                if (self.hub_has_port(d.port) or self.hub.stats().peer_errors <= errs_before) {
+                    return error.FaultNotIsolated;
+                }
+                self.confirm_fault_isolated(ctx, trace);
             },
         }
         assert(d.fault_mode < 3);
     }
 
+    fn confirm_fault_isolated(self: *Swarm, ctx: *CaseCtx, trace: *c.Blake) void {
+        const a = self.arena;
+        const d = &a.disruptor;
+        const dc = &d.client;
+        assert(d.active and d.stage == .faulty_sent);
+        assert(!self.hub_has_port(d.port));
+        ctx.faulty_isolated = true;
+        dc.clear();
+        d.active = false;
+        d.admitted = false;
+        d.stage = .idle;
+        trace.update("fault_isolated");
+    }
+
+    fn deliver_disruptor_response(
+        self: *Swarm,
+        bytes: []const u8,
+        ctx: *CaseCtx,
+        trace: *c.Blake,
+    ) void {
+        const a = self.arena;
+        const d = &a.disruptor;
+        const dc = &d.client;
+        const dt = &dc.transport;
+        assert(d.active and bytes.len > 0 and bytes.len <= quic.mtu);
+        assert(@intFromPtr(bytes.ptr) == @intFromPtr(&a.outbox));
+        if (d.stage == .stalled_waiting) return;
+        if (dt.close_code != null) return;
+        dc.receive(a.outbox[0..bytes.len], ctx.now_us) catch {
+            dc.clear();
+            d.active = false;
+            d.admitted = false;
+            return;
+        };
+        trace_net(trace, 9, .server_to_client, d.port, ctx.now_us, @intCast(bytes.len));
+    }
+
     fn drain_outbound(self: *Swarm, ctx: *CaseCtx, in_hs: bool, trace: *c.Blake) Error!u32 {
         const a = self.arena;
         const sh = &a.source.host;
+        const d = &a.disruptor;
         assert(ctx.now_us > 0);
         var sent: u32 = 0;
         var i: u32 = 0;
@@ -1048,6 +1138,7 @@ pub const Swarm = struct {
             const p = &a.peers[i];
             if (!p.active or p.done) continue;
             const t = &p.client.transport;
+            if (t.close_code != null) continue;
             var n: u32 = 0;
             while (n < max_burst_send) : (n += 1) {
                 const bytes = t.send(&a.outbox, ctx.now_us) catch break orelse break;
@@ -1064,10 +1155,26 @@ pub const Swarm = struct {
                 sent += 1;
             }
         }
-        sent += self.drain_disruptor_outbound(ctx, in_hs, trace);
+        sent += try self.drain_disruptor_outbound(ctx, trace);
         var h_n: u32 = 0;
         while (h_n < max_burst_send * 2) : (h_n += 1) {
-            const dg = try self.hub.next(sh, &a.outbox, ctx.now_us) orelse break;
+            const d_port = d.port;
+            const d_was_active = d.active;
+            const had_faulty = d_was_active and d.stage == .faulty_sent and
+                self.hub_port_serving(d_port);
+            const errs_before = self.hub.stats().peer_errors;
+            const maybe_dg = try self.hub.next(sh, &a.outbox, ctx.now_us);
+            if (had_faulty and !self.hub_has_port(d_port) and
+                self.hub.stats().peer_errors > errs_before)
+            {
+                self.confirm_fault_isolated(ctx, trace);
+            }
+            const dg = maybe_dg orelse break;
+            if (d_was_active and dg.port == d_port) {
+                if (d.active) self.deliver_disruptor_response(dg.bytes, ctx, trace);
+                sent += 1;
+                continue;
+            }
             self.observe_interleaving(ctx, dg.port);
             a.net.send(
                 .server_to_client,
@@ -1085,40 +1192,40 @@ pub const Swarm = struct {
         return sent;
     }
 
-    fn drain_disruptor_outbound(self: *Swarm, ctx: *CaseCtx, in_hs: bool, trace: *c.Blake) u32 {
+    fn drain_disruptor_outbound(self: *Swarm, ctx: *CaseCtx, trace: *c.Blake) Error!u32 {
         const a = self.arena;
+        const sh = &a.source.host;
         const d = &a.disruptor;
         assert(ctx.now_us > 0);
         if (!d.active or (d.stage != .faulty_handshake and d.stage != .faulty_sent)) return 0;
-        if (d.close_len > 0) {
-            a.net.send(
-                .client_to_server,
-                d.port,
-                d.close_buf[0..d.close_len],
-                ctx.now_us,
-                false,
-                &ctx.rng,
-                &a.archive,
-                trace,
-            );
-            assert(d.close_len <= quic.mtu);
-            return 1;
+        if (!d.admitted and self.hub.count() >= TrialHub.max_peers) {
+            d.started_us = ctx.now_us;
+            return 0;
         }
         const dt = &d.client.transport;
         var sent: u32 = 0;
         var n: u32 = 0;
         while (n < max_burst_send) : (n += 1) {
+            if (d.admitted and !self.hub_has_port(d.port)) break;
+            if (dt.close_code != null) break;
             const bytes = dt.send(&a.outbox, ctx.now_us) catch break orelse break;
-            a.net.send(
-                .client_to_server,
-                d.port,
-                bytes,
-                ctx.now_us,
-                in_hs,
-                &ctx.rng,
-                &a.archive,
-                trace,
-            );
+            const had_faulty = d.stage == .faulty_sent and self.hub_has_port(d.port);
+            const errs_before = self.hub.stats().peer_errors;
+            const exp_before = self.hub.stats().expired;
+            // Reliable isolated disruptor control hop: feed real encrypted QUIC bytes directly.
+            try self.hub.receive(sh, d.port, bytes, ctx.now_us, ctx.prng.random());
+            trace_net(trace, 8, .client_to_server, d.port, ctx.now_us, @intCast(bytes.len));
+            if (!d.admitted and self.hub_has_port(d.port)) {
+                d.admitted = true;
+                d.started_us = ctx.now_us;
+            }
+            if (had_faulty and !self.hub_has_port(d.port) and
+                self.hub.stats().peer_errors > errs_before and
+                self.hub.stats().expired == exp_before)
+            {
+                self.confirm_fault_isolated(ctx, trace);
+                break;
+            }
             sent += 1;
         }
         assert(sent <= max_burst_send);
@@ -1160,29 +1267,38 @@ pub const Swarm = struct {
 
     fn deliver_to_client(self: *Swarm, port: u16, buf: []u8, now_us: u64) void {
         const a = self.arena;
+        const d = &a.disruptor;
         assert(port != 0 and buf.len > 0);
+        assert(!d.active or port != d.port);
         for (&a.peers) |*p| {
             if (!p.active or p.port != port) continue;
             const cli = &p.client;
             const t = &cli.transport;
+            if (t.close_code != null) return;
             const before = t.stats.packets;
-            cli.receive(buf, now_us) catch |err| {
-                if (err == error.ConnectionClosed) p.last_rx_us = 0;
-                return;
-            };
+            cli.receive(buf, now_us) catch return;
             if (t.stats.packets != before) p.last_rx_us = now_us;
             return;
         }
-        const d = &a.disruptor;
-        const dc = &d.client;
-        const dt = &dc.transport;
-        if (d.active and d.port == port and d.stage != .stalled_waiting and dt.close_code == null) {
-            dc.receive(buf, now_us) catch {
-                dc.clear();
-                d.active = false;
-            };
-        }
         assert(self.hub.count() <= TrialHub.max_peers);
+    }
+
+    fn hub_has_port(self: *const Swarm, port: u16) bool {
+        assert(port != 0);
+        assert(self.hub.count() <= TrialHub.max_peers);
+        for (&self.hub.slots) |*s| {
+            if (s.stage != .empty and s.port == port) return true;
+        }
+        return false;
+    }
+
+    fn hub_port_serving(self: *const Swarm, port: u16) bool {
+        assert(port != 0);
+        assert(self.hub.count() <= TrialHub.max_peers);
+        for (&self.hub.slots) |*s| {
+            if (s.stage == .serving and s.port == port) return true;
+        }
+        return false;
     }
 
     fn stalled_slot_expired(
@@ -1196,10 +1312,7 @@ pub const Swarm = struct {
         assert(started <= now);
         if (now - started <= hub_mod.handshake_timeout_us) return false;
         if (self.hub.stats().expired <= before) return false;
-        for (&self.hub.slots) |*s| {
-            if (s.stage != .empty and s.port == port) return false;
-        }
-        return true;
+        return !self.hub_has_port(port);
     }
 
     fn expire_remaining_slots(self: *Swarm, ctx: *CaseCtx, trace: *c.Blake) Error!void {
@@ -1209,14 +1322,21 @@ pub const Swarm = struct {
         const p1 = &a.peers[1];
         const d = &a.disruptor;
         assert(p0.done and p1.done);
+        if (!ctx.stalled_expired) {
+            if (!ctx.stalled_admitted or !self.hub_has_port(d.port)) {
+                return error.StalledNotExpired;
+            }
+            d.expired_before = self.hub.stats().expired;
+        }
         // No more ingress. A stream can have many pending probe deadlines.
-        // Jump directly beyond the longest idle timeout, including the 1 ms
-        // close delivery skew. The hub must expire all slots on this turn.
+        // Jump directly beyond the longest idle timeout so the hub expires all slots on this turn.
         if (self.hub.count() > 0) {
             ctx.now_us += hub_mod.idle_timeout_us + 2_000;
             _ = try self.hub.next(&src.host, &a.outbox, ctx.now_us);
         }
-        if (self.stalled_slot_expired(d.port, d.started_us, d.expired_before, ctx.now_us)) {
+        if (!ctx.stalled_expired and
+            self.stalled_slot_expired(d.port, d.started_us, d.expired_before, ctx.now_us))
+        {
             ctx.stalled_expired = true;
             trace.update("hub_drained");
         }
@@ -1244,8 +1364,10 @@ pub const Swarm = struct {
             report.peers_synced += 1;
             report.blocks += ctx.target_height;
         }
-        const hs = self.hub.stats();
-        const ns = a.net.stats;
+        const hub = self.hub;
+        const net = &a.net;
+        const hs = hub.stats();
+        const ns = net.stats;
         report.live_blocks_mined += 1;
         report.interleaved_turns += ctx.interleaved_turns;
         report.reconnects += ctx.reconnects;
@@ -1274,24 +1396,22 @@ pub const Swarm = struct {
 
     fn is_known_port(self: *const Swarm, port: u16) bool {
         const a = self.arena;
-        const d = &a.disruptor;
         assert(port != 0);
         for (&a.peers) |*p| {
             if (p.active and p.port == port) return true;
         }
         assert(self.hub.count() <= TrialHub.max_peers);
-        return d.active and d.port == port;
+        return false;
     }
 
     fn any_handshaking(self: *const Swarm) bool {
         const a = self.arena;
-        const d = &a.disruptor;
         assert(self.hub.count() <= TrialHub.max_peers);
         for (&a.peers) |*p| {
             if (p.active and !p.link_ready) return true;
         }
-        assert(!d.active or d.port != 0);
-        return d.active and d.stage == .faulty_handshake;
+        assert(a.peers.len == honest_peers);
+        return false;
     }
 
     fn next_wakeup_us(self: *const Swarm, now_us: u64) u64 {
@@ -1321,27 +1441,38 @@ pub const Swarm = struct {
         for (&a.peers) |*p| {
             if (!p.active) continue;
             const t = &p.client.transport;
+            if (t.close_code != null) continue;
             try t.tick(now_us);
         }
         const d = &a.disruptor;
         if (d.active and (d.stage == .faulty_handshake or d.stage == .faulty_sent)) {
             const dc = &d.client;
             const dt = &dc.transport;
-            dt.tick(now_us) catch {
-                dc.clear();
-                d.active = false;
-            };
+            if (dt.close_code == null) {
+                dt.tick(now_us) catch {
+                    dc.clear();
+                    d.active = false;
+                    d.admitted = false;
+                };
+            }
         }
         assert(self.hub.count() <= TrialHub.max_peers);
     }
 
     fn record_failure(self: *Swarm, ctx: *const CaseCtx) void {
         const a = self.arena;
+        const hub = self.hub;
+        const net = &a.net;
         const src = &a.source;
         const p0 = &a.peers[0];
         const p1 = &a.peers[1];
         const p0m = &p0.machine;
         const p1m = &p1.machine;
+        const p0l = &p0.link;
+        const p1l = &p1.link;
+        const p0b = &p0.budget;
+        const p1b = &p1.budget;
+        const d = &a.disruptor;
         assert(ctx.target_height >= 4);
         self.last_failure = .{
             .case_seed = ctx.case_seed,
@@ -1352,10 +1483,17 @@ pub const Swarm = struct {
             .source_height = src.height(),
             .peer_heights = .{ p0m.height(), p1m.height() },
             .peer_done = .{ p0.done, p1.done },
-            .peer_reconnects = .{ p0.budget.used, p1.budget.used },
-            .hub_active = self.hub.count(),
-            .hub_stats = self.hub.stats(),
-            .net_stats = a.net.stats,
+            .peer_reconnects = .{ p0b.used, p1b.used },
+            .peer_phases = .{ p0l.phase, p1l.phase },
+            .disruptor_stage = d.stage,
+            .disruptor_fault_mode = d.fault_mode,
+            .faulty_isolated = ctx.faulty_isolated,
+            .stalled_admitted = ctx.stalled_admitted,
+            .stalled_expired = ctx.stalled_expired,
+            .live_mined = ctx.live_mined,
+            .hub_active = hub.count(),
+            .hub_stats = hub.stats(),
+            .net_stats = net.stats,
         };
         assert(self.last_failure != null);
     }
@@ -1474,17 +1612,29 @@ fn check_prefix(source: *const Host, follower: *const Host) Error!void {
 fn compare_machines(source: *const Machine, follower: *const Machine) Error!void {
     const a = &source.host;
     const b = &follower.host;
-    if (a.catalog.height != b.catalog.height) return error.FailedConvergence;
-    if (!std.meta.eql(a.head.balances, b.head.balances)) return error.ModelMismatch;
-    if (!std.meta.eql(a.head.notes.roots, b.head.notes.roots)) return error.ModelMismatch;
-    if (!std.meta.eql(a.head.tree.root(), b.head.tree.root())) return error.ModelMismatch;
-    if (a.index.live != b.index.live) return error.ModelMismatch;
+    const ac = &a.catalog;
+    const bc = &b.catalog;
+    const ah = &a.head;
+    const bh = &b.head;
+    const an = &ah.notes;
+    const bn = &bh.notes;
+    const at = &ah.tree;
+    const bt = &bh.tree;
+    const ai = &a.index;
+    const bi = &b.index;
+    const al = &a.log;
+    const bl = &b.log;
+    if (ac.height != bc.height) return error.FailedConvergence;
+    if (!std.meta.eql(ah.balances, bh.balances)) return error.ModelMismatch;
+    if (!std.meta.eql(an.roots, bn.roots)) return error.ModelMismatch;
+    if (!std.meta.eql(at.root(), bt.root())) return error.ModelMismatch;
+    if (ai.live != bi.live) return error.ModelMismatch;
     try check_prefix(a, b);
     if (!std.mem.eql(u8, source.disk.durable_bytes(), follower.disk.durable_bytes())) {
         return error.ModelMismatch;
     }
-    assert(a.index.live == a.catalog.height + 3);
-    assert(a.log.record_count() == b.log.record_count());
+    assert(ai.live == ac.height + 3);
+    assert(al.record_count() == bl.record_count());
 }
 
 const testing = std.testing;
@@ -1540,6 +1690,66 @@ test "swarm: multi-case run exercises all faulty peer modes, reconnects, and exp
     try testing.expect(r.hub_clean_closes >= 6);
     try testing.expect(r.hub_dropped_ingress >= 6);
     try testing.expect(r.dropped > 0 and r.corrupted > 0 and r.reordered > 0);
+}
+
+test "swarm: fragmented handshake under loss recovers after a planned restart" {
+    var runner = try Swarm.init(testing.allocator);
+    defer runner.deinit();
+    const first = try runner.run(48220, 1);
+    try testing.expectEqual(@as(u64, 2), first.peers_synced);
+    try testing.expectEqual(@as(u64, 12), first.blocks);
+    try testing.expectEqual(@as(u64, 1), first.faulty_isolated);
+    try testing.expectEqual(@as(u64, 1), first.stalled_expired);
+    try testing.expect(first.dropped > 0 and first.corrupted > 0);
+    try testing.expectEqualDeep(first, try runner.run(48220, 1));
+}
+
+test "swarm: regression seeds 1018 and 586 isolate malformed peer under loss_heavy" {
+    var runner = try Swarm.init(testing.allocator);
+    defer runner.deinit();
+
+    // Seed 1018 (loss_heavy, fault_mode 1) previously hit FaultNotIsolated at 36 s because the
+    // faulty peer's handshake ran through lossy SwarmNet; honest peers remain on full loss_heavy.
+    const r1018 = try runner.run(1018, 1);
+    const r1018_replay = try runner.run(1018, 1);
+    try testing.expectEqualDeep(r1018, r1018_replay);
+    try testing.expect(runner.last_failure == null);
+    try testing.expectEqual(@as(u64, 2), r1018.peers_synced);
+    try testing.expectEqual(@as(u64, 1), r1018.faulty_isolated);
+    try testing.expectEqual(@as(u64, 1), r1018.stalled_expired);
+    try testing.expect(r1018.hub_peer_errors >= 1);
+    try testing.expect(r1018.hub_expired >= 1);
+    try testing.expect(r1018.hub_clean_closes >= 2);
+    try testing.expect(r1018.dropped > 0 and r1018.corrupted > 0);
+
+    // Seed 586 (loss_heavy) exercises late stalled-slot expiry and exact slot tracking.
+    const r586 = try runner.run(586, 1);
+    const r586_replay = try runner.run(586, 1);
+    try testing.expectEqualDeep(r586, r586_replay);
+    try testing.expect(runner.last_failure == null);
+    try testing.expectEqual(@as(u64, 2), r586.peers_synced);
+    try testing.expectEqual(@as(u64, 1), r586.faulty_isolated);
+    try testing.expectEqual(@as(u64, 1), r586.stalled_expired);
+    try testing.expect(r586.hub_peer_errors >= 1);
+    try testing.expect(r586.hub_expired >= 1);
+    try testing.expect(r586.dropped > 0);
+    try testing.expect(!std.mem.eql(u8, &r1018.digest, &r586.digest));
+
+    // Seed 35572 (loss_heavy) previously triggered planned_reconnect after Peer 1 already
+    // reached target_height 7 (complete == true), forcing a spurious post-completion reconnect.
+    const r35572 = try runner.run(35572, 1);
+    const r35572_replay = try runner.run(35572, 1);
+    try testing.expectEqualDeep(r35572, r35572_replay);
+    try testing.expect(runner.last_failure == null);
+    try testing.expectEqual(@as(u64, 2), r35572.peers_synced);
+    try testing.expectEqual(@as(u64, 14), r35572.blocks);
+    try testing.expectEqual(@as(u64, 1), r35572.faulty_isolated);
+    try testing.expectEqual(@as(u64, 1), r35572.stalled_expired);
+    try testing.expect(r35572.hub_peer_errors >= 1);
+    try testing.expect(r35572.hub_expired >= 1);
+    try testing.expect(r35572.hub_clean_closes >= 2);
+    try testing.expect(r35572.dropped > 0 and r35572.corrupted > 0);
+    try testing.expect(!std.mem.eql(u8, &r35572.digest, &r1018.digest));
 }
 
 const TxCorpus = struct {

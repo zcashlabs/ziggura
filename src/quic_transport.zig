@@ -355,9 +355,13 @@ pub const Transport = struct {
             const pn = try self.recovery.next_packet_number(space);
             var buffer: [mtu]u8 = undefined;
             const payload = buffer[0..self.path.capacity(space)];
-            const used = if (ack_pending) try self.write_ack(space, now, payload) else 0;
+            // A lost ACK can strand the peer on the first CRYPTO fragment. Carry the
+            // latest ranges on handshake probes. Never send a packet just to repeat an ACK.
+            const repeat = data and space != .application and self.probe[@intFromEnum(space)] > 0;
+            const used = if (ack_pending or repeat) try self.write_ack(space, now, payload) else 0;
+            assert(!ack_pending or used > 0);
             const extra = if (data) try self.elicit(space, pn, payload[used..]) else 0;
-            if (used + extra == 0) continue;
+            if (extra == 0 and !ack_pending) continue;
             const bytes = try self.path.seal(space, pn, payload[0 .. used + extra], out);
             try self.recovery.on_packet_sent(space, .{
                 .pn = pn,
@@ -381,10 +385,10 @@ pub const Transport = struct {
     }
 
     fn write_ack(self: *Transport, space: Space, now: u64, out: []u8) Error!u32 {
-        const ranges_ack = try self.recovery.build_ack_frame(space, now) orelse unreachable;
+        const ranges_ack = try self.recovery.build_ack_frame(space, now) orelse return 0;
         const bytes = try frames.encode_frame(out, &.{ .ack = ranges_ack }, space);
         assert(bytes.len > 0);
-        assert(self.recovery.need_ack(space));
+        assert(space != .application or self.recovery.need_ack(space));
         return @intCast(bytes.len);
     }
 
@@ -555,4 +559,50 @@ test "authenticated stream reassembles after periodic packet loss and long ACK-o
     try testing.expect(client.stats.lost > 0);
     try testing.expect(server.stats.sent > 256);
     try testing.expectEqual(payload.len, server.mux.conn_recv_consumed);
+}
+
+test "a probe recovers a dropped standalone Initial ACK without an ACK loop" {
+    const alloc = testing.allocator;
+    const client = try alloc.create(Transport);
+    defer alloc.destroy(client);
+    const server = try alloc.create(Transport);
+    defer alloc.destroy(server);
+    const ca = try alloc.create(Memory);
+    defer alloc.destroy(ca);
+    const sa = try alloc.create(Memory);
+    defer alloc.destroy(sa);
+    const source: packet.Id = @splat(1);
+    const original: packet.Id = @splat(2);
+    try client.init(try packet.Path.connect(source, original), ca);
+    defer client.clear();
+    var out: [mtu]u8 = undefined;
+    try client.flight(.initial).write("hello");
+    const initial = (try client.send(&out, 1)).?;
+    const header = try wire.parse_long_header(initial);
+    const remote: packet.Id = @splat(3);
+    try server.init(try packet.Path.accept(remote, &header), sa);
+    defer server.clear();
+    var input = out[0..initial.len];
+    try testing.expectEqual(Space.initial, try server.read(&input, 2));
+    try server.flight(.initial).write("response");
+    const reply = (try server.send(&out, 3)).?;
+    input = out[0..reply.len];
+    try testing.expectEqual(Space.initial, try client.read(&input, 4));
+    try testing.expect(client.recovery.need_ack(.initial));
+    _ = (try client.send(&out, 5)).?; // Drop the ACK packet.
+    try testing.expect(!client.recovery.need_ack(.initial));
+    try testing.expect(try client.send(&out, 6) == null);
+    try testing.expectEqual(0, server.flight(.initial).send_acked());
+
+    client.probe[@intFromEnum(Space.initial)] = 1;
+    const probe = (try client.send(&out, 7)).?;
+    input = out[0..probe.len];
+    try testing.expectEqual(Space.initial, try server.read(&input, 8));
+    try testing.expectEqual("response".len, server.flight(.initial).send_acked());
+    try testing.expect(server.recovery.need_ack(.initial));
+    const ack = (try server.send(&out, 9)).?;
+    input = out[0..ack.len];
+    try testing.expectEqual(Space.initial, try client.read(&input, 10));
+    try testing.expect(try client.send(&out, 11) == null);
+    try testing.expect(try server.send(&out, 12) == null);
 }
