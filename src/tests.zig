@@ -2,6 +2,7 @@ test {
     _ = @import("reference.zig");
     _ = @import("rpc_wire.zig");
     _ = @import("rpc.zig");
+    _ = @import("quic_lab.zig");
     _ = @import("tx_lookup.zig");
     _ = @import("modern_regtest.zig");
     _ = @import("v7_bridge.zig");
@@ -22,6 +23,8 @@ test {
     _ = @import("quic_listener.zig");
     _ = @import("v2_exchange.zig");
     _ = @import("v2_link.zig");
+    _ = @import("v2_relay.zig");
+    _ = @import("chain_locator.zig");
     _ = @import("mlkem.zig");
     _ = @import("mldsa.zig");
     _ = @import("policy.zig");

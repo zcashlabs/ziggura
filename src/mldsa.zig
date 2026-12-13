@@ -600,3 +600,274 @@ test "self-consistency roundtrip for deterministic and hedged ML-DSA-65 signing"
         verify(&other.public_key, &det_sig, msg, ctx),
     );
 }
+
+test "NIST ACVP FIPS 204 ML-DSA-65 keyGen tcId 26" {
+    // Public domain NIST ACVP ML-DSA-keyGen-FIPS204 tgId=2, tcId=26.
+    const data = @embedFile("testdata/mldsa-acvp-keygen.bin");
+    try std.testing.expectEqual(@as(usize, 32 + public_key_bytes + secret_key_bytes), data.len);
+
+    const seed: [32]u8 = data[0..32].*;
+    const expected_pk = data[32..][0..public_key_bytes];
+    const expected_sk = data[32 + public_key_bytes ..][0..secret_key_bytes];
+
+    const kp = try keypair(seed);
+    try std.testing.expectEqualSlices(u8, expected_pk, &kp.public_key);
+    try std.testing.expectEqualSlices(u8, expected_sk, &kp.secret_key);
+}
+
+test "NIST ACVP FIPS 204 ML-DSA-65 sigGen tcId 213" {
+    // Public domain NIST ACVP ML-DSA-sigGen-FIPS204 tgId=15, tcId=213 (hedged external pure).
+    const data = @embedFile("testdata/mldsa-acvp-siggen.bin");
+    const pk_off: usize = 0;
+    const sk_off: usize = pk_off + public_key_bytes;
+    const rnd_off: usize = sk_off + secret_key_bytes;
+    const sig_off: usize = rnd_off + randomizer_bytes;
+    const msg_len_off: usize = sig_off + signature_bytes;
+
+    const pk: *const [public_key_bytes]u8 = data[pk_off..][0..public_key_bytes];
+    const sk: *const [secret_key_bytes]u8 = data[sk_off..][0..secret_key_bytes];
+    const rnd: [randomizer_bytes]u8 = data[rnd_off..][0..randomizer_bytes].*;
+    const expected_sig: *const [signature_bytes]u8 = data[sig_off..][0..signature_bytes];
+
+    const msg_len = std.mem.readInt(u16, data[msg_len_off..][0..2], .little);
+    const msg = data[msg_len_off + 2 ..][0..msg_len];
+    const ctx_len_off = msg_len_off + 2 + msg_len;
+    const ctx_len = std.mem.readInt(u16, data[ctx_len_off..][0..2], .little);
+    const ctx = data[ctx_len_off + 2 ..][0..ctx_len];
+    try std.testing.expectEqual(data.len, ctx_len_off + 2 + ctx_len);
+
+    const sig = try sign(sk, msg, ctx, rnd);
+    try std.testing.expectEqualSlices(u8, expected_sig, &sig);
+    try verify(pk, &sig, msg, ctx);
+    try std.testing.expectError(error.SignatureRejected, verify(pk, &sig, msg, ""));
+}
+
+test "Project Wycheproof ML-DSA-65 sign_seed vectors tcId 3, 4, 5, 59, 109" {
+    // Project Wycheproof v1 (Apache-2.0): mldsa_65_sign_seed_test.json.
+    const data = @embedFile("testdata/mldsa-wycheproof-sign.bin");
+    const pk_2a = data[0..public_key_bytes];
+    const pk_01 = data[public_key_bytes..][0..public_key_bytes];
+    const sig_3_off: usize = 2 * public_key_bytes;
+    const sig_4_off: usize = sig_3_off + signature_bytes;
+    const sig_59_off: usize = sig_4_off + signature_bytes;
+    const rnd_109_off: usize = sig_59_off + signature_bytes;
+    const sig_109_off: usize = rnd_109_off + randomizer_bytes;
+    try std.testing.expectEqual(data.len, sig_109_off + signature_bytes);
+
+    const kp_2a = try keypair(@splat(0x2a));
+    try std.testing.expectEqualSlices(u8, pk_2a, &kp_2a.public_key);
+
+    // tcId 3: deterministic with context "Context".
+    const sig_3 = try sign(&kp_2a.secret_key, "Hello world", "Context", @splat(0));
+    try std.testing.expectEqualSlices(u8, data[sig_3_off..][0..signature_bytes], &sig_3);
+    try verify(&kp_2a.public_key, &sig_3, "Hello world", "Context");
+
+    // tcId 4: max-length 255-byte context.
+    const ctx_255: [255]u8 = @splat('A');
+    const sig_4 = try sign(&kp_2a.secret_key, "Hello world", &ctx_255, @splat(0));
+    try std.testing.expectEqualSlices(u8, data[sig_4_off..][0..signature_bytes], &sig_4);
+    try verify(&kp_2a.public_key, &sig_4, "Hello world", &ctx_255);
+
+    // tcId 5: 256-byte context must be rejected on both sign and verify.
+    const ctx_256: [256]u8 = @splat('A');
+    try std.testing.expectError(
+        error.ContextTooLong,
+        sign(&kp_2a.secret_key, "Hello world", &ctx_256, @splat(0)),
+    );
+    try std.testing.expectError(
+        error.ContextTooLong,
+        verify(&kp_2a.public_key, &sig_4, "Hello world", &ctx_256),
+    );
+
+    // tcId 59: ManySteps seed (0x01 || 0x00*31) requiring 150 SHAKE128 blocks in ExpandA.
+    var seed_01: [32]u8 = @splat(0);
+    seed_01[0] = 0x01;
+    const kp_01 = try keypair(seed_01);
+    try std.testing.expectEqualSlices(u8, pk_01, &kp_01.public_key);
+    const sig_59 = try sign(&kp_01.secret_key, "Hello world", "", @splat(0));
+    try std.testing.expectEqualSlices(u8, data[sig_59_off..][0..signature_bytes], &sig_59);
+    try verify(&kp_01.public_key, &sig_59, "Hello world", "");
+
+    // tcId 109: hedged signing with explicit randomizer.
+    const rnd_109: [32]u8 = data[rnd_109_off..][0..32].*;
+    const sig_109 = try sign(&kp_2a.secret_key, "Hello world", "", rnd_109);
+    try std.testing.expectEqualSlices(u8, data[sig_109_off..][0..signature_bytes], &sig_109);
+    try verify(&kp_2a.public_key, &sig_109, "Hello world", "");
+}
+
+test "Project Wycheproof ML-DSA-65 verify negative vectors tcId 8, 17, 84" {
+    // Project Wycheproof v1 (Apache-2.0): mldsa_65_verify_test.json.
+    const sign_data = @embedFile("testdata/mldsa-wycheproof-sign.bin");
+    const pk_2a: *const [public_key_bytes]u8 = sign_data[0..public_key_bytes];
+
+    const verify_data = @embedFile("testdata/mldsa-wycheproof-verify.bin");
+    try std.testing.expectEqual(@as(usize, 3 * signature_bytes), verify_data.len);
+    const sig_8: *const [signature_bytes]u8 = verify_data[0..signature_bytes];
+    const sig_17: *const [signature_bytes]u8 = verify_data[signature_bytes..][0..signature_bytes];
+    const sig_84: *const [signature_bytes]u8 =
+        verify_data[2 * signature_bytes ..][0..signature_bytes];
+
+    // tcId 8: modified c_tilde bit.
+    try std.testing.expectError(
+        error.SignatureRejected,
+        verify(pk_2a, sig_8, "Hello world", ""),
+    );
+
+    // tcId 17: overflowing hint count (0xff in final hint offset byte).
+    var msg_17: [32]u8 = @splat(0);
+    msg_17[0] = 0x01;
+    try std.testing.expectError(
+        error.InvalidSignature,
+        verify(pk_2a, sig_17, &msg_17, ""),
+    );
+
+    // tcId 84: z coefficient exceeds infinity-norm bound (gamma1 - beta).
+    const msg_84 = "If you can read this you know how to hex decode";
+    try std.testing.expectError(
+        error.InvalidSignature,
+        verify(pk_2a, sig_84, msg_84, ""),
+    );
+}
+
+test "RustCrypto ml-dsa 0.1.2 cross-implementation interop" {
+    // Offline interop fixture from zakura-quic v3.0.0 (MIT OR Apache-2.0).
+    const data = @embedFile("testdata/mldsa-rustcrypto.bin");
+    const pk_off: usize = 32;
+    const rnd_off: usize = pk_off + public_key_bytes;
+    const sig_hedged_off: usize = rnd_off + randomizer_bytes;
+    const sig_det_off: usize = sig_hedged_off + signature_bytes;
+    const msg_len_off: usize = sig_det_off + signature_bytes;
+
+    const seed: [32]u8 = data[0..32].*;
+    const expected_pk = data[pk_off..][0..public_key_bytes];
+    const rnd: [32]u8 = data[rnd_off..][0..32].*;
+    const expected_hedged = data[sig_hedged_off..][0..signature_bytes];
+    const expected_det = data[sig_det_off..][0..signature_bytes];
+
+    const msg_len = std.mem.readInt(u16, data[msg_len_off..][0..2], .little);
+    const msg = data[msg_len_off + 2 ..][0..msg_len];
+    const ctx_len_off = msg_len_off + 2 + msg_len;
+    const ctx_len = std.mem.readInt(u16, data[ctx_len_off..][0..2], .little);
+    const ctx = data[ctx_len_off + 2 ..][0..ctx_len];
+    try std.testing.expectEqual(data.len, ctx_len_off + 2 + ctx_len);
+
+    const kp = try keypair(seed);
+    try std.testing.expectEqualSlices(u8, expected_pk, &kp.public_key);
+
+    const sig_hedged = try sign(&kp.secret_key, msg, ctx, rnd);
+    try std.testing.expectEqualSlices(u8, expected_hedged, &sig_hedged);
+    try verify(&kp.public_key, &sig_hedged, msg, ctx);
+
+    const sig_det = try sign(&kp.secret_key, msg, ctx, @splat(0));
+    try std.testing.expectEqualSlices(u8, expected_det, &sig_det);
+    try verify(&kp.public_key, &sig_det, msg, ctx);
+
+    // Cross-domain rejection against Zakura node record context.
+    try std.testing.expectError(
+        error.SignatureRejected,
+        verify(&kp.public_key, &sig_hedged, msg, "Zakura node record ML-DSA-65 v1"),
+    );
+}
+
+test "negative tests for malformed secret keys, hints, and bit flips" {
+    const kp = try keypair(@splat(0x7e));
+    const msg = "adversarial-input-check";
+    const ctx = "Zakura node record ML-DSA-65 v1";
+    const sig = try sign(&kp.secret_key, msg, ctx, @splat(0x11));
+    try verify(&kp.public_key, &sig, msg, ctx);
+
+    // Corrupt s1 nibble (> 8) in secret key.
+    var bad_sk_s1 = kp.secret_key;
+    bad_sk_s1[128] = 0x90;
+    try std.testing.expectError(
+        error.InvalidSecretKey,
+        sign(&bad_sk_s1, msg, ctx, @splat(0)),
+    );
+
+    // Corrupt s2 nibble (> 8) in secret key.
+    var bad_sk_s2 = kp.secret_key;
+    bad_sk_s2[128 + l * codec.eta4_poly_bytes] = 0x0a;
+    try std.testing.expectError(
+        error.InvalidSecretKey,
+        sign(&bad_sk_s2, msg, ctx, @splat(0)),
+    );
+
+    // Non-zero trailing byte in hint region must fail with InvalidSignature.
+    var bad_hint_sig = sig;
+    const h_off: usize = c_tilde_bytes + l * codec.gamma1_poly_bytes;
+    const total_ones = bad_hint_sig[h_off + omega + k - 1];
+    if (total_ones < omega) {
+        bad_hint_sig[h_off + total_ones] = 1;
+        try std.testing.expectError(
+            error.InvalidSignature,
+            verify(&kp.public_key, &bad_hint_sig, msg, ctx),
+        );
+    }
+
+    // Flip bits across c_tilde, z, and public key.
+    const flip_offsets = [_]usize{ 0, 23, 47, 48, 500, 1600, 3200 };
+    for (flip_offsets) |off| {
+        var flipped = sig;
+        flipped[off] ^= 0x01;
+        try std.testing.expectError(
+            error.SignatureRejected,
+            verify(&kp.public_key, &flipped, msg, ctx),
+        );
+    }
+
+    const pk_offsets = [_]usize{ 0, 15, 31, 32, 900, public_key_bytes - 1 };
+    for (pk_offsets) |off| {
+        var bad_pk = kp.public_key;
+        bad_pk[off] ^= 0x80;
+        try std.testing.expectError(error.SignatureRejected, verify(&bad_pk, &sig, msg, ctx));
+    }
+}
+
+test "deterministic seeded property test across messages, contexts, and corruptions" {
+    var prng = std.Random.DefaultPrng.init(0x5a61_6b75_7261_3635);
+    const rand = prng.random();
+
+    var msg_buf: [512]u8 = undefined;
+    var ctx_buf: [255]u8 = undefined;
+
+    for (0..8) |case_idx| {
+        var seed: [32]u8 = undefined;
+        var rnd: [32]u8 = undefined;
+        rand.bytes(&seed);
+        rand.bytes(&rnd);
+
+        const msg_len: usize = if (case_idx == 0) 0 else rand.uintLessThan(usize, msg_buf.len);
+        const ctx_len: usize = switch (case_idx) {
+            0 => 0,
+            1 => 255,
+            else => rand.uintLessThan(usize, ctx_buf.len + 1),
+        };
+        rand.bytes(msg_buf[0..msg_len]);
+        rand.bytes(ctx_buf[0..ctx_len]);
+
+        const kp = try keypair(seed);
+        const sig = try sign(&kp.secret_key, msg_buf[0..msg_len], ctx_buf[0..ctx_len], rnd);
+        try verify(&kp.public_key, &sig, msg_buf[0..msg_len], ctx_buf[0..ctx_len]);
+
+        // Deterministic repetition with same randomizer yields identical signature.
+        const sig_repeat = try sign(&kp.secret_key, msg_buf[0..msg_len], ctx_buf[0..ctx_len], rnd);
+        try std.testing.expectEqualSlices(u8, &sig, &sig_repeat);
+
+        // Single bit flip in c_tilde always fails verification.
+        var corrupted = sig;
+        corrupted[case_idx % c_tilde_bytes] ^= @as(u8, 1) << @intCast(case_idx % 8);
+        try std.testing.expectError(
+            error.SignatureRejected,
+            verify(&kp.public_key, &corrupted, msg_buf[0..msg_len], ctx_buf[0..ctx_len]),
+        );
+
+        // Mutating message byte fails verification (when non-empty).
+        if (msg_len > 0) {
+            msg_buf[msg_len - 1] ^= 0x01;
+            try std.testing.expectError(
+                error.SignatureRejected,
+                verify(&kp.public_key, &sig, msg_buf[0..msg_len], ctx_buf[0..ctx_len]),
+            );
+        }
+    }
+}
