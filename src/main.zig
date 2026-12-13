@@ -28,6 +28,7 @@ const help =
     \\  handshake PEER NODE_ID           verify a p2p-v2/5 peer over QUIC
     \\  swarm SEED [CASES]                exercise simultaneous QUIC clients and faults
     \\  chaos SEED [CASES [strict]]       exercise authenticated QUIC with packet faults
+    \\  verify NETWORK LOG               check journal, catalog, coins, notes and balances
     \\  compare NETWORK LOG OTHER         locate the first divergent block and keys
     \\  fingerprint NETWORK LOG           hash logical state after complete recovery
     \\  proptest SEED [CASES [MODEL]]    use core, headers, pool, v7, or all
@@ -182,6 +183,7 @@ fn inspect(network: rules.Network, height: u32, path: []const u8) !void {
 const Operation = enum {
     init,
     status,
+    verify,
     import,
     load,
     dump,
@@ -317,6 +319,7 @@ fn run_node(op: Operation, args: *std.process.ArgIterator) !void {
     switch (op) {
         .init => try std.posix.fsync(dir.fd),
         .status => {},
+        .verify => try verify(&host),
         .fingerprint => try fingerprint(&host),
         .compare => try compare(&host, params.other.?),
         .daemon => try daemon.run(&host, dir, params.listener),
@@ -539,6 +542,36 @@ fn powercut(args: *std.process.ArgIterator) !void {
             &c.display(stats.digest),
         },
     );
+}
+
+fn verify(host: *node.Production) !void {
+    const stats = try @import("state_invariants.zig").check(host);
+    assert(stats.height == host.head.chain.height);
+    assert(stats.live_entries == host.index.live);
+    try print(
+        "Checked {d} blocks, {d} live entries, {d} tombstones\n" ++
+            "Coins {d} PQ {d} total {d} zatoshis\n" ++
+            "Notes Sprout {d} Sapling {d} Orchard {d} Ironwood {d}\n" ++
+            "Nullifiers {d} Sprout {d} anchors {d} Sprout {d} history leaves {d}\n",
+        .{
+            stats.catalog_blocks,
+            stats.live_entries,
+            stats.tombstones,
+            stats.coins,
+            stats.pq_coins,
+            stats.transparent_coin_sum,
+            stats.note_counts[0],
+            stats.note_counts[1],
+            stats.note_counts[2],
+            stats.note_counts[3],
+            stats.nullifiers,
+            stats.sprout_nullifiers,
+            stats.anchors,
+            stats.sprout_anchors,
+            stats.history_leaves,
+        },
+    );
+    try fingerprint(host);
 }
 
 fn fingerprint(host: *node.Production) !void {

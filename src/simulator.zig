@@ -11,6 +11,7 @@ const peer = @import("peer.zig");
 const wire = @import("wire.zig");
 const regtest = @import("regtest.zig");
 const Random = @import("seed.zig").Random;
+const invariants = @import("state_invariants.zig");
 const Host = node.Trial;
 const Driver = driver.Driver(Host);
 const Message = peer.Message;
@@ -18,7 +19,7 @@ const max_height: u32 = 32;
 const disk_size: u32 = 64 * 1024;
 const now: u32 = 1_800_000_000;
 pub const max_cases: u32 = 65536;
-pub const Error = driver.Error || regtest.Error || error{
+pub const Error = driver.Error || regtest.Error || invariants.Error || error{
     PacketCut,
     UnexpectedSuccess,
     UnexpectedFault,
@@ -185,6 +186,8 @@ pub const Lab = struct {
         const a = &self.source.host;
         const b = &self.follower.host;
         if (a.catalog.height != b.catalog.height) return error.FailedConvergence;
+        _ = try invariants.check(a);
+        _ = try invariants.check(b);
         if (!std.meta.eql(a.head.balances, b.head.balances)) return error.ModelMismatch;
         if (!std.meta.eql(a.head.notes.roots, b.head.notes.roots)) return error.ModelMismatch;
         if (!std.meta.eql(a.head.tree.root(), b.head.tree.root())) return error.ModelMismatch;
