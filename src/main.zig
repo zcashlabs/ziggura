@@ -35,7 +35,7 @@ const help =
     \\  serve NETWORK LOG PORT           serve one loopback peer (0 selects a port)
     \\  mine regtest LOG COUNT SEED      append reproducible private blocks and print hex
     \\
-    \\NETWORK is mainnet, testnet or regtest. Use an isolated log per chain.
+    \\NETWORK is mainnet, testnet, regtest or modern (Regtest NU7 at 1, NU8 at 25).
     \\This experimental build may reject valid blocks. Do not use for funds.
     \\
 ;
@@ -193,19 +193,7 @@ fn options(op: Operation, args: *std.process.ArgIterator) !Params {
     return params;
 }
 
-fn run_node(op: Operation, args: *std.process.ArgIterator) !void {
-    const name = args.next() orelse return error.MissingNetwork;
-    const network = std.meta.stringToEnum(rules.Network, name) orelse return error.Network;
-    const path = args.next() orelse return error.MissingPath;
-    const params = try options(op, args);
-    const allocator = std.heap.page_allocator;
-    const mem = try allocator.create(node.Production.Memory);
-    defer allocator.destroy(mem);
-    const buffers = try allocator.create(transport.Memory);
-    defer allocator.destroy(buffers);
-    var dir = try std.fs.cwd().openDir(std.fs.path.dirname(path) orelse ".", .{ .iterate = true });
-    defer dir.close();
-    const base = std.fs.path.basename(path);
+fn open_log(op: Operation, dir: std.fs.Dir, base: []const u8) !std.fs.File {
     const file = if (op == .init)
         try dir.createFile(base, .{
             .exclusive = true,
@@ -220,14 +208,45 @@ fn run_node(op: Operation, args: *std.process.ArgIterator) !void {
             .lock = .exclusive,
             .lock_nonblocking = true,
         });
-    defer file.close();
+    errdefer file.close();
     const info = try file.stat();
     if (info.kind != .file) return error.NotRegularFile;
     if (op != .init and info.size == 0) return error.EmptyJournal;
+    assert(info.kind == .file);
+    assert(op != .init or info.size == 0);
+    return file;
+}
+
+fn run_node(op: Operation, args: *std.process.ArgIterator) !void {
+    const name = args.next() orelse return error.MissingNetwork;
+    const modern = std.mem.eql(u8, name, "modern");
+    const network = if (modern)
+        rules.Network.regtest
+    else
+        std.meta.stringToEnum(rules.Network, name) orelse return error.Network;
+    const path = args.next() orelse return error.MissingPath;
+    const params = try options(op, args);
+    const allocator = std.heap.page_allocator;
+    const mem = try allocator.create(node.Production.Memory);
+    defer allocator.destroy(mem);
+    const buffers = try allocator.create(transport.Memory);
+    defer allocator.destroy(buffers);
+    var dir = try std.fs.cwd().openDir(std.fs.path.dirname(path) orelse ".", .{ .iterate = true });
+    defer dir.close();
+    const base = std.fs.path.basename(path);
+    const file = try open_log(op, dir, base);
+    defer file.close();
     var id: journal.JournalId = undefined;
     std.crypto.random.bytes(&id);
     var host: node.Production = undefined;
-    try host.open(mem, journal.FileStore.init(file), network, id, try transport.seconds());
+    try host.open_profile(
+        mem,
+        journal.FileStore.init(file),
+        network,
+        id,
+        try transport.seconds(),
+        modern,
+    );
     assert(!host.stopped);
     switch (op) {
         .init => try std.posix.fsync(dir.fd),
@@ -379,10 +398,16 @@ fn mine(host: *node.Production, args: *std.process.ArgIterator) !void {
     var random = @import("seed.zig").Random{ .state = seed };
     const before = host.catalog.height;
     const now = try transport.seconds();
+    const allocation = std.heap.page_allocator;
+    const assembly = try allocation.create(regtest.Workspace);
+    defer allocation.destroy(assembly);
     var buffer: [512]u8 = undefined;
     for (0..count) |_| {
         const params = regtest.Params{ .tag = random.next(), .nonce = random.next() };
-        const bytes = try regtest.candidate(&host.head, params, &buffer);
+        const bytes = if (host.head.modern)
+            try regtest.modern_candidate(&host.head, params, assembly, &buffer)
+        else
+            try regtest.candidate(&host.head, params, &buffer);
         _ = try host.accept(bytes, now);
         assert(bytes.len < buffer.len);
         try print("mined {d} {s} {x}\n", .{

@@ -160,7 +160,9 @@ def zig(*args, expected=0, verbose=True):
 
 def match(text, hashes):
     actual = text.splitlines()[-1].split()
-    if actual[:5] != ["regtest", "height", str(len(hashes)), "hash", hashes[-1]]:
+    if not actual or actual[0] not in ("regtest", "modern"):
+        raise ValueError("Unexpected network", actual)
+    if actual[1:5] != ["height", str(len(hashes)), "hash", hashes[-1]]:
         raise ValueError("Tip differs", actual, hashes[-1])
 
 
@@ -173,14 +175,14 @@ def get_blocks(ref, source, target):
 def follow_and_serve(ref, hashes):
     source = ref.home / "zig.journal"
     dest = ref.home / "downstream.journal"
-    zig("init", "regtest", source, verbose=False)
+    zig("init", ref.profile, source, verbose=False)
     if len(hashes) >= 3:
         split = len(hashes) // 2
         match(get_blocks(ref, source, split), hashes[:split])
-        match(zig("status", "regtest", source, verbose=False), hashes[:split])
+        match(zig("status", ref.profile, source, verbose=False), hashes[:split])
     match(get_blocks(ref, source, len(hashes)), hashes)
-    match(zig("status", "regtest", source), hashes)
-    zig("init", "regtest", dest, verbose=False)
+    match(zig("status", ref.profile, source), hashes)
+    zig("init", ref.profile, dest, verbose=False)
     service = "listen" if ref.udp else "serve"
     cmd = [BINARY, service, ref.profile, source, "0"]
     with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as peer:
@@ -203,7 +205,7 @@ def follow_and_serve(ref, hashes):
             print(output.strip(), flush=True)
         finally:
             terminate(peer)
-    match(zig("status", "regtest", dest, verbose=False), hashes)
+    match(zig("status", ref.profile, dest, verbose=False), hashes)
     medium = "QUIC" if ref.udp else "TCP"
     print("MATCH ", medium, "Zakura -> Zig -> Zig after restart",
           len(hashes), hashes[-1], flush=True)
@@ -212,21 +214,21 @@ def follow_and_serve(ref, hashes):
 def fork_test(ref, known, depth):
     assert 1 <= depth <= min(100, len(known) - 1)
     log = ref.home / "fork.journal"
-    zig("init", "regtest", log, verbose=False)
-    match(zig("sync", "regtest", log, ref.tcp, len(known)), known)
+    zig("init", ref.profile, log, verbose=False)
+    match(zig("sync", ref.profile, log, ref.tcp, len(known)), known)
     ref.call("invalidateblock", known[-depth])
     assert ref.call("getbestblockhash") == known[-depth - 1]
     alternate = known[:-depth] + ref.generate(depth)
     assert known[-depth] != alternate[-depth]
-    failure = zig("sync", "regtest", log, ref.tcp, len(known) + 1, expected=1)
+    failure = zig("sync", ref.profile, log, ref.tcp, len(known) + 1, expected=1)
     if "InsufficientWork" not in failure:
         raise RuntimeError("Unexpected equal-work result", failure)
-    match(zig("status", "regtest", log), known)
+    match(zig("status", ref.profile, log), known)
     alternate.extend(ref.generate(1))
-    result = zig("sync", "regtest", log, ref.tcp, len(alternate))
+    result = zig("sync", ref.profile, log, ref.tcp, len(alternate))
     match(result, alternate)
     assert f"removed {depth} " in result
-    match(zig("status", "regtest", log), alternate)
+    match(zig("status", ref.profile, log), alternate)
     print("MATCH  equal work retained, heavier branch survived restart", depth, flush=True)
     return alternate
 
@@ -235,9 +237,9 @@ def zig_to_reference(ref, hashes, extra):
     """Submit Zig-generated, deterministic coinbases to an independent node."""
     assert 0 < extra <= 512
     log = ref.home / "reverse.journal"
-    zig("init", "regtest", log, verbose=False)
-    match(zig("sync", "regtest", log, ref.tcp, len(hashes)), hashes)
-    result = zig("mine", "regtest", log, extra, "0x66", verbose=False)
+    zig("init", ref.profile, log, verbose=False)
+    match(get_blocks(ref, log, len(hashes)), hashes)
+    result = zig("mine", ref.profile, log, extra, "0x66", verbose=False)
     for row in result.splitlines()[:-1]:
         tag, height, block_hash, raw = row.split()
         assert tag == "mined" and int(height) == len(hashes) + 1
@@ -252,19 +254,20 @@ def zig_to_reference(ref, hashes, extra):
         else:
             raise RuntimeError("Reference did not publish", height, block_hash)
     match(result, hashes)
-    match(zig("status", "regtest", log, verbose=False), hashes)
+    match(zig("status", ref.profile, log, verbose=False), hashes)
     print("MATCH  stock Zakura accepted Zig blocks", extra, hashes[-1], flush=True)
 
 
-def inbound(path, home, count):
+def inbound(path, home, count, modern):
     """Make an unmodified Zakura node fetch a new chain from the Zig QUIC listener."""
     assert 0 < count <= 512
+    profile = "modern" if modern else "regtest"
     source = home / "inbound.journal"
-    zig("init", "regtest", source, verbose=False)
-    output = zig("mine", "regtest", source, count, 2707, verbose=False)
+    zig("init", profile, source, verbose=False)
+    output = zig("mine", profile, source, count, 2707, verbose=False)
     hashes = [line.split()[2] for line in output.splitlines()[:-1]]
     assert len(hashes) == count
-    cmd = [BINARY, "listen", "regtest", source, "0", "4"]
+    cmd = [BINARY, "listen", profile, source, "0", "4"]
     with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as peer:
         try:
             if not select.select([peer.stdout], [], [], 40)[0]:
@@ -273,7 +276,7 @@ def inbound(path, home, count):
             if ready[:2] != ["listening", LOOP]:
                 raise RuntimeError(ready, peer.poll())
             upstream = (ready[3], int(ready[2]))
-            ref = Reference(path, home, quic=True, upstream=upstream)
+            ref = Reference(path, home, quic=True, upstream=upstream, modern=modern)
             try:
                 deadline = time.monotonic() + 55
                 head = None
@@ -316,13 +319,13 @@ def main():
     parser.add_argument("--modern", action="store_true")
     parser.add_argument("--shielded", action="store_true")
     args = parser.parse_args()
-    if args.quic and (args.fork or args.return_trip):
-        parser.error("--fork and --return-trip currently use legacy TCP")
+    if args.quic and args.fork:
+        parser.error("--fork currently uses legacy TCP")
     BINARY = args.bin.resolve(strict=True)
     LAB.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=LAB, prefix="private-") as work:
         if args.inbound:
-            return inbound(args.zakurad.resolve(strict=True), Path(work), args.mine)
+            return inbound(args.zakurad.resolve(strict=True), Path(work), args.mine, args.modern)
         ref = Reference(args.zakurad.resolve(strict=True), Path(work), modern=args.modern,
                         quic=args.quic, shielded=args.shielded)
         try:

@@ -109,6 +109,8 @@ pub const Network = enum(u32) {
     mainnet = 0x6427e924,
     testnet = 0xbff91afa,
     regtest = 0x5f3fe8aa,
+    // Same wire magic and genesis, different rules. Refuse a different profile.
+    modern = 0x38554e52,
 };
 
 /// Record payload kind. Zero is reserved invalid so unwritten sectors never parse.
@@ -1487,6 +1489,7 @@ fn decode_network(raw: u32) ?Network {
         @intFromEnum(Network.mainnet) => .mainnet,
         @intFromEnum(Network.testnet) => .testnet,
         @intFromEnum(Network.regtest) => .regtest,
+        @intFromEnum(Network.modern) => .modern,
         else => null,
     };
     if (result) |net| assert(@intFromEnum(net) == raw);

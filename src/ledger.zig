@@ -18,8 +18,13 @@ const pools = @import("pools.zig");
 const sprout = @import("sprout.zig");
 const sprout_ledger = @import("sprout_ledger.zig");
 
+const modern_rules = @import("modern_regtest.zig");
+const typed = @import("v7_ledger.zig");
+const bridge = @import("v7_bridge.zig");
+
 pub const Error = idx.Error || pools.Error || auth.Error || sprout_ledger.Error ||
-    funding.Error || sigops.Error || headers.Error || error{
+    funding.Error || sigops.Error || headers.Error || modern_rules.Error || typed.Error || error{
+    WrongProfile,
     ImmatureCoinbase,
     CoinbaseMustShield,
     WrongOrigin,
@@ -35,8 +40,33 @@ pub const State = struct {
     balances: pools.Balances,
     reserve: ?funding.ReserveState,
     sprout_tree: sprout.Tree = sprout.Tree.init(),
+    modern: bool = false,
+    fdldf: i64 = 0,
 
     pub fn init(network: rules.Network, index: *idx.Index) Error!State {
+        const state = try init_profile(network, index, false);
+        assert(state.chain.network == network);
+        assert(!state.modern);
+        return state;
+    }
+
+    pub fn epoch(self: *const State, height: u32) rules.Epoch {
+        if (!self.modern) return rules.epoch(self.chain.network, height);
+        assert(self.chain.network == .regtest);
+        const profile = modern_rules.Profile.phase7_default();
+        assert(profile.nu7 == 1 and profile.nu8 > 1);
+        if (height == 0) return .sprout;
+        return if (height >= profile.nu8) .nu8 else .nu7;
+    }
+
+    pub fn init_profile(
+        network: rules.Network,
+        index: *idx.Index,
+        modern: bool,
+    ) Error!State {
+        if (modern and network != .regtest) return error.WrongProfile;
+        const profile = modern_rules.Profile.phase7_default();
+        const reserve = if (modern) try profile.seed_reserve() else null;
         const chain = try headers.Chain.init(network);
         var notes = pools.Trees.init();
         if (!std.mem.eql(u8, &chain.tip, &index.stamp.tip)) return error.StaleParent;
@@ -53,7 +83,8 @@ pub const State = struct {
             .tree = history.Tree.init(.v1, history.BranchId.heartwood),
             .notes = notes,
             .balances = @splat(0),
-            .reserve = null,
+            .reserve = reserve,
+            .modern = modern,
             .sprout_tree = sprout.Tree.init(),
         };
     }
@@ -61,6 +92,8 @@ pub const State = struct {
 
 pub const Stats = struct {
     fees: u64 = 0,
+    burns: u64 = 0,
+    legacy_coinbase: bool = false,
     sigops: sigops.Budget = .{},
     spent: u32 = 0,
     created: u32 = 0,
@@ -76,6 +109,7 @@ pub const Workspace = struct {
     stats: Stats,
     // Bound lazily in-place on the first JoinSplit in a block; never copied by value.
     sprout_mem: sprout_ledger.WorkspaceMemory,
+    typed_mem: typed.Workspace,
 
     pub fn prepare(
         self: *Workspace,
@@ -92,8 +126,8 @@ pub const Workspace = struct {
         try self.next.chain.advance(&parsed.header, now);
         const chain = &self.next.chain;
         const context = block.Context{ .network = chain.network, .height = chain.height };
-        const report = try parsed.inspect(context);
-        const active = rules.epoch(context.network, context.height);
+        const active = parent.epoch(context.height);
+        const report = try parsed.inspect_active(context, active);
         try index.begin(stamp);
         errdefer index.discard();
         var sprout_session = sprout_ledger.Session.init(self.next.sprout_tree);
@@ -108,7 +142,8 @@ pub const Workspace = struct {
             &report,
             self.next.notes.roots,
         );
-        assert(self.stats.spent + 1 == report.inputs);
+        const coinbase_input: u32 = @intFromBool(self.stats.legacy_coinbase);
+        assert(self.stats.spent + coinbase_input == report.inputs);
         assert(self.stats.created == report.outputs);
         assert(self.stats.transactions == parsed.count);
         assert(index.stamp.same(stamp));
@@ -122,33 +157,148 @@ pub const Workspace = struct {
         active: rules.Epoch,
     ) Error!void {
         if (parsed.count > self.ids.len) return error.TooManyTransactions;
-        const chain = &self.next.chain;
         var reader = try c.Reader.init(parsed.transactions);
         var delta = pools.Delta{};
-        const coinbase = try tx.Tx.read(&reader);
+        const coinbase = try bridge.LedgerTx.read(&reader);
         assert(coinbase.is_coinbase());
-        try self.apply_transaction(index, sprout_session, &coinbase, active, &delta);
+        self.stats.legacy_coinbase = coinbase == .legacy;
+        const context = Format{
+            .active = active,
+            .time = parsed.header.time,
+            .session = sprout_session,
+        };
+        try self.dispatch(index, &coinbase, context, &delta);
         for (1..parsed.count) |_| {
-            const transaction = try tx.Tx.read(&reader);
+            const transaction = try bridge.LedgerTx.read(&reader);
             assert(!transaction.is_coinbase());
-            try self.apply_transaction(index, sprout_session, &transaction, active, &delta);
+            try self.dispatch(index, &transaction, context, &delta);
         }
         try unique(self.ids[0..parsed.count]);
-        const payout = try funding.validate_coinbase(
-            switch (chain.network) {
-                .mainnet => .mainnet,
-                .testnet => .testnet,
-                .regtest => .regtest,
+        if (self.next.modern) {
+            try self.settle_modern(&coinbase, &delta, context.time);
+        } else {
+            try self.settle(&coinbase, &delta, active);
+        }
+        assert(reader.left() == 0);
+        assert(self.stats.transactions == parsed.count);
+    }
+
+    const Format = struct {
+        active: rules.Epoch,
+        time: u32,
+        session: *sprout_ledger.Session,
+    };
+
+    fn dispatch(
+        self: *Workspace,
+        index: *idx.Index,
+        transaction: *const bridge.LedgerTx,
+        context: Format,
+        delta: *pools.Delta,
+    ) Error!void {
+        const first = self.stats.transactions == 0;
+        assert(first == transaction.is_coinbase());
+        assert(index.state == .preparing);
+        if (transaction.* == .legacy) return self.apply_transaction(
+            index,
+            context.session,
+            &transaction.legacy,
+            context.active,
+            delta,
+        );
+        if (!context.active.at_least(.nu8)) return error.Version;
+        const work = &self.typed_mem;
+        work.init();
+        const result = try typed.apply(
+            index,
+            &self.next.notes,
+            delta,
+            &self.stats.sigops,
+            .{
+                .active = context.active,
+                .height = self.next.chain.height,
+                .block_time = context.time,
+                .first = first,
+                .pq_storage = .index_namespace_9,
             },
+            &transaction.v7,
+            work,
+        );
+        if (!first) self.stats.burns += result.nsm_removed;
+        self.stats.fees += result.fees;
+        if (self.stats.fees > c.max_money or self.stats.burns > c.max_money) return error.Money;
+        self.ids[self.stats.transactions] = result.txid;
+        self.stats.transactions += 1;
+        self.stats.spent += result.spent;
+        self.stats.created += result.created;
+    }
+
+    fn settle(
+        self: *Workspace,
+        coinbase: *const bridge.LedgerTx,
+        delta: *pools.Delta,
+        active: rules.Epoch,
+    ) Error!void {
+        assert(!self.next.modern);
+        assert(coinbase.is_coinbase());
+        const chain = &self.next.chain;
+        const network: funding.Network = switch (chain.network) {
+            .mainnet => .mainnet,
+            .testnet => .testnet,
+            .regtest => .regtest,
+        };
+        if (active.at_least(.nu8)) return error.WrongProfile;
+        if (coinbase.* != .legacy or self.stats.burns != 0) return error.Version;
+        const payout = try funding.validate_coinbase(
+            network,
             chain.height,
-            &coinbase,
+            &coinbase.legacy,
             self.stats.fees,
             self.next.reserve,
         );
         self.next.balances = try delta.apply(self.next.balances, &payout);
         self.next.reserve = payout.reserve.next;
-        assert(reader.left() == 0);
-        assert(self.stats.transactions == parsed.count);
+    }
+
+    fn settle_modern(
+        self: *Workspace,
+        coinbase: *const bridge.LedgerTx,
+        delta: *const pools.Delta,
+        time: u32,
+    ) Error!void {
+        const profile = modern_rules.Profile.phase7_default();
+        const height = self.next.chain.height;
+        assert(self.next.modern);
+        assert(self.next.chain.network == .regtest);
+        const payout = switch (coinbase.*) {
+            .legacy => |*cb| try modern_rules.validate_legacy_coinbase(
+                &profile,
+                height,
+                cb,
+                self.stats.fees,
+                self.stats.burns,
+                self.next.reserve,
+            ),
+            .v7 => |*cb| try modern_rules.validate_v7_coinbase(
+                &profile,
+                height,
+                time,
+                &cb.view,
+                self.stats.fees,
+                self.stats.burns,
+                self.next.reserve,
+            ),
+        };
+        const step = try modern_rules.apply_monetary_step(
+            &profile,
+            height,
+            self.next.balances ++ [1]i64{self.next.fdldf},
+            delta.amounts ++ [1]i128{0},
+            &payout,
+        );
+        self.next.balances = step.pools[0..6].*;
+        self.next.fdldf = step.pools[6];
+        self.next.reserve = step.reserve;
     }
 
     pub fn apply_transaction(

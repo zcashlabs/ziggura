@@ -42,7 +42,7 @@ pub const Workspace = struct {
         if (confirmed.state == .preparing) return error.ConcurrentMutation;
         if (parent.chain.height == std.math.maxInt(u32)) return error.NextHeightOverflow;
         const height = parent.chain.height + 1;
-        const active = rules.epoch(parent.chain.network, height);
+        const active = parent.epoch(height);
         const t = try tx.Tx.decode(raw);
         try rules.transaction_rules(&t, active, height, seconds, false);
         var budget = rules.Budget{};
@@ -173,7 +173,7 @@ pub const Pending = struct {
         return .{
             .pool = pool,
             .stamp = stamp,
-            .next_epoch = rules.epoch(state.chain.network, state.chain.height +| 1),
+            .next_epoch = state.epoch(state.chain.height +| 1),
         };
     }
 
@@ -185,7 +185,7 @@ pub const Pending = struct {
     ) void {
         assert(std.mem.eql(u8, &state.chain.tip, &stamp.tip));
         assert(std.mem.eql(u8, &parsed.header.hash, &stamp.tip));
-        const active = rules.epoch(state.chain.network, state.chain.height +| 1);
+        const active = state.epoch(state.chain.height +| 1);
         if (self.next_epoch != active or
             !std.mem.eql(u8, &parsed.header.parent, &self.stamp.tip))
         {

@@ -195,7 +195,7 @@ pub fn commit(
     roots: Roots,
 ) Error!void {
     assert(height > 0);
-    assert(report.inputs != 0);
+    assert(report.inputs != 0 or report.v7_tx != 0);
     if (!active.at_least(.sapling)) return;
     if (!active.at_least(.heartwood)) {
         if (!std.mem.eql(u8, &header.commitment, &roots[0])) return error.WrongCommitment;

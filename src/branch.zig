@@ -35,13 +35,14 @@ pub const Candidate = struct {
         selected: *const book.Catalog,
         height: u32,
         now: u64,
+        modern: bool,
     ) Error!void {
         if (height >= selected.height) return error.InvalidRollback;
         if (selected.height - height > depth_max) return error.ForkTooDeep;
         self.base = height;
         assert(self.catalog.height == 0);
         assert(self.coins.live == 0);
-        self.head = try ledger.State.init(selected.network, &self.coins);
+        self.head = try ledger.State.init_profile(selected.network, &self.coins, modern);
         for (1..height + 1) |h| {
             const bytes = try selected.at(@intCast(h));
             try self.apply(work, bytes, now);

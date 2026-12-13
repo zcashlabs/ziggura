@@ -220,7 +220,7 @@ pub const Index = struct {
 
     fn insert_payload(self: *Index, key: Key, value: Value, payload: []const u8) Error!void {
         assert(self.state == .preparing);
-        assert(key[0] == 0 or key[0] == 8);
+        assert(key[0] == 0 or key[0] == 8 or key[0] == 9);
         const result = try self.locate(&key, true);
         if (result.found) {
             if (key[0] == 8) return;
@@ -241,7 +241,7 @@ pub const Index = struct {
     }
 
     fn lookup_payload(self: *const Index, key: Key, overlay: bool) Error!?Payload {
-        assert(key[0] == 0 or key[0] == 8);
+        assert(key[0] == 0 or key[0] == 8 or key[0] == 9);
         const result = try self.locate(&key, overlay);
         if (!result.found) return null;
         const value = self.at(result.slot, overlay).value;
@@ -256,7 +256,7 @@ pub const Index = struct {
     }
 
     pub fn insert(self: *Index, key: Key, coin: Coin) Error!void {
-        assert(key[0] == 0);
+        assert(key[0] == 0 or key[0] == 9);
         assert(coin.amount >= 0 and coin.amount <= c.max_money);
         try self.insert_payload(key, .{
             .amount = coin.amount,
@@ -302,7 +302,7 @@ pub const Index = struct {
     }
 
     pub fn lookup(self: *const Index, key: Key, overlay: bool) Error!Coin {
-        assert(key[0] == 0);
+        assert(key[0] == 0 or key[0] == 9);
         const found = (try self.lookup_payload(key, overlay)) orelse return error.MissingCoin;
         assert(found.bytes.len == found.value.size);
         return .{

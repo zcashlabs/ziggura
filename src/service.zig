@@ -131,10 +131,20 @@ pub fn Service(comptime Host: type) type {
             const memory = self.memory;
             for (memory.generated[0..count]) |*id| {
                 self.salt +%= 0x9e3779b97f4a7c15;
-                const bytes = try regtest.template(&h.head, .{
+                const params = regtest.Params{
                     .tag = self.salt,
                     .nonce = self.salt ^ 0xb727aab5d9a1df90,
-                }, &self.pending.pool, &memory.assembly, &memory.raw);
+                };
+                const bytes = if (h.head.modern)
+                    try regtest.modern_candidate(&h.head, params, &memory.assembly, &memory.raw)
+                else
+                    try regtest.template(
+                        &h.head,
+                        params,
+                        &self.pending.pool,
+                        &memory.assembly,
+                        &memory.raw,
+                    );
                 try self.accept(bytes, now);
                 id.* = h.catalog.tip();
             }
