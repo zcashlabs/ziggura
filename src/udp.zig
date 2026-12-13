@@ -1,4 +1,4 @@
-//! OS boundary for one authenticated QUIC connection to IPv4 loopback.
+//! OS boundary for one QUIC connection to a pinned numeric IP endpoint.
 //! A connected UDP socket filters datagrams from other endpoints. Identity
 //! still comes from the authenticated handshake, never from the address.
 const std = @import("std");
@@ -18,11 +18,10 @@ pub const Connection = struct {
     last_received: u64,
     remote_id: [32]u8,
 
-    pub fn open(self: *Connection, port: u16, remote: [32]u8) !void {
-        if (port == 0) return error.InvalidPort;
-        const ip = std.net.Address.initIp4(.{ 127, 0, 0, 1 }, port);
+    pub fn open(self: *Connection, ip: std.net.Address, remote: [32]u8) !void {
+        if (ip.getPort() == 0) return error.InvalidPort;
         self.fd = try posix.socket(
-            posix.AF.INET,
+            ip.any.family,
             posix.SOCK.DGRAM | posix.SOCK.CLOEXEC,
             posix.IPPROTO.UDP,
         );
@@ -41,7 +40,7 @@ pub const Connection = struct {
         self.timer = try std.time.Timer.start();
         self.last_received = 0;
         self.remote_id = remote;
-        assert(ip.getPort() == port);
+        assert(ip.getPort() != 0);
         const t = &self.client.transport;
         assert(!t.online);
     }
@@ -168,7 +167,7 @@ const Peer = v2.Link(host_mod.Production);
 
 pub fn follow(
     host: *host_mod.Production,
-    port: u16,
+    ip: std.net.Address,
     remote: [32]u8,
     goal: ?u32,
 ) !v2.Stats {
@@ -184,7 +183,7 @@ pub fn follow(
     const first = host.catalog.height;
     for (0..@import("quic_reconnect.zig").max_reconnects + 1) |_| {
         const before = host.catalog.height;
-        var stats = attempt(host, port, remote, goal, link, connection) catch |err| {
+        var stats = attempt(host, ip, remote, goal, link, connection) catch |err| {
             if (host.stopped or !budget.reconnect(err)) return err;
             if (goal != null and host.catalog.height >= goal.?) return err;
             continue;
@@ -198,13 +197,13 @@ pub fn follow(
 
 fn attempt(
     host: *host_mod.Production,
-    port: u16,
+    ip: std.net.Address,
     remote: [32]u8,
     goal: ?u32,
     link: *Peer,
     connection: *Connection,
 ) !v2.Stats {
-    try connection.open(port, remote);
+    try connection.open(ip, remote);
     defer connection.close();
     errdefer connection.describe_error();
     try connection.handshake();

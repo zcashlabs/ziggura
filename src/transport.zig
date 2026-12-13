@@ -1,4 +1,4 @@
-//! Loopback TCP adapter. All decisions about peer state, block requests and
+//! Explicit TCP dialer and loopback listener. All decisions about peer state, block requests and
 //! progress are in driver.zig. This adapter only supplies time, entropy and I/O.
 const std = @import("std");
 const assert = std.debug.assert;
@@ -67,16 +67,36 @@ fn readable(stream: Stream, timeout: i32) !bool {
     return count == 1;
 }
 
-pub fn follow(host: *Host, memory: *Memory, port: u16, until: ?u32) !Stats {
-    if (port == 0) return error.InvalidPort;
+fn connect_to(address: net.Address) !Stream {
+    const dial = try @import("daemon_socket.zig").dial_address(address);
+    errdefer posix.close(dial.fd);
+    if (dial.connecting) {
+        var fds = [_]posix.pollfd{.{
+            .fd = dial.fd,
+            .events = posix.POLL.OUT,
+            .revents = 0,
+        }};
+        if (try posix.poll(&fds, 10_000) == 0) return error.ConnectTimeout;
+        try posix.getsockoptError(dial.fd);
+        if ((fds[0].revents & posix.POLL.OUT) == 0) return error.PeerLost;
+    }
+    // A new stream has no other mutable status flags. Keep the descriptor close-on-exec.
+    _ = try posix.fcntl(dial.fd, posix.F.SETFL, 0);
+    assert(dial.fd >= 0);
+    assert(dial.port == address.getPort());
+    return .{ .handle = dial.fd };
+}
+
+pub fn follow(host: *Host, memory: *Memory, target: net.Address, until: ?u32) !Stats {
+    if (target.getPort() == 0) return error.InvalidPort;
     if (until) |goal| {
         if (goal < host.catalog.height) return error.TargetBehind;
         if (goal == host.catalog.height) return .{};
     }
-    const stream = try net.tcpConnectToAddress(loopback(port));
+    const stream = try connect_to(target);
     defer stream.close();
     const before = host.catalog.height;
-    const result = try exchange(host, memory, stream, .{ .follow = until }, 0);
+    const result = try exchange(host, memory, stream, .{ .follow = until }, 0, target);
     assert(host.catalog.height + result.removed == before + result.accepted);
     assert(until == null or until.? == host.catalog.height);
     return result;
@@ -94,7 +114,14 @@ pub fn serve(host: *Host, memory: *Memory, port: u16) !Stats {
     const connection = try server.accept();
     defer connection.stream.close();
     const tip = host.index.stamp;
-    const result = try exchange(host, memory, connection.stream, .serve, local_port);
+    const result = try exchange(
+        host,
+        memory,
+        connection.stream,
+        .serve,
+        local_port,
+        connection.address,
+    );
     assert(host.index.stamp.same(tip));
     return result;
 }
@@ -169,7 +196,25 @@ const Link = struct {
     }
 };
 
-fn exchange(host: *Host, mem: *Memory, stream: Stream, role: driver.Role, port: u16) !Stats {
+fn vers_address(address: net.Address) @import("wire.zig").NetAddr {
+    const Addr = @import("wire.zig").NetAddr;
+    const port = address.getPort();
+    assert(port != 0);
+    if (address.any.family == posix.AF.INET) {
+        return Addr.ipv4(0, std.mem.asBytes(&address.in.sa.addr).*, port);
+    }
+    assert(address.any.family == posix.AF.INET6);
+    return .{ .services = 0, .ip = address.in6.sa.addr, .port = port };
+}
+
+fn exchange(
+    host: *Host,
+    mem: *Memory,
+    stream: Stream,
+    role: driver.Role,
+    port: u16,
+    remote: net.Address,
+) !Stats {
     const timeout = posix.timeval{ .sec = 10, .usec = 0 };
     const bytes = std.mem.asBytes(&timeout);
     try posix.setsockopt(stream.handle, posix.SOL.SOCKET, posix.SO.SNDTIMEO, bytes);
@@ -180,6 +225,7 @@ fn exchange(host: *Host, mem: *Memory, stream: Stream, role: driver.Role, port: 
         .timer = try std.time.Timer.start(),
         .protocol = Conversation.init(host, role, nonce, port),
     };
+    link.protocol.session.config.remote = vers_address(remote);
     assert(nonce != 0);
     assert(link.stats.frames == 0);
     return link.run(host);

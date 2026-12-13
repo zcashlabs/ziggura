@@ -15,6 +15,7 @@ const regtest = @import("regtest.zig");
 const journal = @import("journal.zig");
 const transport = @import("transport.zig");
 const udp = @import("udp.zig");
+const endpoint = @import("endpoint.zig");
 const daemon = @import("daemon.zig");
 
 const help =
@@ -24,7 +25,7 @@ const help =
     \\  audit [fixtures/nu7.zref]        execute 286 blocks from a partial recorded parent
     \\  inspect NETWORK HEIGHT PATH      inspect a raw block and proof of work
     \\
-    \\  handshake PORT NODE_ID           verify a loopback p2p-v2/5 peer over QUIC
+    \\  handshake PEER NODE_ID           verify a p2p-v2/5 peer over QUIC
     \\  swarm SEED [CASES]                exercise simultaneous QUIC clients and faults
     \\  chaos SEED [CASES [strict]]       exercise authenticated QUIC with packet faults
     \\  compare NETWORK LOG OTHER         locate the first divergent block and keys
@@ -38,14 +39,15 @@ const help =
     \\  import NETWORK LOG BLOCK...      verify and commit from raw block files
     \\  load NETWORK LOG STREAM [FIRST]  verify length-prefixed blocks starting at 1
     \\  dump NETWORK LOG STREAM [FIRST]  save a new archive starting at 1
-    \\  sync NETWORK LOG PORT [HEIGHT]   follow a loopback peer
-    \\  quic NETWORK LOG PORT ID [HEIGHT]  follow an authenticated loopback peer
+    \\  sync NETWORK LOG PEER [HEIGHT]   follow an explicit TCP peer
+    \\  quic NETWORK LOG PEER ID [HEIGHT]  follow a pinned QUIC peer
     \\  listen NETWORK LOG PORT [COUNT]  serve sequential authenticated QUIC peers
     \\  serve NETWORK LOG PORT           serve one loopback peer (0 selects a port)
     \\  fill regtest LOG COUNT SEED      build a private scale test, up to 1,048,576
     \\  mine regtest LOG COUNT SEED      append reproducible private blocks and print hex
     \\
     \\NETWORK is mainnet, testnet, regtest or modern (Regtest NU7 at 1, NU8 at 25).
+    \\PEER is a loopback port, IPv4:port or [IPv6]:port. Listeners stay on loopback.
     \\This experimental build may reject valid blocks. Do not use for funds.
     \\
 ;
@@ -98,13 +100,13 @@ fn dispatch() !void {
 }
 
 fn handshake(args: *std.process.ArgIterator) !void {
-    const port = try std.fmt.parseUnsigned(u16, args.next() orelse return error.MissingPort, 10);
+    const remote = try endpoint.parse(args.next() orelse return error.MissingPort);
     const id = try udp.node_id(args.next() orelse return error.MissingNodeId);
     if (args.next() != null) return error.InvalidArguments;
     const allocator = std.heap.page_allocator;
     const connection = try allocator.create(udp.Connection);
     defer allocator.destroy(connection);
-    try connection.open(port, id);
+    try connection.open(remote, id);
     defer connection.close();
     errdefer connection.describe_error();
     try connection.handshake();
@@ -195,6 +197,7 @@ const Operation = enum {
 };
 const Params = struct {
     port: u16 = 0,
+    remote: ?std.net.Address = null,
     target: ?u32 = null,
     id: ?[32]u8 = null,
     connections: u16 = 1,
@@ -207,10 +210,12 @@ fn options(op: Operation, args: *std.process.ArgIterator) !Params {
     if (op == .daemon) return .{ .listener = try daemon.Config.parse(args) };
     var params = Params{};
     if (op == .compare) params.other = args.next() orelse return error.MissingPath;
-    if (op == .serve or op == .sync or op == .quic or op == .listen) {
+    if (op == .serve or op == .listen) {
         const port = args.next() orelse return error.MissingPort;
         params.port = try std.fmt.parseUnsigned(u16, port, 10);
-        if ((op == .sync or op == .quic) and params.port == 0) return error.InvalidPort;
+    }
+    if (op == .sync or op == .quic) {
+        params.remote = try endpoint.parse(args.next() orelse return error.MissingPort);
     }
     if (op == .quic) params.id = try udp.node_id(args.next() orelse return error.MissingNodeId);
     if (op == .listen) {
@@ -220,7 +225,7 @@ fn options(op: Operation, args: *std.process.ArgIterator) !Params {
         if (args.next()) |height| params.target = try std.fmt.parseUnsigned(u32, height, 10);
     }
     if (args.next() != null) return error.InvalidArguments;
-    assert(op != .sync or params.port != 0);
+    assert((op == .sync or op == .quic) == (params.remote != null));
     assert(params.target == null or op == .sync or op == .quic);
     return params;
 }
@@ -318,7 +323,7 @@ fn run_node(op: Operation, args: *std.process.ArgIterator) !void {
         .import => try import_files(&host, args),
         .load, .dump => try handle_archive(&host, op, args),
         .mine, .fill => try mine(&host, args, op == .fill),
-        .sync => try progress(try transport.follow(&host, buffers, params.port, params.target)),
+        .sync => try progress(try transport.follow(&host, buffers, params.remote.?, params.target)),
         .serve => try progress(try transport.serve(&host, buffers, params.port)),
         .listen => {
             const s = try @import("udp_serve.zig").serve(&host, params.port, params.connections);
@@ -327,7 +332,7 @@ fn run_node(op: Operation, args: *std.process.ArgIterator) !void {
             });
         },
         .quic => {
-            const s = try udp.follow(&host, params.port, params.id.?, params.target);
+            const s = try udp.follow(&host, params.remote.?, params.id.?, params.target);
             try print("p2p-v2/5 accepted {d} removed {d} headers {d} read {d} wrote {d}\n", .{
                 s.blocks_accepted, s.removed, s.headers_received, s.bytes_read, s.bytes_written,
             });

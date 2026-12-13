@@ -65,9 +65,17 @@ pub fn accept(server: *net.Server) !?Remote {
 
 pub fn dial(port: u16) !Remote {
     assert(port > 0);
-    const fd = try p.socket(p.AF.INET, p.SOCK.STREAM | flags, p.IPPROTO.TCP);
+    const result = try dial_address(address(port));
+    assert(result.port == port);
+    return result;
+}
+
+pub fn dial_address(target: net.Address) !Remote {
+    const port = target.getPort();
+    if (port == 0) return error.InvalidPort;
+    assert(target.any.family == p.AF.INET or target.any.family == p.AF.INET6);
+    const fd = try p.socket(target.any.family, p.SOCK.STREAM | flags, p.IPPROTO.TCP);
     errdefer p.close(fd);
-    const target = address(port);
     p.connect(fd, &target.any, target.getOsSockLen()) catch |err| switch (err) {
         error.WouldBlock, error.ConnectionPending => {
             return .{ .fd = fd, .port = port, .connecting = true };
