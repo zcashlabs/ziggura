@@ -1,0 +1,304 @@
+//! The process boundary owns OS resources. Core state transitions cannot read the clock.
+const std = @import("std");
+const assert = std.debug.assert;
+const c = @import("codec.zig");
+const rules = @import("rules.zig");
+const block = @import("block.zig");
+const headers = @import("headers.zig");
+const reference = @import("reference.zig");
+const node = @import("node.zig");
+const audit = @import("audit.zig");
+const sim = @import("simulator.zig");
+const model = @import("model.zig");
+const journal = @import("journal.zig");
+const transport = @import("transport.zig");
+
+const help =
+    \\zakura-zig 0.1.0-dev    local research node
+    \\
+    \\  replay [fixtures/nu7.zref]       check the fixed 401-block recording
+    \\  audit [fixtures/nu7.zref]        execute 286 blocks from a partial recorded parent
+    \\  inspect NETWORK HEIGHT PATH      inspect a raw block and proof of work
+    \\
+    \\  simulate SEED [CASES]            replay selected network and crash cases
+    \\  init NETWORK LOG                 create a new chain at genesis
+    \\  status NETWORK LOG               reopen and verify the selected chain
+    \\  import NETWORK LOG BLOCK...      verify and commit from raw block files
+    \\  sync NETWORK LOG PORT [HEIGHT]   follow a loopback peer
+    \\  serve NETWORK LOG PORT           serve one loopback peer (0 selects a port)
+    \\
+    \\NETWORK is mainnet, testnet or regtest. Use an isolated log per chain.
+    \\This experimental build may reject valid blocks. Do not use for funds.
+    \\
+;
+
+fn print(comptime fmt: []const u8, args: anytype) !void {
+    var buffer: [2048]u8 = undefined;
+    const message = try std.fmt.bufPrint(&buffer, fmt, args);
+    assert(message.len <= buffer.len);
+    assert(message.len > 0);
+    try std.fs.File.stdout().writeAll(message);
+}
+
+pub fn main() void {
+    dispatch() catch |err| {
+        std.debug.print("zakura-zig: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+}
+
+fn dispatch() !void {
+    var args = std.process.args();
+    defer args.deinit();
+    if (!args.skip()) return error.InvalidArguments;
+    const operation = args.next() orelse return print("{s}", .{help});
+    if (std.mem.eql(u8, operation, "--help")) return print("{s}", .{help});
+    const full = std.mem.eql(u8, operation, "audit");
+    if (full or std.mem.eql(u8, operation, "replay")) {
+        const path = args.next() orelse "fixtures/nu7.zref";
+        if (args.next() != null) return error.InvalidArguments;
+        if (full) return differential(path);
+        return replay(path);
+    }
+    if (std.mem.eql(u8, operation, "inspect")) {
+        const net = args.next() orelse return error.MissingNetwork;
+        const network = std.meta.stringToEnum(rules.Network, net) orelse return error.Network;
+        const value = args.next() orelse return error.MissingHeight;
+        const height = try std.fmt.parseUnsigned(u32, value, 10);
+        const path = args.next() orelse return error.MissingPath;
+        if (args.next() != null) return error.InvalidArguments;
+        return inspect(network, height, path);
+    }
+    if (std.mem.eql(u8, operation, "simulate")) return simulation(&args);
+    const mode = std.meta.stringToEnum(Operation, operation) orelse return error.InvalidArguments;
+    return run_node(mode, &args);
+}
+
+fn read_into(path: []const u8, buffer: []u8) ![]const u8 {
+    assert(buffer.len > 0);
+    assert(buffer.len <= reference.file_size);
+    const file = try std.fs.cwd().openFile(path, .{});
+    defer file.close();
+    if ((try file.stat()).kind != .file) return error.NotRegularFile;
+    const size = try file.readAll(buffer);
+    var tail: [1]u8 = undefined;
+    if (try file.read(&tail) != 0) return error.InputTooLarge;
+    assert(size <= buffer.len);
+    return buffer[0..size];
+}
+
+fn replay(path: []const u8) !void {
+    const allocator = std.heap.page_allocator;
+    const buffer = try allocator.alloc(u8, reference.file_size);
+    defer allocator.free(buffer);
+    const recording = try read_into(path, buffer);
+    const stats = try reference.run(recording);
+    assert(stats.blocks == reference.count);
+    assert(stats.transactions >= stats.blocks);
+    try print(
+        "Checked {d} blocks and {d} transactions, heights {d} to {d}.\n" ++
+            "Equihash, proof of work, txid trees and authorization roots matched.\n" ++
+            "Contextual header checks {d}. History matches {d} using recorded note roots.\n" ++
+            "Structural replay only. Shielded proofs and spends are outside this check.\n" ++
+            "Last block {s}\n",
+        .{
+            stats.blocks,             stats.transactions,    reference.first,       reference.last,
+            stats.contextual_headers, stats.history_matches, &c.display(stats.tip),
+        },
+    );
+}
+
+fn inspect(network: rules.Network, height: u32, path: []const u8) !void {
+    const allocator = std.heap.page_allocator;
+    const buffer = try allocator.alloc(u8, c.max_block);
+    defer allocator.free(buffer);
+    const bytes = try read_into(path, buffer);
+    const parsed = try block.Parsed.parse(bytes, network);
+    const report = try block.inspect(bytes, .{ .height = height, .network = network });
+    _ = try headers.check_pow(network, &parsed.header);
+    assert(parsed.count > 0);
+    assert(report.inputs > 0);
+    try print(
+        "{s} height {d}    {s}\n" ++
+            "{d} transactions, {d} transparent inputs, {d} transparent outputs.\n" ++
+            "Structure checked. No contextual authorization or publication.\n",
+        .{
+            @tagName(network), height,        &c.display(parsed.header.hash),
+            parsed.count,      report.inputs, report.outputs,
+        },
+    );
+}
+
+const Operation = enum { init, status, import, sync, serve };
+const Params = struct { port: u16 = 0, target: ?u32 = null };
+
+fn options(op: Operation, args: *std.process.ArgIterator) !Params {
+    if (op == .import) return .{};
+    var params = Params{};
+    if (op == .serve or op == .sync) {
+        const port = args.next() orelse return error.MissingPort;
+        params.port = try std.fmt.parseUnsigned(u16, port, 10);
+        if (op == .sync and params.port == 0) return error.InvalidPort;
+    }
+    if (op == .sync) {
+        if (args.next()) |height| params.target = try std.fmt.parseUnsigned(u32, height, 10);
+    }
+    if (args.next() != null) return error.InvalidArguments;
+    assert(op != .sync or params.port != 0);
+    assert(params.target == null or op == .sync);
+    return params;
+}
+
+fn run_node(op: Operation, args: *std.process.ArgIterator) !void {
+    const name = args.next() orelse return error.MissingNetwork;
+    const network = std.meta.stringToEnum(rules.Network, name) orelse return error.Network;
+    const path = args.next() orelse return error.MissingPath;
+    const params = try options(op, args);
+    const allocator = std.heap.page_allocator;
+    const mem = try allocator.create(node.Production.Memory);
+    defer allocator.destroy(mem);
+    const buffers = try allocator.create(transport.Memory);
+    defer allocator.destroy(buffers);
+    var dir = try std.fs.cwd().openDir(std.fs.path.dirname(path) orelse ".", .{ .iterate = true });
+    defer dir.close();
+    const base = std.fs.path.basename(path);
+    const file = if (op == .init)
+        try dir.createFile(base, .{
+            .exclusive = true,
+            .read = true,
+            .lock = .exclusive,
+            .lock_nonblocking = true,
+            .mode = 0o600,
+        })
+    else
+        try dir.openFile(base, .{
+            .mode = .read_write,
+            .lock = .exclusive,
+            .lock_nonblocking = true,
+        });
+    defer file.close();
+    const info = try file.stat();
+    if (info.kind != .file) return error.NotRegularFile;
+    if (op != .init and info.size == 0) return error.EmptyJournal;
+    var id: journal.JournalId = undefined;
+    std.crypto.random.bytes(&id);
+    var host: node.Production = undefined;
+    try host.open(mem, journal.FileStore.init(file), network, id, try transport.seconds());
+    assert(!host.stopped);
+    switch (op) {
+        .init => try std.posix.fsync(dir.fd),
+        .status => {},
+        .import => try import_files(&host, args),
+        .sync => try progress(try transport.follow(&host, buffers, params.port, params.target)),
+        .serve => try progress(try transport.serve(&host, buffers, params.port)),
+    }
+    assert(host.head.chain.height == host.catalog.height);
+    try print("{s} height {d} hash {s} records {d} entries {d} bytes {d}\n", .{
+        name,
+        host.catalog.height,
+        &c.display(host.catalog.tip()),
+        host.log.record_count(),
+        host.index.live,
+        host.log.committed_tail(),
+    });
+}
+
+fn import_files(host: *node.Production, args: *std.process.ArgIterator) !void {
+    const start = host.catalog.height;
+    for (0..host.catalog.entries.len) |_| {
+        const path = args.next() orelse break;
+        const bytes = try read_into(path, &host.memory.scratch);
+        _ = try host.accept(bytes, try transport.seconds());
+    } else return error.CatalogFull;
+    if (start == host.catalog.height) return error.MissingPath;
+    assert(start < host.catalog.height);
+    assert(host.catalog.height < host.catalog.entries.len);
+}
+
+fn progress(result: transport.Stats) !void {
+    try print(
+        "accepted {d} served {d} advertised {d} frames {d} read {d} wrote {d} ms {d}\n",
+        .{
+            result.accepted,
+            result.served,
+            result.remote,
+            result.frames,
+            result.received,
+            result.sent,
+            result.elapsed_ms,
+        },
+    );
+}
+
+fn differential(path: []const u8) !void {
+    const allocator = std.heap.page_allocator;
+    const memory = try allocator.create(audit.Memory);
+    defer allocator.destroy(memory);
+    const buffer = try allocator.alloc(u8, reference.file_size);
+    defer allocator.free(buffer);
+    const bytes = try read_into(path, buffer);
+    const stats = audit.run(bytes, memory) catch |err| {
+        std.debug.print("Stopped at height {d} before publication.\n", .{memory.height});
+        return err;
+    };
+    assert(stats.blocks == 286);
+    assert(stats.transactions >= stats.blocks);
+    try print(
+        "Matched {d} blocks, {d} transactions, {d} transparent spends, {d} zatoshis in fees.\n" ++
+            "Checked {d} Groth16 proofs, {d} Halo 2 proofs and {d} shielded signatures.\n" ++
+            "Staged {d} nullifiers. Matched every final note root and pool balance.\n" ++
+            "Assumes the supplied coins, anchors, balances and note frontiers.\n" ++
+            "Nullifiers before the recording are outside this check.\n" ++
+            "Last block {s}\n",
+        .{
+            stats.blocks,
+            stats.transactions,
+            stats.inputs,
+            stats.fees,
+            stats.proofs,
+            stats.bundles,
+            stats.signatures,
+            stats.nullifiers,
+            &c.display(stats.tip),
+        },
+    );
+}
+
+fn simulation(args: *std.process.ArgIterator) !void {
+    const start = args.next() orelse return error.MissingSeed;
+    const seed = try std.fmt.parseUnsigned(u64, start, 0);
+    const count = try std.fmt.parseUnsigned(u32, args.next() orelse "1", 10);
+    if (args.next() != null) return error.InvalidArguments;
+    if (count < 1 or count > sim.max_cases) return error.InvalidCaseCount;
+    const allocator = std.heap.page_allocator;
+    const lab = try allocator.create(sim.Lab);
+    defer allocator.destroy(lab);
+    const report = lab.run(seed, count) catch |err| {
+        std.debug.print("Replay failing case with simulate {d} 1 ({s})\n", .{
+            lab.current, @tagName(lab.fault),
+        });
+        return err;
+    };
+    const changes = try model.run(seed, 4096);
+    assert(report.cases == count);
+    assert(report.restarts >= report.cases);
+    try print(
+        "Seed {d} cases {d} blocks {d} injected failures {d} restarts {d}\n" ++
+            "Checked {d} frames in {d} fragments. Transcript {s}\n" ++
+            "Index model published {d} rejected {d} reversed {d}. Digest {s}\n",
+        .{
+            seed,
+            count,
+            report.blocks,
+            report.rejected,
+            report.restarts,
+            report.frames,
+            report.fragments,
+            &c.display(report.digest),
+            changes.published,
+            changes.rejected,
+            changes.reversed,
+            &c.display(changes.digest),
+        },
+    );
+}

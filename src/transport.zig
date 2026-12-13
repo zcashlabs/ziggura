@@ -1,0 +1,184 @@
+//! Loopback TCP adapter. All decisions about peer state, block requests and
+//! progress are in driver.zig. This adapter only supplies time, entropy and I/O.
+const std = @import("std");
+const assert = std.debug.assert;
+const net = std.net;
+const posix = std.posix;
+const node = @import("node.zig");
+const peer = @import("peer.zig");
+const driver = @import("driver.zig");
+const sync = @import("sync.zig");
+const Host = node.Production;
+const Conversation = driver.Driver(Host);
+const Stream = net.Stream;
+const steps_limit = 4_000_000;
+const connection_ms = 300_000;
+
+pub const Memory = struct {
+    inbox: [peer.max_frame]u8,
+    outbox: [peer.max_frame]u8,
+    payload: driver.Buffer,
+};
+
+pub const Stats = struct {
+    received: u64 = 0,
+    sent: u64 = 0,
+    frames: u32 = 0,
+    accepted: u32 = 0,
+    served: u32 = 0,
+    remote: u32 = 0,
+    elapsed_ms: u64 = 0,
+};
+
+pub fn seconds() error{InvalidClock}!u32 {
+    const time = std.time.timestamp();
+    if (time < 0 or time > std.math.maxInt(u32)) return error.InvalidClock;
+    assert(time >= 0);
+    assert(time <= std.math.maxInt(u32));
+    return @intCast(time);
+}
+
+fn clock(timer: *std.time.Timer) !driver.Clock {
+    const ms = timer.read() / std.time.ns_per_ms;
+    if (ms > connection_ms) return error.ConnectionDeadline;
+    assert(ms <= connection_ms);
+    const tick = driver.Clock{ .ms = ms, .seconds = try seconds() };
+    assert(tick.ms == ms);
+    return tick;
+}
+
+fn loopback(port: u16) net.Address {
+    const address = net.Address.initIp4(.{ 127, 0, 0, 1 }, port);
+    assert(address.getPort() == port);
+    assert(address.any.family == posix.AF.INET);
+    return address;
+}
+
+fn readable(stream: Stream, timeout: i32) !bool {
+    var fds = [_]posix.pollfd{.{
+        .fd = stream.handle,
+        .events = posix.POLL.IN,
+        .revents = 0,
+    }};
+    assert(timeout > 0);
+    const count = try posix.poll(&fds, timeout);
+    assert(count <= 1);
+    return count == 1;
+}
+
+pub fn follow(host: *Host, memory: *Memory, port: u16, until: ?u32) !Stats {
+    if (port == 0) return error.InvalidPort;
+    if (until) |goal| {
+        if (goal < host.catalog.height) return error.TargetBehind;
+        if (goal == host.catalog.height) return .{};
+    }
+    const stream = try net.tcpConnectToAddress(loopback(port));
+    defer stream.close();
+    const before = host.catalog.height;
+    const result = try exchange(host, memory, stream, .{ .follow = until }, 0);
+    assert(host.catalog.height == before + result.accepted);
+    assert(until == null or until.? == host.catalog.height);
+    return result;
+}
+
+pub fn serve(host: *Host, memory: *Memory, port: u16) !Stats {
+    var server = try loopback(port).listen(.{ .kernel_backlog = 4 });
+    defer server.deinit();
+    const local_port = server.listen_address.getPort();
+    assert(local_port > 0);
+    var line: [64]u8 = undefined;
+    const ready = try std.fmt.bufPrint(&line, "listening 127.0.0.1 {d}\n", .{local_port});
+    try std.fs.File.stdout().writeAll(ready);
+    if (!try readable(server.stream, 30_000)) return error.AcceptTimeout;
+    const connection = try server.accept();
+    defer connection.stream.close();
+    const tip = host.index.stamp;
+    const result = try exchange(host, memory, connection.stream, .serve, local_port);
+    assert(host.index.stamp.same(tip));
+    return result;
+}
+
+const Link = struct {
+    stream: Stream,
+    timer: std.time.Timer,
+    memory: *Memory,
+    stats: Stats = .{},
+    protocol: Conversation,
+
+    fn send(self: *Link, message: peer.Message) !void {
+        const network = self.protocol.session.config.network;
+        const bytes = try message.encode(network, &self.memory.outbox);
+        var offset: u32 = 0;
+        const started = (try clock(&self.timer)).ms;
+        while (offset < bytes.len) {
+            if ((try clock(&self.timer)).ms - started > 10_000) return error.WriteTimeout;
+            const size = try posix.send(self.stream.handle, bytes[offset..], posix.MSG.NOSIGNAL);
+            if (size == 0) return error.NoProgress;
+            offset += @intCast(size);
+            assert(offset <= bytes.len);
+        }
+        assert(offset == bytes.len);
+        self.stats.sent += offset;
+    }
+
+    fn deliver(self: *Link, host: *Host, decoder: *peer.Decoder) !void {
+        const frame = try decoder.frame();
+        const out = &self.memory.payload;
+        const when = try clock(&self.timer);
+        const first = try self.protocol.receive(host, frame, when, out);
+        if (first) |msg| try self.send(msg);
+        for (0..sync.served_per_request) |_| {
+            const next = try self.protocol.more(host, out) orelse break;
+            try self.send(next);
+        }
+        assert(self.protocol.request.cursor == self.protocol.request.count);
+        decoder.release();
+        self.stats.frames += 1;
+        assert(decoder.filled == 0);
+    }
+
+    fn run(self: *Link, host: *Host) !Stats {
+        const out = &self.memory.payload;
+        var decoder = peer.Decoder.init(host.network, &self.memory.inbox);
+        try self.send(try self.protocol.start(try clock(&self.timer), out));
+        for (0..steps_limit) |_| {
+            const when = try clock(&self.timer);
+            const nonce = self.protocol.session.config.nonce +% self.stats.frames;
+            if (try self.protocol.tick(when, nonce, out)) |ping| try self.send(ping);
+            if (!try readable(self.stream, 500)) continue;
+            const count = try self.stream.read(decoder.writable());
+            if (count == 0) {
+                if (decoder.filled != 0) return error.Truncated;
+                if (self.protocol.role == .follow) return error.PrematureClose;
+                if (self.protocol.session.phase != .ready) return error.HandshakeOrder;
+                break;
+            }
+            self.stats.received += count;
+            if (try decoder.received(@intCast(count))) try self.deliver(host, &decoder);
+            if (self.protocol.complete()) break;
+        } else return error.StepLimit;
+        self.stats.remote = self.protocol.session.remote_height;
+        self.stats.accepted = self.protocol.blocks;
+        self.stats.served = self.protocol.served;
+        self.stats.elapsed_ms = self.timer.read() / std.time.ns_per_ms;
+        assert(self.stats.frames >= 2);
+        assert(self.stats.sent > 0 and self.stats.received > 0);
+        return self.stats;
+    }
+};
+
+fn exchange(host: *Host, mem: *Memory, stream: Stream, role: driver.Role, port: u16) !Stats {
+    const timeout = posix.timeval{ .sec = 10, .usec = 0 };
+    const bytes = std.mem.asBytes(&timeout);
+    try posix.setsockopt(stream.handle, posix.SOL.SOCKET, posix.SO.SNDTIMEO, bytes);
+    const nonce = std.crypto.random.int(u64) | 1;
+    var link = Link{
+        .stream = stream,
+        .memory = mem,
+        .timer = try std.time.Timer.start(),
+        .protocol = Conversation.init(host, role, nonce, port),
+    };
+    assert(nonce != 0);
+    assert(link.stats.frames == 0);
+    return link.run(host);
+}

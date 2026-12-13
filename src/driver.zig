@@ -1,0 +1,167 @@
+//! Same protocol driver for the virtual network and TCP. It accepts explicit
+//! times and frames. No access to sockets, randomness, allocators or wall time.
+const std = @import("std");
+const assert = std.debug.assert;
+const c = @import("codec.zig");
+const wire = @import("wire.zig");
+const peer = @import("peer.zig");
+const block = @import("block.zig");
+const node = @import("node.zig");
+const sync = @import("sync.zig");
+pub const Clock = struct { ms: u64, seconds: u32 };
+pub const Error = node.Error || sync.Error || error{
+    ShortChain,
+    UnavailableBlock,
+    RejectedByPeer,
+    IncompleteResponse,
+    AlreadyComplete,
+};
+pub const Role = union(enum) { serve, follow: ?u32 };
+pub const Buffer = [sync.response_bytes]u8;
+const Message = peer.Message;
+
+pub fn Driver(comptime Host: type) type {
+    return struct {
+        const Self = @This();
+        session: peer.Session,
+        role: Role,
+        download: sync.Download = .{},
+        request: sync.DataRequest = .{},
+        blocks: u32 = 0,
+        served: u32 = 0,
+
+        pub fn init(host: *const Host, role: Role, nonce: u64, listening_port: u16) Self {
+            assert(!host.stopped);
+            assert(host.head.chain.height == host.catalog.height);
+            return .{
+                .session = peer.Session.init(.{
+                    .network = host.network,
+                    .height = host.catalog.height,
+                    .nonce = nonce,
+                    .port = listening_port,
+                    .services = if (role == .serve) wire.service_network else 0,
+                }),
+                .role = role,
+                .download = .{
+                    .until = if (role == .follow) role.follow orelse std.math.maxInt(u32) else 0,
+                },
+            };
+        }
+
+        pub fn complete(self: *const Self) bool {
+            assert(self.request.cursor <= self.request.count);
+            assert(self.download.cursor <= self.download.count);
+            return self.role == .follow and self.download.phase == .complete;
+        }
+
+        pub fn start(self: *Self, when: Clock, out: *Buffer) Error!Message {
+            const message = try self.session.start(out, when.ms, when.seconds);
+            assert(self.session.phase == .version);
+            assert(message.payload.len > 0);
+            return message;
+        }
+
+        pub fn tick(self: *Self, when: Clock, nonce: u64, out: *Buffer) Error!?Message {
+            try self.download.tick(when.ms);
+            assert(self.session.phase != .initial);
+            assert(self.request.cursor <= self.request.count);
+            return self.session.tick(when.ms, nonce, out[0..8]);
+        }
+
+        pub fn receive(
+            self: *Self,
+            host: *Host,
+            frame: wire.Frame,
+            when: Clock,
+            out: *Buffer,
+        ) Error!?Message {
+            if (host.stopped) return error.RecoveryRequired;
+            if (self.request.cursor != self.request.count) return error.IncompleteResponse;
+            if (self.complete()) return error.AlreadyComplete;
+            try self.download.tick(when.ms);
+            assert(host.network == self.session.config.network);
+            const event = try self.session.on_frame(frame, when.ms);
+            switch (event) {
+                .send => |msg| return msg,
+                .ignored, .heartbeat => return null,
+                .ready => {
+                    assert(self.session.phase == .ready);
+                    if (self.role == .serve) return null;
+                    return self.advance(host, when, out);
+                },
+                .data => |msg| return self.data(host, msg, when, out),
+            }
+        }
+
+        fn data(
+            self: *Self,
+            host: *Host,
+            msg: Message,
+            when: Clock,
+            out: *Buffer,
+        ) Error!?Message {
+            const cmd = msg.command;
+            const limits = self.session.limits;
+            const headers = std.mem.eql(u8, cmd, "getheaders");
+            assert(self.session.phase == .ready);
+            assert(self.request.cursor == self.request.count);
+            if (headers or std.mem.eql(u8, cmd, "getblocks")) {
+                return try sync.locate(&host.catalog, limits, msg.payload, headers, out);
+            }
+            if (std.mem.eql(u8, cmd, "getdata")) {
+                try self.request.init(msg.payload, limits);
+                return self.more(host, out);
+            }
+            if (std.mem.eql(u8, cmd, "getaddr")) {
+                // No public addresses to advertise in the private profile.
+                return Message{ .command = "addr", .payload = &.{0} };
+            }
+            if (self.role != .follow) return null;
+            if (std.mem.eql(u8, cmd, "headers")) {
+                try self.download.on_headers(&host.head.chain, msg.payload, when.seconds, when.ms);
+            } else if (std.mem.eql(u8, cmd, "block")) {
+                const parsed = try block.Parsed.parse(msg.payload, host.network);
+                try self.download.expected_body(&parsed);
+                _ = try host.accept(msg.payload, when.seconds);
+                try self.download.committed(&host.catalog, when.ms);
+                self.blocks += 1;
+            } else if (std.mem.eql(u8, cmd, "notfound")) {
+                return error.UnavailableBlock;
+            } else if (std.mem.eql(u8, cmd, "reject")) {
+                return error.RejectedByPeer;
+            } else {
+                // Inventory and extension messages cannot advance a block request.
+                return null;
+            }
+            return self.advance(host, when, out);
+        }
+
+        fn advance(self: *Self, host: *const Host, when: Clock, out: *Buffer) Error!?Message {
+            const limits = self.session.limits;
+            assert(self.role == .follow);
+            assert(self.session.phase == .ready);
+            switch (self.download.phase) {
+                .idle => return self.download.request(&host.catalog, limits, out, when.ms),
+                .body => return try self.download.body_request(limits, out),
+                .headers => unreachable,
+                .complete => {
+                    if (self.role.follow) |target| {
+                        if (host.catalog.height < target) return error.ShortChain;
+                    }
+                    return null;
+                },
+            }
+        }
+
+        pub fn more(self: *Self, host: *const Host, out: *Buffer) Error!?Message {
+            if (host.stopped) return error.RecoveryRequired;
+            const next = try self.request.next(&host.catalog, self.session.limits, out);
+            if (next) |message| {
+                assert(self.request.cursor > 0);
+                if (std.mem.eql(u8, message.command, "block")) self.served +|= 1;
+            }
+            assert(self.request.cursor <= self.request.count);
+            return next;
+        }
+    };
+}

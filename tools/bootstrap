@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Opt-in compiler install. No system changes, package manager or install scripts.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+test "$(uname -sm)" = "Linux x86_64" || { echo 'Supply Zig 0.15.2 on PATH' >&2; exit 1; }
+if [[ -x .toolchain/zig ]]; then
+    exec tools/zig version
+fi
+test ! -e .toolchain
+mkdir -p .lab
+archive=.lab/zig-toolchain.tar.xz
+if [[ ! -e "$archive" ]]; then
+    curl -fLSs 'https://ziglang.org/download/0.15.2/zig-x86_64-linux-0.15.2.tar.xz' -o "$archive"
+fi
+digest=02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239
+echo "$digest  $archive" | sha256sum --check
+stage=$(mktemp -d .lab/zig.XXXXXXXX)
+tar xf "$archive" --strip-components=1 -C "$stage"
+test "$("$stage/zig" version)" = 0.15.2
+mv -T "$stage" .toolchain
+tools/zig version

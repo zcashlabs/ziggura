@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Prefer the project compiler. Keep all generated data local.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+if [[ -x "$root/.toolchain/zig" ]]; then
+    compiler="$root/.toolchain/zig"
+else
+    compiler=$(command -v zig) || { echo 'Install Zig 0.15.2, or run tools/bootstrap' >&2; exit 1; }
+fi
+test "$("$compiler" version)" = 0.15.2 || { echo 'Expected Zig 0.15.2' >&2; exit 1; }
+export ZIG_GLOBAL_CACHE_DIR="$root/.lab/global"
+export ZIG_LOCAL_CACHE_DIR="$root/.zig-cache"
+exec "$compiler" "$@"
