@@ -9,6 +9,9 @@ test {
     _ = @import("quic_params.zig");
     _ = @import("quic_loss.zig");
     _ = @import("quic_tls.zig");
+    _ = @import("quic.zig");
+    _ = @import("mlkem.zig");
+    _ = @import("mldsa.zig");
     _ = @import("policy.zig");
     _ = @import("bonsai.zig");
     _ = @import("powercut.zig");

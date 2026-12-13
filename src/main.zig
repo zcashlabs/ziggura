@@ -14,6 +14,7 @@ const cuts = @import("powercut.zig");
 const regtest = @import("regtest.zig");
 const journal = @import("journal.zig");
 const transport = @import("transport.zig");
+const udp = @import("udp.zig");
 
 const help =
     \\zakura-zig 0.1.0-dev    local research node
@@ -22,6 +23,7 @@ const help =
     \\  audit [fixtures/nu7.zref]        execute 286 blocks from a partial recorded parent
     \\  inspect NETWORK HEIGHT PATH      inspect a raw block and proof of work
     \\
+    \\  handshake PORT NODE_ID           verify a loopback p2p-v2/5 peer over QUIC
     \\  simulate SEED [CASES]            replay selected network and crash cases
     \\  powercut SEED [STEPS]            test reordered, short and failed disk operations
     \\  init NETWORK LOG                 create a new chain at genesis
@@ -75,8 +77,33 @@ fn dispatch() !void {
     }
     if (std.mem.eql(u8, operation, "simulate")) return simulation(&args);
     if (std.mem.eql(u8, operation, "powercut")) return powercut(&args);
+    if (std.mem.eql(u8, operation, "handshake")) return handshake(&args);
     const mode = std.meta.stringToEnum(Operation, operation) orelse return error.InvalidArguments;
     return run_node(mode, &args);
+}
+
+fn handshake(args: *std.process.ArgIterator) !void {
+    const port = try std.fmt.parseUnsigned(u16, args.next() orelse return error.MissingPort, 10);
+    const id = try udp.node_id(args.next() orelse return error.MissingNodeId);
+    if (args.next() != null) return error.InvalidArguments;
+    const allocator = std.heap.page_allocator;
+    const connection = try allocator.create(udp.Connection);
+    defer allocator.destroy(connection);
+    try connection.open(port, id);
+    defer connection.close();
+    errdefer connection.describe_error();
+    try connection.handshake();
+    const actual = connection.client.session.peer_node_id().?;
+    const protocol = connection.client.session.negotiated_alpn().?;
+    const t = &connection.client.transport;
+    assert(t.online and t.confirmed);
+    assert(t.stats.packets > 0);
+    try print("authenticated {s} {s} packets {d} received {d} sent\n", .{
+        protocol,
+        std.fmt.bytesToHex(actual, .lower),
+        t.stats.packets,
+        t.stats.sent,
+    });
 }
 
 fn read_into(path: []const u8, buffer: []u8) ![]const u8 {

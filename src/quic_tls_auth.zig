@@ -19,6 +19,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const mldsa = @import("mldsa.zig");
 const Blake2b256 = std.crypto.hash.blake2.Blake2b256;
 const Ed25519 = std.crypto.sign.Ed25519;
 const Edwards25519 = std.crypto.ecc.Edwards25519;
@@ -47,15 +48,21 @@ pub const ed25519_spki_prefix = [12]u8{
 /// Zakura `p2p-v2/5` credential and key-list constants (`ID-8`, `ID-9`, `ID-12`, `ID-13`, `TLS-3`).
 pub const ed25519_key_tag: u16 = 1;
 pub const ml_dsa_65_key_tag: u16 = 3;
-pub const ml_dsa_65_key_bytes: u32 = 1_952;
-pub const ml_dsa_65_sig_bytes: u32 = 3_309;
+pub const composite_key_tags = [2]u16{ ed25519_key_tag, ml_dsa_65_key_tag };
+pub const ml_dsa_65_key_bytes: u32 = mldsa.public_key_bytes;
+pub const ml_dsa_65_sig_bytes: u32 = mldsa.signature_bytes;
 pub const composite_sig_bytes: u32 = ed25519_sig_bytes + ml_dsa_65_sig_bytes;
+pub const ml_dsa_handshake_context = "Zakura TLS 1.3 Ed25519+ML-DSA-65 v1";
 pub const max_node_keys: u8 = 32;
+pub const max_earlier_node_ids: u8 = max_node_keys - 1;
 pub const node_key_entry_bytes: u32 = 2 + key_bytes;
 pub const max_node_key_list_bytes: u32 = 1 + @as(u32, max_node_keys) * node_key_entry_bytes;
 pub const max_credential_key_bytes: u32 = 2_592;
 pub const max_credential_bytes: u32 = 10_385;
 pub const max_credential_spki_bytes: u32 = max_credential_bytes + 32;
+pub const default_credential_bytes: u32 = 1 + (4 + key_bytes) + (4 + ml_dsa_65_key_bytes);
+pub const default_credential_spki_bytes: u32 =
+    4 + (2 + zakura_credential_oid.len) + 4 + 1 + default_credential_bytes;
 pub const fingerprint_only_flag: u16 = 0x8000;
 
 /// BLAKE2b-256 personalizations from Zakura `zakura-quic` (`ID-9`, `ID-12`, `ID-13`).
@@ -82,7 +89,12 @@ comptime {
     assert(cert_verify_content_bytes == 130);
     assert(max_node_key_list_bytes == 1_089);
     assert(max_credential_key_bytes < fingerprint_only_flag);
+    assert(ml_dsa_65_key_bytes == 1_952);
+    assert(ml_dsa_65_sig_bytes == 3_309);
     assert(composite_sig_bytes == 3_373);
+    assert(default_credential_bytes == 1_993);
+    assert(default_credential_spki_bytes == 2_026);
+    assert(ml_dsa_handshake_context.len == 35);
 }
 
 /// Role selector for RFC 8446 Section 4.4.3 `CertificateVerify` domain separation.
@@ -106,6 +118,7 @@ pub const AuthError = error{
     InvalidSpki,
     InvalidTagOrder,
     PeerKeyMismatch,
+    SigningFailed,
     TrailingBytes,
 };
 
@@ -387,6 +400,25 @@ pub const NodeKeyList = struct {
         return false;
     }
 
+    /// Writes proper prefix `NodeId`s keeping all `required_tags` (shortest first, `TLS-8`).
+    pub fn earlier_ids(
+        self: *const NodeKeyList,
+        required_tags: []const u16,
+        out_ids: *[max_earlier_node_ids][key_bytes]u8,
+    ) u8 {
+        assert(self.count >= 1);
+        assert(self.count <= max_node_keys);
+        const shortest = self.shortest_prefix_keeping(required_tags) orelse return 0;
+        var out_count: u8 = 0;
+        var prefix_len: u8 = shortest;
+        while (prefix_len < self.count) : (prefix_len += 1) {
+            out_ids[out_count] = compute_node_id(self.entries[0..prefix_len]);
+            out_count += 1;
+        }
+        assert(out_count <= max_earlier_node_ids);
+        return out_count;
+    }
+
     fn shortest_prefix_keeping(self: *const NodeKeyList, required_tags: []const u16) ?u8 {
         assert(self.count >= 1);
         var shortest: u8 = 1;
@@ -429,6 +461,20 @@ pub const ParsedCredential = struct {
         return self.key_list.proves_dialed_id(dialed_id, signing_tags);
     }
 
+    /// Writes proper earlier `NodeId`s proven under `signing_tags` (shortest first, `TLS-8`).
+    pub fn earlier_node_ids(
+        self: *const ParsedCredential,
+        signing_tags: []const u16,
+        out_ids: *[max_earlier_node_ids][key_bytes]u8,
+    ) u8 {
+        assert(self.full_tag_count <= self.key_list.count);
+        assert(self.key_list.count <= max_node_keys);
+        for (signing_tags) |tag| {
+            if (!self.has_full_key(tag)) return 0;
+        }
+        return self.key_list.earlier_ids(signing_tags, out_ids);
+    }
+
     fn has_full_key(self: *const ParsedCredential, tag: u16) bool {
         assert(self.full_tag_count <= max_node_keys);
         var idx: u8 = 0;
@@ -458,6 +504,7 @@ pub fn decode_zakura_credential(bytes: []const u8) AuthError!ParsedCredential {
     };
 
     var off: u32 = 1;
+    var prev_tag: u16 = 0;
     var idx: u8 = 0;
     while (idx < count) : (idx += 1) {
         if (bytes.len - off < 4) return error.InvalidDerEncoding;
@@ -466,7 +513,8 @@ pub fn decode_zakura_credential(bytes: []const u8) AuthError!ParsedCredential {
         off += 4;
         const is_fpr = (raw_len & fingerprint_only_flag) != 0;
         const len: u32 = @as(u32, raw_len & ~fingerprint_only_flag);
-        try check_credential_entry_len(tag, is_fpr, len);
+        try check_credential_entry_len(tag, prev_tag, is_fpr, len);
+        prev_tag = tag;
         if (bytes.len - off < len) return error.InvalidDerEncoding;
         const val = bytes[off .. off + len];
         off += len;
@@ -545,14 +593,146 @@ pub fn encode_zakura_credential_spki(
     return out[0..total_len];
 }
 
+/// Encodes a canonical 2-entry Zakura `NodeCredential` (Ed25519 tag 1 + ML-DSA-65 tag 3).
+pub fn encode_default_zakura_credential(
+    ed25519_pk: [key_bytes]u8,
+    ml_dsa_pk: *const [ml_dsa_65_key_bytes]u8,
+    out: []u8,
+) AuthError![]const u8 {
+    if (out.len < default_credential_bytes) return error.BufferTooSmall;
+    var off: u32 = 0;
+    out[off] = 2;
+    off += 1;
+    std.mem.writeInt(u16, out[off..][0..2], ed25519_key_tag, .little);
+    std.mem.writeInt(u16, out[off + 2 ..][0..2], key_bytes, .little);
+    off += 4;
+    @memcpy(out[off .. off + key_bytes], &ed25519_pk);
+    off += key_bytes;
+    std.mem.writeInt(u16, out[off..][0..2], ml_dsa_65_key_tag, .little);
+    std.mem.writeInt(u16, out[off + 2 ..][0..2], ml_dsa_65_key_bytes, .little);
+    off += 4;
+    @memcpy(out[off .. off + ml_dsa_65_key_bytes], ml_dsa_pk);
+    off += ml_dsa_65_key_bytes;
+    assert(off == default_credential_bytes);
+    assert(out[0] == 2);
+    return out[0..off];
+}
+
+/// Pre-derived Zakura `p2p-v2/5` node identity (Ed25519 + ML-DSA-65 + canonical SPKI, `ID-13`).
+pub const ZakuraIdentity = struct {
+    ed25519_seed: [key_bytes]u8,
+    ed25519_public_key: [key_bytes]u8,
+    mldsa_keypair: mldsa.KeyPair,
+    node_id: [key_bytes]u8,
+    credential_spki: [default_credential_spki_bytes]u8,
+
+    /// Derives both keys, canonical SPKI, and `NodeId` directly inside `self` (`ID-4`, `ID-13`).
+    pub fn init_in_place(self: *ZakuraIdentity, ed25519_seed: [key_bytes]u8) AuthError!void {
+        const ed_pk = try derive_ed25519_public_key(ed25519_seed);
+        _ = try validate_ed25519_prime_order(ed_pk);
+
+        var ml_seed = derive_zakura_ml_dsa_seed(ed25519_seed);
+        defer std.crypto.secureZero(u8, &ml_seed);
+        const ml_kp = mldsa.keypair(ml_seed) catch return error.SigningFailed;
+
+        var cred_buf: [default_credential_bytes]u8 = undefined;
+        const cred = try encode_default_zakura_credential(ed_pk, &ml_kp.public_key, &cred_buf);
+        const spki_slice = try encode_zakura_credential_spki(cred, &self.credential_spki);
+        assert(spki_slice.len == default_credential_spki_bytes);
+
+        const entries = [_]KeyListEntry{
+            .{ .tag = ed25519_key_tag, .value = ed_pk },
+            .{
+                .tag = ml_dsa_65_key_tag,
+                .value = key_fingerprint(ml_dsa_65_key_tag, &ml_kp.public_key),
+            },
+        };
+        const list = try NodeKeyList.from_entries(&entries);
+
+        self.ed25519_seed = ed25519_seed;
+        self.ed25519_public_key = ed_pk;
+        self.mldsa_keypair = ml_kp;
+        self.node_id = list.id;
+        assert(self.credential_spki[0] == 0x30);
+    }
+
+    /// Convenience value-returning wrapper around `init_in_place`.
+    pub fn init(ed25519_seed: [key_bytes]u8) AuthError!ZakuraIdentity {
+        var identity: ZakuraIdentity = undefined;
+        try identity.init_in_place(ed25519_seed);
+        assert(identity.credential_spki[0] == 0x30);
+        assert(identity.node_id.len == key_bytes);
+        return identity;
+    }
+
+    /// Returns the canonical 2,026-byte DER SPKI for RFC 7250 `Certificate` messages (`TLS-3`).
+    pub fn spki(self: *const ZakuraIdentity) []const u8 {
+        assert(self.credential_spki[0] == 0x30);
+        assert(self.credential_spki.len == default_credential_spki_bytes);
+        return &self.credential_spki;
+    }
+
+    /// Zeroizes all secret signing material stored in this `ZakuraIdentity`.
+    pub fn wipe(self: *ZakuraIdentity) void {
+        std.crypto.secureZero(u8, &self.ed25519_seed);
+        std.crypto.secureZero(u8, &self.mldsa_keypair.secret_key);
+        const zero32 = [_]u8{0} ** key_bytes;
+        assert(std.mem.eql(u8, &self.ed25519_seed, &zero32));
+        assert(std.mem.eql(u8, self.mldsa_keypair.secret_key[0..key_bytes], &zero32));
+    }
+};
+
+/// Signs `message` with Zakura's composite `Ed25519+ML-DSA-65` (`0xFE65`, `TLS-4`).
+pub fn sign_composite(
+    identity: *const ZakuraIdentity,
+    message: []const u8,
+    ml_dsa_randomness: [mldsa.randomizer_bytes]u8,
+) AuthError![composite_sig_bytes]u8 {
+    var rand_copy = ml_dsa_randomness;
+    defer std.crypto.secureZero(u8, &rand_copy);
+
+    const ed_sig = try sign_ed25519_deterministic(identity.ed25519_seed, message);
+    const ml_sig = mldsa.sign(
+        &identity.mldsa_keypair.secret_key,
+        message,
+        ml_dsa_handshake_context,
+        rand_copy,
+    ) catch return error.SigningFailed;
+
+    var out: [composite_sig_bytes]u8 = undefined;
+    @memcpy(out[0..ed25519_sig_bytes], &ed_sig);
+    @memcpy(out[ed25519_sig_bytes..composite_sig_bytes], &ml_sig);
+    assert(out.len == composite_sig_bytes);
+    assert(ed_sig.len + ml_sig.len == composite_sig_bytes);
+    return out;
+}
+
+/// Verifies a Zakura composite `Ed25519+ML-DSA-65` signature (`0xFE65`, `TLS-4`, `ID-6`).
+pub fn verify_composite(
+    ed25519_pk: [key_bytes]u8,
+    ml_dsa_pk: *const [ml_dsa_65_key_bytes]u8,
+    message: []const u8,
+    signature: []const u8,
+) AuthError!void {
+    if (signature.len != composite_sig_bytes) return error.InvalidSignatureLength;
+    try verify_ed25519_strict(ed25519_pk, message, signature[0..ed25519_sig_bytes]);
+    const ml_sig: *const [ml_dsa_65_sig_bytes]u8 =
+        signature[ed25519_sig_bytes..composite_sig_bytes];
+    mldsa.verify(ml_dsa_pk, ml_sig, message, ml_dsa_handshake_context) catch {
+        return error.InvalidSignature;
+    };
+    assert(signature.len == composite_sig_bytes);
+    assert(ml_dsa_pk.len == ml_dsa_65_key_bytes);
+}
+
 const DerSlice = struct {
     body: []const u8,
     rest: []const u8,
 };
 
-fn check_credential_entry_len(tag: u16, is_fpr: bool, len: u32) AuthError!void {
+fn check_credential_entry_len(tag: u16, prev_tag: u16, is_fpr: bool, len: u32) AuthError!void {
     assert(len < fingerprint_only_flag);
-    if (tag == 0) return error.InvalidTagOrder;
+    if (tag <= prev_tag) return error.InvalidTagOrder;
     if (is_fpr) {
         if (tag == ed25519_key_tag) return error.InvalidFingerprintEntry;
         if (len != key_bytes) return error.InvalidFingerprintEntry;
@@ -869,4 +1049,125 @@ test "Zakura credential and DER SPKI malformed inputs fail closed" {
     try testing.expectError(error.InvalidKeyLength, decode_zakura_credential(&bad_mldsa));
     try testing.expectError(error.InvalidEntryCount, decode_zakura_credential(&.{0}));
     try testing.expectError(error.InvalidEntryCount, decode_zakura_credential(&.{33}));
+
+    // Duplicate tag (1, 1) and descending tag (3, 1) reject early before fingerprinting.
+    var dup_tag: [1 + 2 * (4 + 32)]u8 = undefined;
+    dup_tag[0] = 2;
+    @memcpy(dup_tag[1..37], one_cred[1..37]);
+    @memcpy(dup_tag[37..73], one_cred[1..37]);
+    try testing.expectError(error.InvalidTagOrder, decode_zakura_credential(&dup_tag));
+
+    var desc_tag: [1 + (4 + 4) + (4 + 32)]u8 = undefined;
+    desc_tag[0] = 2;
+    std.mem.writeInt(u16, desc_tag[1..3], 5, .little);
+    std.mem.writeInt(u16, desc_tag[3..5], 4, .little);
+    @memset(desc_tag[5..9], 0xaa);
+    @memcpy(desc_tag[9..45], one_cred[1..37]);
+    try testing.expectError(error.InvalidTagOrder, decode_zakura_credential(&desc_tag));
+
+    // Truncated entry, zero unknown length, oversized unknown length, and ML-DSA-87 under tag 3.
+    try testing.expectError(
+        error.InvalidDerEncoding,
+        decode_zakura_credential(&.{ 1, 0x01, 0x00 }),
+    );
+    try testing.expectError(
+        error.InvalidKeyLength,
+        decode_zakura_credential(&.{ 1, 0x04, 0x00, 0x00, 0x00 }),
+    );
+    var too_big_key: [1 + 4 + 2_593]u8 = undefined;
+    too_big_key[0] = 1;
+    std.mem.writeInt(u16, too_big_key[1..3], 4, .little);
+    std.mem.writeInt(u16, too_big_key[3..5], 2_593, .little);
+    @memset(too_big_key[5..], 0x33);
+    try testing.expectError(error.InvalidKeyLength, decode_zakura_credential(&too_big_key));
+}
+
+test "Zakura full composite Ed25519+ML-DSA-65 KAT and TLS-8 earlier IDs" {
+    var seed: [32]u8 = undefined;
+    for (&seed, 0..) |*b, i| b.* = @intCast(i);
+    var randomness: [32]u8 = undefined;
+    for (&randomness, 0..) |*b, i| b.* = @intCast(0xa0 + i);
+
+    var ident: ZakuraIdentity = undefined;
+    try ident.init_in_place(seed);
+    defer ident.wipe();
+
+    const exp_ed_pk = parse_hex_32(
+        "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+    );
+    const exp_node_id = parse_hex_32(
+        "a2bb707709b3f7b6172dbdc55000d6827d3c2276db0ee7513d3c5408a6518f18",
+    );
+    const exp_mldsa_pk_sha256 = parse_hex_32(
+        "f66ca9cfeeffd82c279786c6cf985bcf89d7b8fa51966f1cb9008c4ed81d13c0",
+    );
+    const exp_sig_sha256 = parse_hex_32(
+        "35c9aa18c9d2c9c0fe005463131db4f081a779b17cbf56291d9dbff1805a8ec6",
+    );
+
+    try testing.expectEqualSlices(u8, &exp_ed_pk, &ident.ed25519_public_key);
+    try testing.expectEqualSlices(u8, &exp_node_id, &ident.node_id);
+    var pk_hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(&ident.mldsa_keypair.public_key, &pk_hash, .{});
+    try testing.expectEqualSlices(u8, &exp_mldsa_pk_sha256, &pk_hash);
+
+    const msg = "Zakura composite signature known-answer test";
+    const sig = try sign_composite(&ident, msg, randomness);
+    var sig_hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(&sig, &sig_hash, .{});
+    try testing.expectEqualSlices(u8, &exp_sig_sha256, &sig_hash);
+    try verify_composite(ident.ed25519_public_key, &ident.mldsa_keypair.public_key, msg, &sig);
+
+    // Flipped bit in Ed25519 half, flipped bit in ML-DSA half, and bad lengths all fail closed.
+    var bad_ed = sig;
+    bad_ed[10] ^= 0x01;
+    try testing.expectError(
+        error.InvalidSignature,
+        verify_composite(ident.ed25519_public_key, &ident.mldsa_keypair.public_key, msg, &bad_ed),
+    );
+    var bad_ml = sig;
+    bad_ml[ed25519_sig_bytes + 42] ^= 0x01;
+    try testing.expectError(
+        error.InvalidSignature,
+        verify_composite(ident.ed25519_public_key, &ident.mldsa_keypair.public_key, msg, &bad_ml),
+    );
+    try testing.expectError(
+        error.InvalidSignatureLength,
+        verify_composite(
+            ident.ed25519_public_key,
+            &ident.mldsa_keypair.public_key,
+            msg,
+            sig[0 .. composite_sig_bytes - 1],
+        ),
+    );
+
+    // TLS-8 earlier_ids ordering: 4-entry list returns 2-entry ID then 3-entry ID (shortest first).
+    const list4 = try NodeKeyList.from_entries(&.{
+        .{ .tag = ed25519_key_tag, .value = ident.ed25519_public_key },
+        .{
+            .tag = ml_dsa_65_key_tag,
+            .value = key_fingerprint(ml_dsa_65_key_tag, &ident.mldsa_keypair.public_key),
+        },
+        .{ .tag = 4, .value = [_]u8{0x44} ** 32 },
+        .{ .tag = 5, .value = [_]u8{0x55} ** 32 },
+    });
+    var earlier: [max_earlier_node_ids][key_bytes]u8 = undefined;
+    const count = list4.earlier_ids(&composite_key_tags, &earlier);
+    try testing.expectEqual(@as(u8, 2), count);
+    try testing.expectEqualSlices(u8, &ident.node_id, &earlier[0]);
+    try testing.expectEqualSlices(u8, &compute_node_id(list4.entries[0..3]), &earlier[1]);
+}
+
+test "seeded malformed byte fuzzing of credential, SPKI, and key-list decoders never panics" {
+    var prng = std.Random.DefaultPrng.init(0x7a6b_6175_7468_0001);
+    const rand = prng.random();
+    var buf: [256]u8 = undefined;
+    for (0..256) |_| {
+        const len = rand.intRangeAtMost(usize, 0, buf.len);
+        rand.bytes(buf[0..len]);
+        _ = decode_zakura_credential(buf[0..len]) catch {};
+        _ = decode_zakura_credential_spki(buf[0..len]) catch {};
+        _ = decode_ed25519_spki(buf[0..len]) catch {};
+        _ = NodeKeyList.decode(buf[0..len]) catch {};
+    }
 }

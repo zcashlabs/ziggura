@@ -451,6 +451,17 @@ test "RFC 8446 exporter, QUIC key update, transcript, and error guards" {
         hkdf_expand_label(&one, ks.master_secret, "", ""),
     );
 
+    // 64-byte hybrid X25519MLKEM1024 shared secret succeeds; 65-byte fails closed.
+    var ks_hybrid = KeySchedule.init();
+    const hybrid_ss = [_]u8{0x5a} ** max_shared_secret_bytes;
+    _ = try ks_hybrid.derive_handshake_secrets(&hybrid_ss, ch_sh);
+    var ks_over = KeySchedule.init();
+    const oversized_ss = [_]u8{0x5a} ** (max_shared_secret_bytes + 1);
+    try testing.expectError(
+        error.SharedSecretTooLong,
+        ks_over.derive_handshake_secrets(&oversized_ss, ch_sh),
+    );
+
     ks.wipe();
     try testing.expectEqualSlices(u8, &zero_secret, &ks.application_traffic.client);
     try testing.expectEqualSlices(u8, &zero_secret, &ks.exporter_master_secret);

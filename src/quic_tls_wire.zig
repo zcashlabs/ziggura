@@ -26,11 +26,18 @@ pub const max_handshake_message_bytes: u32 = 16 * 1024;
 pub const max_handshake_body_bytes: u32 = max_handshake_message_bytes - handshake_header_bytes;
 pub const max_alpn_count: u8 = 4;
 pub const max_alpn_bytes: u32 = 64;
-pub const max_transport_params_bytes: u32 = 512;
+pub const max_transport_params_bytes: u32 = 1_024;
 pub const max_cert_request_context_bytes: u32 = 64;
 pub const max_cid_bytes: u8 = 20;
 pub const max_extensions_per_message: u8 = 16;
 pub const max_transport_params_count: u8 = 64;
+
+/// Key-exchange share and shared-secret sizes for `X25519` and `X25519MLKEM1024` (`TLS-9`).
+pub const x25519_share_bytes: u32 = 32;
+pub const mlkem1024_ek_bytes: u32 = 1_568;
+pub const mlkem1024_ct_bytes: u32 = 1_568;
+pub const hybrid_key_share_bytes: u32 = mlkem1024_ek_bytes + x25519_share_bytes;
+pub const hybrid_shared_secret_bytes: u32 = 64;
 
 /// QUIC variable-length integer and stream limits (RFC 9000 Section 16 & 18.2).
 pub const max_quic_varint: u64 = (@as(u64, 1) << 62) - 1;
@@ -98,9 +105,62 @@ pub const downgrade_tls11_sentinel = [8]u8{ 0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 
 comptime {
     assert(handshake_header_bytes == 4);
     assert(max_handshake_message_bytes == 16_384);
+    assert(max_transport_params_bytes == 1_024);
+    assert(hybrid_key_share_bytes == 1_600);
+    assert(hybrid_shared_secret_bytes == 64);
     assert(max_quic_varint == 0x3fff_ffff_ffff_ffff);
     assert(max_streams_limit == 0x1000_0000_0000_0000);
 }
+
+/// TLS 1.3 handshake wire profile selector (`zakura_v3` for stock `p2p-v2/5`, or classical RPK).
+pub const HandshakeProfile = enum(u8) {
+    zakura_v3 = 0,
+    ed25519_rpk = 1,
+
+    /// Returns the TLS NamedGroup code point mandated by this profile.
+    pub fn named_group(self: HandshakeProfile) u16 {
+        const group: u16 = switch (self) {
+            .zakura_v3 => named_group_x25519_mlkem1024,
+            .ed25519_rpk => named_group_x25519,
+        };
+        assert(group == named_group_x25519_mlkem1024 or group == named_group_x25519);
+        assert(group != 0);
+        return group;
+    }
+
+    /// Returns the TLS SignatureScheme code point mandated by this profile.
+    pub fn signature_scheme(self: HandshakeProfile) u16 {
+        const scheme: u16 = switch (self) {
+            .zakura_v3 => auth.sig_scheme_zakura_composite,
+            .ed25519_rpk => auth.sig_scheme_ed25519,
+        };
+        assert(scheme == auth.sig_scheme_zakura_composite or scheme == auth.sig_scheme_ed25519);
+        assert(scheme != 0);
+        return scheme;
+    }
+
+    /// Returns the exact key-share payload length in bytes for this profile.
+    pub fn key_share_bytes(self: HandshakeProfile) u32 {
+        const len: u32 = switch (self) {
+            .zakura_v3 => hybrid_key_share_bytes,
+            .ed25519_rpk => x25519_share_bytes,
+        };
+        assert(len == 1_600 or len == 32);
+        assert(len <= max_handshake_body_bytes);
+        return len;
+    }
+
+    /// Returns the exact shared-secret byte length fed into TLS 1.3 HKDF-Extract.
+    pub fn shared_secret_bytes(self: HandshakeProfile) u32 {
+        const len: u32 = switch (self) {
+            .zakura_v3 => hybrid_shared_secret_bytes,
+            .ed25519_rpk => x25519_share_bytes,
+        };
+        assert(len == 64 or len == 32);
+        assert(len <= ks.max_shared_secret_bytes);
+        return len;
+    }
+};
 
 /// TLS 1.3 handshake message types relevant to QUIC (RFC 8446 Section 4, RFC 9001).
 pub const HandshakeType = enum(u8) {
@@ -242,11 +302,12 @@ pub const TransportParams = struct {
 
 /// Parameters for deterministic TLS 1.3 over QUIC `ClientHello` encoding.
 pub const ClientHelloParams = struct {
+    profile: HandshakeProfile = .zakura_v3,
     random: [32]u8,
-    x25519_public_key: [32]u8,
+    key_share: []const u8,
     alpn_protocols: []const []const u8,
     transport_params: []const u8,
-    offer_client_rpk: bool,
+    offer_client_rpk: bool = true,
 };
 
 /// Parsed and validated TLS 1.3 `ServerHello` fields (RFC 8446 Section 4.1.3).
@@ -254,7 +315,7 @@ pub const ParsedServerHello = struct {
     server_random: [32]u8,
     cipher_suite: u16,
     named_group: u16,
-    server_x25519_public_key: [32]u8,
+    server_key_share: []const u8,
 };
 
 /// Parsed TLS 1.3 `EncryptedExtensions` fields for RFC 7250 QUIC (zero-copy slices).
@@ -268,7 +329,7 @@ pub const ParsedEncryptedExtensions = struct {
 /// Parsed TLS 1.3 `CertificateRequest` fields (RFC 8446 Section 4.3.2).
 pub const ParsedCertificateRequest = struct {
     context: []const u8,
-    supports_ed25519: bool,
+    supports_required_scheme: bool,
 };
 
 /// Parsed TLS 1.3 `CertificateVerify` fields (RFC 8446 Section 4.4.3).
@@ -376,6 +437,7 @@ pub fn decode_transport_params(
 /// Encodes a deterministic TLS 1.3 over QUIC `ClientHello` (no SNI, RFC 7250 RPK, `0x0039`).
 pub fn encode_client_hello(out: []u8, params: *const ClientHelloParams) WireError![]const u8 {
     try validate_client_hello_params(params);
+    if (out.len < handshake_header_bytes) return error.BufferTooSmall;
     var pos: u32 = handshake_header_bytes;
     try write_u16_be(out, &pos, protocol_version_legacy);
     try write_bytes(out, &pos, &params.random);
@@ -462,8 +524,11 @@ pub fn encode_finished(out: []u8, verify_data: [ks.secret_bytes]u8) WireError![]
     return out[0..total];
 }
 
-/// Decodes and validates a TLS 1.3 `ServerHello` body for QUIC AES-128-GCM-SHA256 + X25519.
-pub fn decode_server_hello(body: []const u8) WireError!ParsedServerHello {
+/// Decodes and validates a TLS 1.3 `ServerHello` body for `expected_group` and `0x1301`.
+pub fn decode_server_hello(
+    body: []const u8,
+    expected_group: u16,
+) WireError!ParsedServerHello {
     if (body.len > max_handshake_body_bytes) return error.OversizedHandshakeMessage;
     var pos: u32 = 0;
     const legacy_ver = try read_u16_be(body, &pos);
@@ -491,14 +556,14 @@ pub fn decode_server_hello(body: []const u8) WireError!ParsedServerHello {
     const ext_bytes = try read_slice(body, &pos, ext_len);
     if (pos != body.len) return error.TrailingBytes;
 
-    const exts = try parse_server_hello_extensions(ext_bytes);
+    const exts = try parse_server_hello_extensions(ext_bytes, expected_group);
     assert(suite == cipher_suite_aes_128_gcm_sha256);
-    assert(exts.named_group == named_group_x25519);
+    assert(exts.named_group == expected_group);
     return ParsedServerHello{
         .server_random = server_random,
         .cipher_suite = suite,
         .named_group = exts.named_group,
-        .server_x25519_public_key = exts.pub_key,
+        .server_key_share = exts.key_share,
     };
 }
 
@@ -535,8 +600,11 @@ pub fn decode_encrypted_extensions(
     return parsed;
 }
 
-/// Decodes a TLS 1.3 `CertificateRequest` body (RFC 8446 Section 4.3.2).
-pub fn decode_certificate_request(body: []const u8) WireError!ParsedCertificateRequest {
+/// Decodes a TLS 1.3 `CertificateRequest` body and checks for `required_scheme` (RFC 8446 §4.3.2).
+pub fn decode_certificate_request(
+    body: []const u8,
+    required_scheme: u16,
+) WireError!ParsedCertificateRequest {
     if (body.len > max_handshake_body_bytes) return error.OversizedHandshakeMessage;
     var pos: u32 = 0;
     const ctx_len = try read_u8(body, &pos);
@@ -549,7 +617,7 @@ pub fn decode_certificate_request(body: []const u8) WireError!ParsedCertificateR
     var seen: [max_extensions_per_message]u16 = [_]u16{0} ** max_extensions_per_message;
     var seen_count: u8 = 0;
     var saw_sig_algs = false;
-    var supports_ed25519 = false;
+    var supports_required = false;
     var epos: u32 = 0;
     while (epos < ext_bytes.len) {
         const ext_type = try read_u16_be(ext_bytes, &epos);
@@ -559,10 +627,10 @@ pub fn decode_certificate_request(body: []const u8) WireError!ParsedCertificateR
         switch (ext_type) {
             ext_signature_algorithms => {
                 saw_sig_algs = true;
-                supports_ed25519 = try parse_sig_algs_contains_ed25519(data);
+                supports_required = try parse_sig_algs_contains(data, required_scheme);
             },
             ext_signature_algorithms_cert => {
-                _ = try parse_sig_algs_contains_ed25519(data);
+                _ = try parse_sig_algs_contains(data, required_scheme);
             },
             ext_certificate_authorities, ext_oid_filters => {},
             else => return error.UnexpectedExtension,
@@ -573,7 +641,7 @@ pub fn decode_certificate_request(body: []const u8) WireError!ParsedCertificateR
     assert(context.len <= max_cert_request_context_bytes);
     return ParsedCertificateRequest{
         .context = context,
-        .supports_ed25519 = supports_ed25519,
+        .supports_required_scheme = supports_required,
     };
 }
 
@@ -662,16 +730,32 @@ pub fn decode_new_session_ticket(body: []const u8) WireError!ParsedNewSessionTic
 
 const ServerHelloExts = struct {
     named_group: u16,
-    pub_key: [32]u8,
+    key_share: []const u8,
 };
 
-fn parse_server_hello_extensions(ext_bytes: []const u8) WireError!ServerHelloExts {
+fn expected_key_share_len(group: u16) WireError!u32 {
+    if (group == named_group_x25519_mlkem1024) {
+        assert(hybrid_key_share_bytes == 1_600);
+        return hybrid_key_share_bytes;
+    }
+    if (group == named_group_x25519) {
+        assert(x25519_share_bytes == 32);
+        return x25519_share_bytes;
+    }
+    return error.InvalidKeyShare;
+}
+
+fn parse_server_hello_extensions(
+    ext_bytes: []const u8,
+    expected_group: u16,
+) WireError!ServerHelloExts {
+    const share_len = try expected_key_share_len(expected_group);
     var seen: [max_extensions_per_message]u16 = [_]u16{0} ** max_extensions_per_message;
     var seen_count: u8 = 0;
     var saw_version = false;
     var saw_key_share = false;
     var group: u16 = 0;
-    var pub_key: [32]u8 = undefined;
+    var key_share: []const u8 = "";
     var pos: u32 = 0;
 
     while (pos < ext_bytes.len) {
@@ -686,11 +770,13 @@ fn parse_server_hello_extensions(ext_bytes: []const u8) WireError!ServerHelloExt
             }
             saw_version = true;
         } else if (ext_type == ext_key_share) {
-            if (data.len != 36) return error.InvalidKeyShare;
+            if (data.len != 4 + share_len) return error.InvalidKeyShare;
             group = std.mem.readInt(u16, data[0..2], .big);
-            if (group != named_group_x25519) return error.InvalidKeyShare;
-            if (std.mem.readInt(u16, data[2..4], .big) != 32) return error.InvalidKeyShare;
-            pub_key = data[4..36].*;
+            if (group != expected_group) return error.InvalidKeyShare;
+            if (std.mem.readInt(u16, data[2..4], .big) != share_len) {
+                return error.InvalidKeyShare;
+            }
+            key_share = data[4 .. 4 + share_len];
             saw_key_share = true;
         } else {
             return error.UnexpectedExtension;
@@ -699,8 +785,8 @@ fn parse_server_hello_extensions(ext_bytes: []const u8) WireError!ServerHelloExt
     if (!saw_version) return error.MissingExtension;
     if (!saw_key_share) return error.MissingExtension;
     assert(pos == ext_bytes.len);
-    assert(group == named_group_x25519);
-    return ServerHelloExts{ .named_group = group, .pub_key = pub_key };
+    assert(key_share.len == share_len);
+    return ServerHelloExts{ .named_group = group, .key_share = key_share };
 }
 
 fn apply_ee_extension(
@@ -745,7 +831,7 @@ fn apply_ee_extension(
     }
 }
 
-fn parse_sig_algs_contains_ed25519(data: []const u8) WireError!bool {
+fn parse_sig_algs_contains(data: []const u8, required_scheme: u16) WireError!bool {
     var pos: u32 = 0;
     const list_len = try read_u16_be(data, &pos);
     if (list_len == 0) return error.InvalidExtensionLength;
@@ -755,7 +841,7 @@ fn parse_sig_algs_contains_ed25519(data: []const u8) WireError!bool {
     var found = false;
     while (pos < data.len) {
         const scheme = try read_u16_be(data, &pos);
-        if (scheme == auth.sig_scheme_ed25519) found = true;
+        if (scheme == required_scheme) found = true;
     }
     assert(pos == data.len);
     assert(list_len >= 2);
@@ -763,6 +849,10 @@ fn parse_sig_algs_contains_ed25519(data: []const u8) WireError!bool {
 }
 
 fn validate_client_hello_params(params: *const ClientHelloParams) WireError!void {
+    if (params.key_share.len != params.profile.key_share_bytes()) return error.InvalidKeyShare;
+    if (params.profile == .zakura_v3 and !params.offer_client_rpk) {
+        return error.UnsupportedCertificateType;
+    }
     if (params.alpn_protocols.len == 0) return error.EmptyAlpnList;
     if (params.alpn_protocols.len > max_alpn_count) return error.InvalidAlpn;
     if (params.transport_params.len == 0) return error.InvalidTransportParameter;
@@ -782,27 +872,32 @@ fn write_ch_extensions(
     pos: *u32,
     params: *const ClientHelloParams,
 ) WireError!void {
+    const group = params.profile.named_group();
+    const scheme = params.profile.signature_scheme();
+    const share_len_u16: u16 = @intCast(params.key_share.len);
+    const share_entry_len: u16 = 4 + share_len_u16;
+
     // 1. supported_versions = [TLS 1.3 (0x0304)].
     try write_ext_header(out, pos, ext_supported_versions, 3);
     try write_u8(out, pos, 2);
     try write_u16_be(out, pos, protocol_version_tls13);
 
-    // 2. supported_groups = [X25519 (0x001d)].
+    // 2. supported_groups = [X25519MLKEM1024 (0xFE24)] or [X25519 (0x001D)].
     try write_ext_header(out, pos, ext_supported_groups, 4);
     try write_u16_be(out, pos, 2);
-    try write_u16_be(out, pos, named_group_x25519);
+    try write_u16_be(out, pos, group);
 
-    // 3. signature_algorithms = [ed25519 (0x0807)].
+    // 3. signature_algorithms = [Ed25519+ML-DSA-65 (0xFE65)] or [ed25519 (0x0807)].
     try write_ext_header(out, pos, ext_signature_algorithms, 4);
     try write_u16_be(out, pos, 2);
-    try write_u16_be(out, pos, auth.sig_scheme_ed25519);
+    try write_u16_be(out, pos, scheme);
 
-    // 4. key_share = [X25519, 32-byte ephemeral public key].
-    try write_ext_header(out, pos, ext_key_share, 38);
-    try write_u16_be(out, pos, 36);
-    try write_u16_be(out, pos, named_group_x25519);
-    try write_u16_be(out, pos, 32);
-    try write_bytes(out, pos, &params.x25519_public_key);
+    // 4. key_share = [group, key_share].
+    try write_ext_header(out, pos, ext_key_share, 2 + share_entry_len);
+    try write_u16_be(out, pos, share_entry_len);
+    try write_u16_be(out, pos, group);
+    try write_u16_be(out, pos, share_len_u16);
+    try write_bytes(out, pos, params.key_share);
 
     // 5. ALPN (RFC 7301).
     var alpn_list_len: u32 = 0;
@@ -816,7 +911,7 @@ fn write_ch_extensions(
         try write_bytes(out, pos, proto);
     }
 
-    // 6. RFC 7250 server_certificate_type = [RawPublicKey (2)] and optional client RPK.
+    // 6. RFC 7250 server_certificate_type = [RawPublicKey (2)] and optional/mandatory client RPK.
     try write_ext_header(out, pos, ext_server_cert_type, 2);
     try write_u8(out, pos, 1);
     try write_u8(out, pos, cert_type_raw_public_key);
@@ -969,7 +1064,7 @@ fn write_ext_header(out: []u8, pos: *u32, ext_type: u16, len: u16) WireError!voi
 }
 
 fn write_u8(out: []u8, pos: *u32, val: u8) WireError!void {
-    if (out.len - pos.* < 1) return error.BufferTooSmall;
+    if (pos.* > out.len or out.len - pos.* < 1) return error.BufferTooSmall;
     out[pos.*] = val;
     pos.* += 1;
     assert(pos.* <= out.len);
@@ -977,7 +1072,7 @@ fn write_u8(out: []u8, pos: *u32, val: u8) WireError!void {
 }
 
 fn write_u16_be(out: []u8, pos: *u32, val: u16) WireError!void {
-    if (out.len - pos.* < 2) return error.BufferTooSmall;
+    if (pos.* > out.len or out.len - pos.* < 2) return error.BufferTooSmall;
     std.mem.writeInt(u16, out[pos.*..][0..2], val, .big);
     pos.* += 2;
     assert(pos.* <= out.len);
@@ -986,7 +1081,7 @@ fn write_u16_be(out: []u8, pos: *u32, val: u16) WireError!void {
 
 fn write_u24_be(out: []u8, pos: *u32, val: u32) WireError!void {
     assert(val <= 0x00ff_ffff);
-    if (out.len - pos.* < 3) return error.BufferTooSmall;
+    if (pos.* > out.len or out.len - pos.* < 3) return error.BufferTooSmall;
     out[pos.*] = @truncate(val >> 16);
     out[pos.* + 1] = @truncate(val >> 8);
     out[pos.* + 2] = @truncate(val);
@@ -995,7 +1090,8 @@ fn write_u24_be(out: []u8, pos: *u32, val: u32) WireError!void {
 }
 
 fn write_bytes(out: []u8, pos: *u32, src: []const u8) WireError!void {
-    if (out.len - pos.* < src.len) return error.BufferTooSmall;
+    if (src.len > max_handshake_message_bytes) return error.OversizedHandshakeMessage;
+    if (pos.* > out.len or out.len - pos.* < src.len) return error.BufferTooSmall;
     const len_u32: u32 = @intCast(src.len);
     if (len_u32 > 0) @memcpy(out[pos.* .. pos.* + len_u32], src);
     pos.* += len_u32;
@@ -1004,7 +1100,7 @@ fn write_bytes(out: []u8, pos: *u32, src: []const u8) WireError!void {
 }
 
 fn read_u8(bytes: []const u8, pos: *u32) WireError!u8 {
-    if (bytes.len - pos.* < 1) return error.Truncated;
+    if (pos.* > bytes.len or bytes.len - pos.* < 1) return error.Truncated;
     const val = bytes[pos.*];
     pos.* += 1;
     assert(pos.* <= bytes.len);
@@ -1013,7 +1109,7 @@ fn read_u8(bytes: []const u8, pos: *u32) WireError!u8 {
 }
 
 fn read_u16_be(bytes: []const u8, pos: *u32) WireError!u16 {
-    if (bytes.len - pos.* < 2) return error.Truncated;
+    if (pos.* > bytes.len or bytes.len - pos.* < 2) return error.Truncated;
     const val = std.mem.readInt(u16, bytes[pos.*..][0..2], .big);
     pos.* += 2;
     assert(pos.* <= bytes.len);
@@ -1029,7 +1125,7 @@ fn read_u24_be(bytes: *const [3]u8) u32 {
 }
 
 fn read_u24_be_checked(bytes: []const u8, pos: *u32) WireError!u32 {
-    if (bytes.len - pos.* < 3) return error.Truncated;
+    if (pos.* > bytes.len or bytes.len - pos.* < 3) return error.Truncated;
     const val = read_u24_be(bytes[pos.*..][0..3]);
     pos.* += 3;
     assert(pos.* <= bytes.len);
@@ -1038,7 +1134,7 @@ fn read_u24_be_checked(bytes: []const u8, pos: *u32) WireError!u32 {
 }
 
 fn read_u32_be(bytes: []const u8, pos: *u32) WireError!u32 {
-    if (bytes.len - pos.* < 4) return error.Truncated;
+    if (pos.* > bytes.len or bytes.len - pos.* < 4) return error.Truncated;
     const val = std.mem.readInt(u32, bytes[pos.*..][0..4], .big);
     pos.* += 4;
     assert(pos.* <= bytes.len);
@@ -1047,7 +1143,7 @@ fn read_u32_be(bytes: []const u8, pos: *u32) WireError!u32 {
 }
 
 fn read_slice(bytes: []const u8, pos: *u32, len: u32) WireError![]const u8 {
-    if (bytes.len - pos.* < len) return error.Truncated;
+    if (pos.* > bytes.len or bytes.len - pos.* < len) return error.Truncated;
     const slice = bytes[pos.* .. pos.* + len];
     pos.* += len;
     assert(slice.len == len);
@@ -1065,6 +1161,7 @@ fn write_tp_u64(out: []u8, pos: *u32, id: u64, value: u64) WireError!void {
 }
 
 fn write_tp_bytes(out: []u8, pos: *u32, id: u64, val: []const u8) WireError!void {
+    if (val.len > max_transport_params_bytes) return error.OversizedTransportParams;
     try encode_varint(out, pos, id);
     try encode_varint(out, pos, val.len);
     try write_bytes(out, pos, val);
@@ -1079,11 +1176,11 @@ fn encode_varint(out: []u8, pos: *u32, value: u64) WireError!void {
     } else if (value < 16_384) {
         try write_u16_be(out, pos, @as(u16, @intCast(value)) | 0x4000);
     } else if (value < 1_073_741_824) {
-        if (out.len - pos.* < 4) return error.BufferTooSmall;
+        if (pos.* > out.len or out.len - pos.* < 4) return error.BufferTooSmall;
         std.mem.writeInt(u32, out[pos.*..][0..4], @as(u32, @intCast(value)) | 0x8000_0000, .big);
         pos.* += 4;
     } else {
-        if (out.len - pos.* < 8) return error.BufferTooSmall;
+        if (pos.* > out.len or out.len - pos.* < 8) return error.BufferTooSmall;
         std.mem.writeInt(u64, out[pos.*..][0..8], value | 0xc000_0000_0000_0000, .big);
         pos.* += 8;
     }
@@ -1092,7 +1189,7 @@ fn encode_varint(out: []u8, pos: *u32, value: u64) WireError!void {
 }
 
 fn decode_varint(bytes: []const u8, pos: *u32) WireError!u64 {
-    if (bytes.len - pos.* < 1) return error.Truncated;
+    if (pos.* > bytes.len or bytes.len - pos.* < 1) return error.Truncated;
     const prefix = bytes[pos.*] >> 6;
     const width: u32 = @as(u32, 1) << @as(u3, @intCast(prefix));
     if (bytes.len - pos.* < width) return error.Truncated;
@@ -1163,31 +1260,42 @@ test "ClientHello determinism, ServerHello downgrade/HRR guards, and RPK codecs"
     var tp_buf: [max_transport_params_bytes]u8 = undefined;
     const tp_wire = try encode_transport_params(&tp, &tp_buf);
 
+    const hybrid_share = [_]u8{0x99} ** hybrid_key_share_bytes;
     const ch_params = ClientHelloParams{
+        .profile = .zakura_v3,
         .random = [_]u8{0x42} ** 32,
-        .x25519_public_key = [_]u8{0x99} ** 32,
+        .key_share = &hybrid_share,
         .alpn_protocols = &.{"p2p-v2/5"},
         .transport_params = tp_wire,
         .offer_client_rpk = true,
     };
-    var ch1: [1024]u8 = undefined;
-    var ch2: [1024]u8 = undefined;
+    var ch1: [3_072]u8 = undefined;
+    var ch2: [3_072]u8 = undefined;
     const wire1 = try encode_client_hello(&ch1, &ch_params);
     const wire2 = try encode_client_hello(&ch2, &ch_params);
     try testing.expectEqualSlices(u8, wire1, wire2);
     const hdr = try decode_handshake_header(wire1);
     try testing.expectEqual(HandshakeType.client_hello, hdr.msg_type);
     try testing.expectEqual(@as(u32, @intCast(wire1.len - 4)), hdr.body_len);
+    // Tiny output buffers return BufferTooSmall rather than underflowing.
+    var tiny: [3]u8 = undefined;
+    try testing.expectError(error.BufferTooSmall, encode_client_hello(&tiny, &ch_params));
 
     // ServerHello with HelloRetryRequest magic random or downgrade sentinel fails closed.
     var sh_hrr = [_]u8{ 0x03, 0x03 } ++ hello_retry_request_random ++ [_]u8{
         0x00, 0x13, 0x01, 0x00, 0x00, 0x00,
     };
-    try testing.expectError(error.HelloRetryRequestUnsupported, decode_server_hello(&sh_hrr));
+    try testing.expectError(
+        error.HelloRetryRequestUnsupported,
+        decode_server_hello(&sh_hrr, named_group_x25519_mlkem1024),
+    );
 
     var sh_down = [_]u8{ 0x03, 0x03 } ++ ([_]u8{0x11} ** 24) ++ downgrade_tls12_sentinel ++
         [_]u8{ 0x00, 0x13, 0x01, 0x00, 0x00, 0x00 };
-    try testing.expectError(error.DowngradeDetected, decode_server_hello(&sh_down));
+    try testing.expectError(
+        error.DowngradeDetected,
+        decode_server_hello(&sh_down, named_group_x25519_mlkem1024),
+    );
 
     // Certificate RPK round-trip.
     const spki = auth.encode_ed25519_spki([_]u8{0xab} ** 32);
@@ -1204,16 +1312,25 @@ test "strict TLS 1.3 message negative checks: extensions, chains, suites, and Fi
     const bad_sid = [_]u8{ 0x03, 0x03 } ++ ([_]u8{0x22} ** 32) ++ [_]u8{
         0x01, 0xaa, 0x13, 0x01, 0x00, 0x00, 0x00,
     };
-    try testing.expectError(error.InvalidLegacySessionId, decode_server_hello(&bad_sid));
+    try testing.expectError(
+        error.InvalidLegacySessionId,
+        decode_server_hello(&bad_sid, named_group_x25519_mlkem1024),
+    );
 
     const bad_suite = [_]u8{ 0x03, 0x03 } ++ ([_]u8{0x22} ** 32) ++ [_]u8{
         0x00, 0x13, 0x02, 0x00, 0x00, 0x00,
     };
-    try testing.expectError(error.InvalidCipherSuite, decode_server_hello(&bad_suite));
+    try testing.expectError(
+        error.InvalidCipherSuite,
+        decode_server_hello(&bad_suite, named_group_x25519_mlkem1024),
+    );
 
     const tls11_down = [_]u8{ 0x03, 0x03 } ++ ([_]u8{0x11} ** 24) ++ downgrade_tls11_sentinel ++
         [_]u8{ 0x00, 0x13, 0x01, 0x00, 0x00, 0x00 };
-    try testing.expectError(error.DowngradeDetected, decode_server_hello(&tls11_down));
+    try testing.expectError(
+        error.DowngradeDetected,
+        decode_server_hello(&tls11_down, named_group_x25519_mlkem1024),
+    );
 
     // EncryptedExtensions: unoffered client_cert_type, duplicate extension, multi-ALPN.
     const ee_unoffered_cct = [_]u8{ 0x00, 0x05, 0x00, 0x13, 0x00, 0x01, 0x02 };
@@ -1257,8 +1374,38 @@ test "strict TLS 1.3 message negative checks: extensions, chains, suites, and Fi
     // CertificateRequest missing signature_algorithms and Finished wrong length fail closed.
     try testing.expectError(
         error.MissingExtension,
-        decode_certificate_request(&.{ 0x00, 0x00, 0x00 }),
+        decode_certificate_request(&.{ 0x00, 0x00, 0x00 }, auth.sig_scheme_zakura_composite),
     );
     try testing.expectError(error.InvalidFinishedLength, decode_finished(&([_]u8{0} ** 31)));
     try testing.expectError(error.InvalidFinishedLength, decode_finished(&([_]u8{0} ** 33)));
+
+    // CertificateRequest offering only Ed25519 (0x0807) reports false for composite (0xFE65).
+    const cr_ed_only = [_]u8{
+        0x00, 0x00, 0x08, 0x00, 0x0d, 0x00, 0x04, 0x00, 0x02, 0x08, 0x07,
+    };
+    const cr_for_v3 = try decode_certificate_request(&cr_ed_only, auth.sig_scheme_zakura_composite);
+    try testing.expect(!cr_for_v3.supports_required_scheme);
+    const cr_for_ed = try decode_certificate_request(&cr_ed_only, auth.sig_scheme_ed25519);
+    try testing.expect(cr_for_ed.supports_required_scheme);
+}
+
+test "seeded malformed byte fuzzing of all TLS wire and transport-param decoders never panics" {
+    var prng = std.Random.DefaultPrng.init(0x7a6b_7769_7265_0001);
+    const rand = prng.random();
+    var buf: [256]u8 = undefined;
+    for (0..256) |_| {
+        const len = rand.intRangeAtMost(usize, 0, buf.len);
+        rand.bytes(buf[0..len]);
+        _ = decode_handshake_header(buf[0..len]) catch {};
+        _ = decode_server_hello(buf[0..len], named_group_x25519_mlkem1024) catch {};
+        _ = decode_server_hello(buf[0..len], named_group_x25519) catch {};
+        _ = decode_encrypted_extensions(buf[0..len], true) catch {};
+        _ = decode_certificate_request(buf[0..len], auth.sig_scheme_zakura_composite) catch {};
+        _ = decode_certificate_rpk(buf[0..len]) catch {};
+        _ = decode_certificate_verify(buf[0..len]) catch {};
+        _ = decode_finished(buf[0..len]) catch {};
+        _ = decode_new_session_ticket(buf[0..len]) catch {};
+        _ = decode_transport_params(buf[0..len], true) catch {};
+        _ = decode_transport_params(buf[0..len], false) catch {};
+    }
 }

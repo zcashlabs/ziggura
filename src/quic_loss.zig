@@ -468,11 +468,15 @@ pub const Recovery = struct {
         if (sp.largest_sent_pn) |prev| {
             if (pkt.pn <= prev) return error.NonMonotonicPacketNumber;
         }
-        if (sp.sent_len >= max_sent_per_space) return error.SentQueueFull;
+        if (pkt.in_flight and sp.sent_len >= max_sent_per_space) return error.SentQueueFull;
 
         self.last_time_us = pkt.sent_time_us;
-        sp.sent[sp.sent_len] = pkt;
-        sp.sent_len += 1;
+        // An ACK-only packet receives no ACK of its own. Preserve packet
+        // number checks without occupying the bounded retransmission queue.
+        if (pkt.in_flight) {
+            sp.sent[sp.sent_len] = pkt;
+            sp.sent_len += 1;
+        }
         sp.largest_sent_pn = pkt.pn;
         if (sp.next_pn <= pkt.pn) {
             sp.next_pn = pkt.pn + 1;
@@ -486,6 +490,20 @@ pub const Recovery = struct {
         }
         assert(sp.sent_len <= max_sent_per_space);
         assert(sp.ack_eliciting_in_flight <= sp.sent_len);
+    }
+
+    pub fn room(self: *const Recovery, space: PacketSpace) bool {
+        const sp = &self.spaces[@intFromEnum(space)];
+        assert(sp.sent_len <= max_sent_per_space);
+        assert(sp.ack_eliciting_in_flight <= sp.sent_len);
+        return !sp.discarded and sp.sent_len < max_sent_per_space;
+    }
+
+    pub fn need_ack(self: *const Recovery, space: PacketSpace) bool {
+        const sp = &self.spaces[@intFromEnum(space)];
+        assert(sp.recv.len <= max_recv_ranges);
+        assert(!sp.recv.ack_needed or sp.recv.len != 0);
+        return sp.recv.ack_needed;
     }
 
     /// Records a received packet number in `space` and updates ACK scheduling.
@@ -1739,4 +1757,24 @@ test "three spaces isolate PNs, handshake confirmation gates app PTO, and ack_de
     const ack1 = AckFrame{ .largest_acknowledged = 1, .ack_delay = 10_000, .first_ack_range = 0 };
     _ = try srv.on_ack_received(.application, &ack1, 160_000, &acked, &lost);
     try std.testing.expectEqual(@as(u64, 53_125), srv.rtt.smoothed_rtt_us);
+}
+
+test "one-way traffic can send thousands of pure ACKs without exhausting its queue" {
+    var rec = try Recovery.init(.{});
+    for (0..4096) |n| {
+        try rec.on_packet_sent(.application, .{
+            .pn = n,
+            .sent_time_us = n,
+            .sent_bytes = 40,
+            .token = 0,
+            .ack_eliciting = false,
+            .in_flight = false,
+        });
+        try std.testing.expect(rec.room(.application));
+    }
+    try std.testing.expectEqual(0, rec.cc.bytes_in_flight);
+    const ack = AckFrame{ .largest_acknowledged = 4095, .ack_delay = 0, .first_ack_range = 4095 };
+    const result = try rec.on_ack_received(.application, &ack, 4096, &.{}, &.{});
+    try std.testing.expectEqual(0, result.acked_count);
+    try std.testing.expectEqual(0, result.lost_count);
 }

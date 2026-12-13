@@ -14,14 +14,30 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 LAB = ROOT / ".lab"
+BINARY = ROOT / "zig-out/bin/zakura-zig"
 LOOP = "127.0.0.1"
 # Public Regtest payout from Zakura's checked-in node1.toml. No keys required.
 MINER = "tmJymvcUCn1ctbghvTJpXBwHiMEB8P6wxNV"
 
 
-def ports(n):
+# Public test receiver from zakura-rpc/src/config/mining.rs.
+SHIELDED = (
+    "uregtest1efxggx6lduhm2fx5lnrhxv7h7kpztlpa3ahf3n4w0q0zj5epj4av9xjq6ljsja3xk8z7rzd067kc7mg"
+    "py9448rdfzpfjz5gq389zdmpgnk6rp4ykk0xk6cmqw6zqcrnmsuaxv3yzsvcwsd4gagtalh0uzrdvy03nhmltjz"
+    "2eu0232qlcs0zvxuqyut73yucd9gy5jaudnyt7yqhgpqv"
+)
+# Synthetic published identity from docker/zakura-regtest-e2e/node{1,2}.toml.
+NODE = "bee4ed7d2e07dd73d681bdc52e8efb8aa4860cfbe832ef5b1479d7b313a9b72f"
+MODERN = (
+    ', lockbox_disbursements = [{address = "t2RnBRiqrN1nW4ecZs1Fj3WWjNdnSs4kiX8", amount = 0}]'
+    ', initial_nsm_value_balance = 1000000000'
+    ', activation_heights = { "NU6.3" = 1, NU7 = 1, NU8 = 25 }'
+)
+
+
+def ports(n, kind=socket.SOCK_STREAM):
     with contextlib.ExitStack() as stack:
-        sockets = [stack.enter_context(socket.socket()) for _ in range(n)]
+        sockets = [stack.enter_context(socket.socket(socket.AF_INET, kind)) for _ in range(n)]
         for sock in sockets:
             sock.bind((LOOP, 0))
         return [sock.getsockname()[1] for sock in sockets]
@@ -38,21 +54,33 @@ def terminate(child):
 
 
 class Reference:
-    def __init__(self, path, home):
+    def __init__(self, path, home, *, modern=False, shielded=False, quic=False):
         self.home = home
         self.tcp, self.rpc = ports(2)
+        self.profile = "modern" if modern else "regtest"
+        self.payout = SHIELDED if shielded else MINER
+        self.directory = LAB / (self.profile + ("-shielded" if shielded else ""))
+        self.udp = ports(1, socket.SOCK_DGRAM)[0] if quic else None
         self.log = home / "reference.log"
+        transport = ""
+        if self.udp:
+            transport = f'''zakura_node_secret_key = "{'01' * 32}"
+[network.zakura]
+listen_addr = "{LOOP}:{self.udp}"
+nat_traversal = false
+bootstrap_peers = []
+'''
         self.cfg = home / "private.toml"
         self.cfg.write_text(f'''[network]
-network = {{ params = {{ checkpoints = false }} }}
+network = {{ params = {{ checkpoints = false{MODERN if modern else ""} }} }}
 listen_addr = "{LOOP}:{self.tcp}"
-p2p_stack = "legacy"
+p2p_stack = "{'zakura' if quic else 'legacy'}"
 cache_dir = false
 identity_dir = "{home}/identity"
 initial_mainnet_peers = []
 initial_testnet_peers = []
 max_connections_per_ip = 10
-[state]
+{transport}[state]
 cache_dir = "{home}/db"
 ephemeral = false
 [consensus]
@@ -65,7 +93,7 @@ listen_addr = "{LOOP}:{self.rpc}"
 enable_cookie_auth = false
 [mining]
 internal_miner = false
-miner_address = "{MINER}"
+miner_address = "{self.payout}"
 [tracing]
 filter = "info"
 ''')
@@ -110,17 +138,17 @@ filter = "info"
         return hashes
 
     def export(self, hashes):
-        directory = LAB / "regtest"
+        directory = self.directory
         directory.mkdir(exist_ok=True)
         for height, expected in enumerate(hashes, 1):
             raw = bytes.fromhex(self.call("getblock", expected, 0))
-            assert 177 < len(raw) <= 2_000_000
+            assert 140 < len(raw) <= 2_000_000
             (directory / f"{height}.bin").write_bytes(raw)
         (directory / "hashes").write_text("\n".join(hashes) + "\n")
 
 
 def zig(*args, expected=0, verbose=True):
-    cmd = [ROOT / "zig-out/bin/zakura-zig", *map(str, args)]
+    cmd = [BINARY, *map(str, args)]
     result = subprocess.run(cmd, timeout=180, capture_output=True, text=True)
     if result.returncode != expected:
         raise RuntimeError(cmd, result.returncode, result.stdout, result.stderr)
@@ -146,7 +174,7 @@ def follow_and_serve(ref, hashes):
     match(zig("sync", "regtest", source, ref.tcp, len(hashes)), hashes)
     match(zig("status", "regtest", source), hashes)
     zig("init", "regtest", dest, verbose=False)
-    cmd = [ROOT / "zig-out/bin/zakura-zig", "serve", "regtest", source, "0"]
+    cmd = [BINARY, "serve", "regtest", source, "0"]
     with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as peer:
         try:
             if not select.select([peer.stdout], [], [], 40)[0]:
@@ -216,6 +244,7 @@ def zig_to_reference(ref, hashes, extra):
 
 
 def main():
+    global BINARY
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--zakurad", type=Path, required=True)
     parser.add_argument("--mine", type=int, default=6)
@@ -223,16 +252,32 @@ def main():
     parser.add_argument("--sync", action="store_true")
     parser.add_argument("--fork", type=int, default=0)
     parser.add_argument("--return-trip", type=int, default=0)
+    parser.add_argument("--bin", type=Path, default=BINARY)
+    parser.add_argument("--quic", action="store_true")
+    parser.add_argument("--modern", action="store_true")
+    parser.add_argument("--shielded", action="store_true")
     args = parser.parse_args()
+    BINARY = args.bin.resolve(strict=True)
     LAB.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=LAB, prefix="private-") as work:
-        ref = Reference(args.zakurad.resolve(strict=True), Path(work))
+        ref = Reference(args.zakurad.resolve(strict=True), Path(work), modern=args.modern,
+                        quic=args.quic, shielded=args.shielded)
         try:
             ref.wait()
             hashes = ref.generate(args.mine)
             print("Regtest reference", len(hashes), hashes[-1], flush=True)
             if args.export:
                 ref.export(hashes)
+            if args.quic:
+                result = zig("handshake", ref.udp, NODE)
+                if not result.startswith(f"authenticated p2p-v2/5 {NODE} "):
+                    raise RuntimeError("Unexpected QUIC identity", result)
+                print("MATCH  hybrid QUIC and TLS peer identity", flush=True)
+                wrong = "0" + NODE[1:]
+                rejection = zig("handshake", ref.udp, wrong, expected=1, verbose=False)
+                if "PeerIdMismatch" not in rejection:
+                    raise RuntimeError("Unexpected QUIC rejection", rejection)
+                print("MATCH  wrong identity rejected by Zig", flush=True)
             if args.sync:
                 follow_and_serve(ref, hashes)
             if args.fork:
