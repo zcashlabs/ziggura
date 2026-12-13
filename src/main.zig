@@ -254,6 +254,7 @@ fn differential(path: []const u8) !void {
     try print(
         "Matched {d} blocks, {d} transactions, {d} transparent spends, {d} zatoshis in fees.\n" ++
             "Checked {d} Groth16 proofs, {d} Halo 2 proofs and {d} shielded signatures.\n" ++
+            "Rejected {d} modified authorizations at the expected checks.\n" ++
             "Staged {d} nullifiers. Matched every final note root and pool balance.\n" ++
             "Assumes the supplied coins, anchors, balances and note frontiers.\n" ++
             "Nullifiers before the recording are outside this check.\n" ++
@@ -266,6 +267,7 @@ fn differential(path: []const u8) !void {
             stats.proofs,
             stats.bundles,
             stats.signatures,
+            stats.rejected,
             stats.nullifiers,
             &c.display(stats.tip),
         },

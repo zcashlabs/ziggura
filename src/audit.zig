@@ -12,7 +12,8 @@ const ledger = @import("ledger.zig");
 const pools = @import("pools.zig");
 const reference = @import("reference.zig");
 const tx = @import("transaction.zig");
-const Error = reference.Error || ledger.Error || error{
+const challenge = @import("challenge.zig");
+const Error = reference.Error || challenge.Error || error{
     NoteMismatch,
     InvalidAnchor,
     ReserveMismatch,
@@ -36,6 +37,7 @@ pub const Stats = struct {
     bundles: u32 = 0,
     nullifiers: u32 = 0,
     signatures: u32 = 0,
+    rejected: u32 = 0,
     tip: c.Hash = c.zero,
 
     fn account(self: *Stats, parsed: *const block.Parsed, stage: ledger.Stats) Error!void {
@@ -65,6 +67,7 @@ pub const Stats = struct {
 
 pub const Memory = struct {
     work: ledger.Workspace,
+    probe: challenge.Probe,
     backing: Store,
     index: idx.Index,
     parent: ledger.State,
@@ -123,6 +126,7 @@ pub const Memory = struct {
             .reserve = .{ .balance = try reserve(&item) },
         };
         self.index.publish(item.hash);
+        self.probe.init(&self.index, &self.parent, &self.work);
         assert(self.parent.chain.height == reference.activation);
         assert(std.mem.eql(u8, &self.parent.chain.tip, &self.index.stamp.tip));
     }
@@ -132,6 +136,7 @@ pub const Memory = struct {
         const root = self.parent.tree.root() orelse return error.WrongHistory;
         if (!std.mem.eql(u8, &root, &record.history)) return error.WrongHistory;
         if (!std.mem.eql(u8, &parsed.header.hash, &record.hash)) return error.WrongId;
+        try self.probe.scan(record.bytes, &parsed);
         try self.work.prepare(&self.index, &self.parent, &parsed, parsed.header.time);
         errdefer self.index.discard();
         const work = &self.work;
@@ -192,6 +197,7 @@ pub fn run(bytes: []const u8, memory: *Memory) Error!Stats {
         const item = try reader.next();
         try memory.advance(&item);
     }
+    memory.stats.rejected = try memory.probe.finish();
     const stats = memory.stats;
     if (stats.transactions != 687 or stats.inputs != 536) return error.WrongTransactionCount;
     if (stats.fees != 9_796_945) return error.WrongFeeTotal;
