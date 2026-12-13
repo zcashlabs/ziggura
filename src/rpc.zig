@@ -6,6 +6,7 @@ const assert = std.debug.assert;
 const c = @import("codec.zig");
 const rpc = @import("rpc_wire.zig");
 const query = @import("rpc_query.zig");
+const control = @import("rpc_control.zig");
 const inventory = @import("rpc_pool.zig");
 const mining = @import("rpc_template.zig");
 const block_tx = @import("v7_block_tx.zig");
@@ -65,12 +66,14 @@ pub const Workspace = struct {
     scratch: rpc.Scratch,
     reader: query.Workspace,
     pool: inventory.Workspace,
+    control_work: control.Workspace,
     unconfirmed: block_tx.BlockTx,
     response_json: [rpc.max_server_json_bytes]u8,
 
     pub fn init(self: *Workspace) void {
         self.scratch = .{};
         self.reader.init();
+        self.control_work.init();
         comptime assert(max_in >= 2 * c.max_block);
         comptime assert(max_out >= 2 * c.max_block);
     }
@@ -98,7 +101,7 @@ pub const Workspace = struct {
         if (input.len != frame.total_bytes) return try http_error(out, .bad_request);
         if (!cookie.matches(frame.authorization)) return try http_error(out, .unauthorized);
         if (!std.mem.eql(u8, frame.target, "/")) return try http_error(out, .not_found);
-        const decoded = rpc.decode_request(frame.body, &self.scratch);
+        const decoded = rpc.decode_endpoint_request(frame.body, &self.scratch);
         switch (decoded) {
             .failure => |f| return try rpc.encode_http_error(
                 out,
@@ -119,11 +122,26 @@ pub const Workspace = struct {
     fn dispatch(
         self: *Workspace,
         owner: anytype,
-        call: *const rpc.Call,
+        call: *const rpc.EndpointCall,
         now: u32,
         peers: []const rpc.PeerInfo,
     ) Response {
         owner.refresh() catch |err| return reject(.database, @errorName(err));
+        assert(owner.pending.stamp.same(owner.host.index.stamp));
+        assert(!owner.host.stopped);
+        return switch (call.*) {
+            .control => |*ctrl_call| self.dispatch_control(owner, ctrl_call, peers),
+            .core => |*core_call| self.dispatch_core(owner, core_call, now, peers),
+        };
+    }
+
+    fn dispatch_core(
+        self: *Workspace,
+        owner: anytype,
+        call: *const rpc.Call,
+        now: u32,
+        peers: []const rpc.PeerInfo,
+    ) Response {
         assert(owner.pending.stamp.same(owner.host.index.stamp));
         assert(!owner.host.stopped);
         const buf = &owner.memory.raw;
@@ -166,6 +184,76 @@ pub const Workspace = struct {
             },
             else => return self.read(owner, call, peers),
         }
+    }
+
+    fn dispatch_control(
+        self: *Workspace,
+        owner: anytype,
+        call: *const rpc.ControlCall,
+        peers: []const rpc.PeerInfo,
+    ) Response {
+        assert(owner.pending.stamp.same(owner.host.index.stamp));
+        assert(!owner.host.stopped);
+        const head = &owner.host.head;
+        const cat = &owner.host.catalog;
+        const win = if (owner.indexed) &owner.lookup.window else null;
+        return switch (call.*) {
+            .getdifficulty => blk: {
+                const diff = control.difficulty_value(head) catch |err|
+                    break :blk .{ .failure = control.to_rpc_error(err) };
+                break :blk .{ .value = .{ .difficulty = diff } };
+            },
+            .getblockstats => |params| blk: {
+                const out = control.encode_block_stats_window(
+                    &self.control_work,
+                    cat,
+                    head,
+                    win,
+                    params,
+                    &self.response_json,
+                ) catch |err| break :blk .{ .failure = control.to_rpc_error(err) };
+                break :blk .{ .value = .{ .block_stats = out } };
+            },
+            .getchaintxstats => |params| blk: {
+                const out = control.encode_chain_tx_stats_window(
+                    cat,
+                    win,
+                    params,
+                    &self.response_json,
+                ) catch |err| break :blk .{ .failure = control.to_rpc_error(err) };
+                break :blk .{ .value = .{ .chain_tx_stats = out } };
+            },
+            .getmempoolinfo => blk: {
+                const out = control.encode_mempool_info(
+                    head,
+                    &owner.pending.pool,
+                    &self.response_json,
+                ) catch |err| break :blk .{ .failure = control.to_rpc_error(err) };
+                break :blk .{ .value = .{ .mempool_info = out } };
+            },
+            .gettxoutsetinfo => blk: {
+                const out = control.encode_txoutset_info(
+                    &self.control_work,
+                    head,
+                    &owner.host.index,
+                    &self.response_json,
+                ) catch |err| break :blk .{ .failure = control.to_rpc_error(err) };
+                break :blk .{ .value = .{ .txoutset_info = out } };
+            },
+            .getnetworkinfo => blk: {
+                const opts: control.NetworkOptions = .{
+                    .network_active = true,
+                    .local_relay = owner.indexed,
+                };
+                const out = control.encode_network_info(
+                    head,
+                    peers,
+                    opts,
+                    &self.response_json,
+                ) catch |err| break :blk .{ .failure = control.to_rpc_error(err) };
+                break :blk .{ .value = .{ .network_info = out } };
+            },
+        };
     }
 
     fn template(self: *Workspace, owner: anytype, call: *const rpc.Call) Response {
@@ -236,7 +324,7 @@ fn http_error(out: []u8, code: rpc.HttpStatus) ![]const u8 {
     return rpc.encode_http_response(out, code, "{}", false);
 }
 
-fn encode(out: []u8, request: *const rpc.Request, response: Response) ![]const u8 {
+fn encode(out: []u8, request: *const rpc.EndpointRequest, response: Response) ![]const u8 {
     assert(!request.id.is_notification());
     assert(out.len >= max_out);
     const v = request.version;
@@ -334,4 +422,266 @@ test "authenticated RPC executes exactly once and publishes durable tip and tran
     const read_back = try post(&buf, query_body, &cookie.header);
     const reply = (try scratch.handle(&owner, &cookie, read_back, out, now, &.{})).?;
     try testing.expect(std.mem.indexOf(u8, reply, "\"result\":3") != null);
+}
+
+fn http_body_of(resp: []const u8) []const u8 {
+    const sep = std.mem.indexOf(u8, resp, "\r\n\r\n").?;
+    assert(sep + 4 <= resp.len);
+    assert(sep > 0);
+    return resp[sep + 4 ..];
+}
+
+test "authenticated endpoint executes all 6 rpc_control methods accurately on real chain" {
+    const alloc = testing.allocator;
+    const memory = try alloc.create(node.Trial.Memory);
+    defer alloc.destroy(memory);
+    const scratch = try alloc.create(Workspace);
+    defer alloc.destroy(scratch);
+    const data = try alloc.create(service.Memory);
+    defer alloc.destroy(data);
+    const out = try alloc.alloc(u8, max_out);
+    defer alloc.free(out);
+    var raw: [2 * 65536]u8 = undefined;
+    var disk = journal.FaultStore.init(raw[0..65536], raw[65536..]);
+    var host: node.Trial = undefined;
+    const now: u32 = 1_900_000_000;
+    try host.open(memory, &disk, .regtest, @splat(2), now);
+    var owner: service.Trial = undefined;
+    try owner.init(&host, data, 77);
+    scratch.init();
+    var cookie: Cookie = undefined;
+    cookie.init(@splat(0x42));
+    defer cookie.clear();
+
+    var buf: [2048]u8 = undefined;
+    const gen_req = try post(
+        &buf,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"generate\",\"params\":[3]}",
+        &cookie.header,
+    );
+    const gen_resp = (try scratch.handle(&owner, &cookie, gen_req, out, now, &.{})).?;
+    try testing.expect(std.mem.startsWith(u8, gen_resp, "HTTP/1.1 200"));
+    try testing.expectEqual(@as(u32, 3), host.catalog.height);
+
+    const peers = [_]rpc.PeerInfo{
+        .{ .addr = "127.0.0.1:18233", .inbound = true, .version = 170_200 },
+        .{ .addr = "127.0.0.1:18234", .inbound = false, .version = 170_200 },
+    };
+
+    // Unauthenticated control call fails closed with 401.
+    const unauth = try post(
+        &buf,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"getdifficulty\",\"params\":[]}",
+        "Basic invalid",
+    );
+    const denied = (try scratch.handle(&owner, &cookie, unauth, out, now, &peers)).?;
+    try testing.expect(std.mem.startsWith(u8, denied, "HTTP/1.1 401"));
+
+    // 1) getdifficulty
+    const r_diff = (try scratch.handle(&owner, &cookie, try post(
+        &buf,
+        "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"getdifficulty\",\"params\":[]}",
+        &cookie.header,
+    ), out, now, &peers)).?;
+    try testing.expect(std.mem.startsWith(u8, r_diff, "HTTP/1.1 200"));
+    var p_diff = try std.json.parseFromSlice(std.json.Value, alloc, http_body_of(r_diff), .{});
+    defer p_diff.deinit();
+    try testing.expectEqual(@as(i64, 1), p_diff.value.object.get("result").?.integer);
+    try testing.expectEqual(@as(i64, 10), p_diff.value.object.get("id").?.integer);
+
+    // 2) gettxoutsetinfo matches live active UTXO set and host.head.balances[0]
+    const r_utxo = (try scratch.handle(&owner, &cookie, try post(
+        &buf,
+        "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"gettxoutsetinfo\",\"params\":[]}",
+        &cookie.header,
+    ), out, now, &peers)).?;
+    try testing.expect(std.mem.startsWith(u8, r_utxo, "HTTP/1.1 200"));
+    var p_utxo = try std.json.parseFromSlice(std.json.Value, alloc, http_body_of(r_utxo), .{});
+    defer p_utxo.deinit();
+    const uobj = p_utxo.value.object.get("result").?.object;
+    try testing.expectEqual(@as(i64, 3), uobj.get("height").?.integer);
+    try testing.expectEqual(@as(i64, 3), uobj.get("txouts").?.integer);
+    try testing.expectEqual(@as(i64, 3), uobj.get("transactions").?.integer);
+    try testing.expectEqual(host.head.balances[0], uobj.get("total_amount_zat").?.integer);
+
+    // 3) getblockstats (unfiltered at tip -1 and filtered at height 2)
+    const r_bs_tip = (try scratch.handle(&owner, &cookie, try post(
+        &buf,
+        "{\"jsonrpc\":\"2.0\",\"id\":120,\"method\":\"getblockstats\",\"params\":[-1]}",
+        &cookie.header,
+    ), out, now, &peers)).?;
+    try testing.expect(std.mem.startsWith(u8, r_bs_tip, "HTTP/1.1 200"));
+    var p_bs_tip = try std.json.parseFromSlice(
+        std.json.Value,
+        alloc,
+        http_body_of(r_bs_tip),
+        .{},
+    );
+    defer p_bs_tip.deinit();
+    const btip = p_bs_tip.value.object.get("result").?.object;
+    try testing.expectEqual(@as(i64, 3), btip.get("height").?.integer);
+    try testing.expectEqualStrings(
+        &c.display(host.catalog.tip()),
+        btip.get("blockhash").?.string,
+    );
+    try testing.expect(btip.get("fees_available").?.bool);
+
+    const r_bs = (try scratch.handle(&owner, &cookie, try post(
+        &buf,
+        "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"getblockstats\"," ++
+            "\"params\":[2,[\"height\",\"txs\",\"subsidy\",\"totalfee\"]]}",
+        &cookie.header,
+    ), out, now, &peers)).?;
+    try testing.expect(std.mem.startsWith(u8, r_bs, "HTTP/1.1 200"));
+    var p_bs = try std.json.parseFromSlice(std.json.Value, alloc, http_body_of(r_bs), .{});
+    defer p_bs.deinit();
+    const bobj = p_bs.value.object.get("result").?.object;
+    try testing.expectEqual(@as(usize, 4), bobj.count());
+    try testing.expectEqual(@as(i64, 2), bobj.get("height").?.integer);
+    try testing.expectEqual(@as(i64, 1), bobj.get("txs").?.integer);
+    try testing.expectEqual(@as(i64, 625_000_000), bobj.get("subsidy").?.integer);
+    try testing.expectEqual(@as(i64, 0), bobj.get("totalfee").?.integer);
+
+    // 4) getchaintxstats (default full window [] + sub-window by hash)
+    const r_cts_all = (try scratch.handle(&owner, &cookie, try post(
+        &buf,
+        "{\"jsonrpc\":\"2.0\",\"id\":130,\"method\":\"getchaintxstats\",\"params\":[]}",
+        &cookie.header,
+    ), out, now, &peers)).?;
+    try testing.expect(std.mem.startsWith(u8, r_cts_all, "HTTP/1.1 200"));
+    var p_cts_all = try std.json.parseFromSlice(
+        std.json.Value,
+        alloc,
+        http_body_of(r_cts_all),
+        .{},
+    );
+    defer p_cts_all.deinit();
+    const call_obj = p_cts_all.value.object.get("result").?.object;
+    try testing.expectEqual(@as(i64, 4), call_obj.get("txcount").?.integer);
+    try testing.expectEqual(@as(i64, 3), call_obj.get("window_block_count").?.integer);
+    try testing.expectEqual(@as(i64, 3), call_obj.get("window_tx_count").?.integer);
+
+    var hash_req_buf: [256]u8 = undefined;
+    const h2_hex = c.display(host.catalog.entries[2].hash);
+    const cts_body = try std.fmt.bufPrint(
+        &hash_req_buf,
+        "{{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"getchaintxstats\",\"params\":[2,\"{s}\"]}}",
+        .{h2_hex},
+    );
+    const r_cts = (try scratch.handle(
+        &owner,
+        &cookie,
+        try post(&buf, cts_body, &cookie.header),
+        out,
+        now,
+        &peers,
+    )).?;
+    try testing.expect(std.mem.startsWith(u8, r_cts, "HTTP/1.1 200"));
+    var p_cts = try std.json.parseFromSlice(std.json.Value, alloc, http_body_of(r_cts), .{});
+    defer p_cts.deinit();
+    const cobj = p_cts.value.object.get("result").?.object;
+    try testing.expectEqual(@as(i64, 3), cobj.get("txcount").?.integer);
+    try testing.expectEqual(@as(i64, 2), cobj.get("window_block_count").?.integer);
+    try testing.expectEqual(@as(i64, 2), cobj.get("window_tx_count").?.integer);
+
+    // 5) getmempoolinfo
+    const r_mp = (try scratch.handle(&owner, &cookie, try post(
+        &buf,
+        "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"getmempoolinfo\",\"params\":[]}",
+        &cookie.header,
+    ), out, now, &peers)).?;
+    try testing.expect(std.mem.startsWith(u8, r_mp, "HTTP/1.1 200"));
+    var p_mp = try std.json.parseFromSlice(std.json.Value, alloc, http_body_of(r_mp), .{});
+    defer p_mp.deinit();
+    const mobj = p_mp.value.object.get("result").?.object;
+    try testing.expect(mobj.get("loaded").?.bool);
+    try testing.expectEqual(@as(i64, 0), mobj.get("size").?.integer);
+    try testing.expectEqual(@as(i64, 0), mobj.get("bytes").?.integer);
+    try testing.expect(mobj.get("maxmempool").?.integer > 0);
+
+    // 6) getnetworkinfo reflects live peers and owner.indexed relay truth
+    const r_net = (try scratch.handle(&owner, &cookie, try post(
+        &buf,
+        "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"getnetworkinfo\",\"params\":[]}",
+        &cookie.header,
+    ), out, now, &peers)).?;
+    try testing.expect(std.mem.startsWith(u8, r_net, "HTTP/1.1 200"));
+    var p_net = try std.json.parseFromSlice(std.json.Value, alloc, http_body_of(r_net), .{});
+    defer p_net.deinit();
+    const nobj = p_net.value.object.get("result").?.object;
+    try testing.expectEqual(@as(i64, 2), nobj.get("connections").?.integer);
+    try testing.expectEqual(@as(i64, 1), nobj.get("connections_in").?.integer);
+    try testing.expectEqual(@as(i64, 1), nobj.get("connections_out").?.integer);
+    try testing.expect(nobj.get("localrelay").?.bool);
+
+    // When owner.indexed == false, localrelay reports false and getchaintxstats uses safe fallback.
+    owner.indexed = false;
+    const r_net_off = (try scratch.handle(&owner, &cookie, try post(
+        &buf,
+        "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"getnetworkinfo\",\"params\":[]}",
+        &cookie.header,
+    ), out, now, &peers)).?;
+    var p_net_off = try std.json.parseFromSlice(
+        std.json.Value,
+        alloc,
+        http_body_of(r_net_off),
+        .{},
+    );
+    defer p_net_off.deinit();
+    try testing.expect(!p_net_off.value.object.get("result").?.object.get("localrelay").?.bool);
+    owner.indexed = true;
+
+    // Negative structured parameter & execution errors preserve id and emit exact codes.
+    const bad_reqs = [_]struct { body: []const u8, code: i64 }{
+        .{
+            .body = "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"getblockstats\"," ++
+                "\"params\":[1,[\"unknown_field\"]]}",
+            .code = -8,
+        },
+        .{
+            .body = "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"getblockstats\",\"params\":[99]}",
+            .code = -8,
+        },
+        .{
+            .body = "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"getchaintxstats\",\"params\":[0]}",
+            .code = -8,
+        },
+        .{
+            .body = "{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"getchaintxstats\"," ++
+                "\"params\":[16385]}",
+            .code = -8,
+        },
+        .{
+            .body = "{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"getmempoolinfo\",\"params\":{}}",
+            .code = -32602,
+        },
+    };
+    for (bad_reqs, 20..) |br, exp_id| {
+        const resp = (try scratch.handle(
+            &owner,
+            &cookie,
+            try post(&buf, br.body, &cookie.header),
+            out,
+            now,
+            &peers,
+        )).?;
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, http_body_of(resp), .{});
+        defer parsed.deinit();
+        try testing.expectEqual(
+            @as(i64, @intCast(exp_id)),
+            parsed.value.object.get("id").?.integer,
+        );
+        try testing.expectEqual(
+            br.code,
+            parsed.value.object.get("error").?.object.get("code").?.integer,
+        );
+    }
+
+    // Notification (no id) returns 204 No Content.
+    const notif = (try scratch.handle(&owner, &cookie, try post(
+        &buf,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"getdifficulty\",\"params\":[]}",
+        &cookie.header,
+    ), out, now, &peers)).?;
+    try testing.expectEqualStrings(no_content, notif);
 }

@@ -32,6 +32,9 @@ pub const max_params: u32 = call_codec.max_params;
 pub const max_work_id_bytes: u32 = call_codec.max_work_id_bytes;
 pub const max_template_request_bytes: u32 = call_codec.max_template_request_bytes;
 pub const max_generate_blocks: u32 = call_codec.max_generate_blocks;
+pub const max_blockstats_filter_items: u32 = call_codec.max_blockstats_filter_items;
+pub const max_blockstats_params_bytes: u32 = call_codec.max_blockstats_params_bytes;
+pub const max_txstats_window: u32 = call_codec.max_txstats_window;
 pub const max_http_header_bytes: u32 = http.max_header_bytes;
 pub const max_http_body_bytes: u32 = http.max_body_bytes;
 pub const max_http_request_bytes: u32 = http.max_request_bytes;
@@ -85,6 +88,12 @@ pub const SendRawTransactionParams = call_codec.SendRawTransactionParams;
 pub const SubmitBlockParams = call_codec.SubmitBlockParams;
 pub const GenerateParams = call_codec.GenerateParams;
 pub const Call = call_codec.Call;
+pub const ControlMethod = call_codec.ControlMethod;
+pub const BlockStatField = call_codec.BlockStatField;
+pub const GetBlockStatsParams = call_codec.GetBlockStatsParams;
+pub const GetChainTxStatsParams = call_codec.GetChainTxStatsParams;
+pub const ControlCall = call_codec.ControlCall;
+pub const EndpointCall = call_codec.EndpointCall;
 
 // Re-exported encoders and framing helpers.
 pub const parse_http_frame = http.parse_frame;
@@ -97,6 +106,8 @@ pub const encode_http_reply = encode.encode_http_reply;
 pub const encode_http_error = encode.encode_http_error;
 pub const validate_server_json_object = encode.validate_server_json_object;
 pub const encode_request = call_codec.encode_request;
+pub const encode_control_request = call_codec.encode_control_request;
+pub const encode_endpoint_request = call_codec.encode_endpoint_request;
 pub const encode_sendrawtransaction_bytes = call_codec.encode_sendrawtransaction_bytes;
 pub const encode_submitblock_bytes = call_codec.encode_submitblock_bytes;
 pub const decode_hex = json.decode_hex;
@@ -172,6 +183,29 @@ pub const HttpOutcome = union(enum) {
     failure: HttpDecodedFailure,
 };
 
+pub const EndpointRequest = struct {
+    version: Version,
+    id: RequestId,
+    call: EndpointCall,
+};
+
+pub const EndpointOutcome = union(enum) {
+    request: EndpointRequest,
+    failure: Failure,
+};
+
+pub const HttpDecodedEndpointRequest = struct {
+    http: HttpRequest,
+    rpc: EndpointRequest,
+};
+
+pub const HttpEndpointOutcome = union(enum) {
+    incomplete: u32,
+    http_error: HttpError,
+    request: HttpDecodedEndpointRequest,
+    failure: HttpDecodedFailure,
+};
+
 const Envelope = struct {
     version: Version = .v1,
     id: RequestId = .absent,
@@ -187,9 +221,12 @@ const Envelope = struct {
     duplicate_field: bool = false,
 };
 
-/// Decodes a JSON-RPC 1.0 or 2.0 request body into a typed `Call` or a ready-to-encode `Failure`.
-/// Preserves the client's `id` and `version` whenever the JSON envelope itself is well-formed.
-pub fn decode_request(body: []const u8, scratch: *Scratch) Outcome {
+const EnvelopeParse = union(enum) {
+    ok: Envelope,
+    failure: Failure,
+};
+
+fn parse_request_envelope(body: []const u8, scratch: *Scratch) EnvelopeParse {
     if (body.len > max_http_body_bytes) {
         return .{ .failure = make_failure(
             .v2,
@@ -214,12 +251,36 @@ pub fn decode_request(body: []const u8, scratch: *Scratch) Outcome {
     const first = sc.peek() orelse {
         return .{ .failure = make_parse_failure("Empty JSON-RPC body") };
     };
-    if (first != '{') return reject_non_object(&sc, first);
+    if (first != '{') return .{ .failure = reject_non_object(&sc, first).failure };
     var env: Envelope = .{};
     if (scan_envelope(&sc, &env, scratch)) |fail| return .{ .failure = fail };
     assert(sc.pos == body.len);
     assert(!env.seen_method or env.method_span != null);
+    return .{ .ok = env };
+}
+
+/// Decodes a JSON-RPC 1.0 or 2.0 request body into a typed `Call` or a ready-to-encode `Failure`.
+/// Preserves the client's `id` and `version` whenever the JSON envelope itself is well-formed.
+pub fn decode_request(body: []const u8, scratch: *Scratch) Outcome {
+    const parsed = parse_request_envelope(body, scratch);
+    const env = switch (parsed) {
+        .failure => |f| return .{ .failure = f },
+        .ok => |e| e,
+    };
+    assert(scratch.id.len == max_id_bytes);
     return finalize_envelope(&env, scratch);
+}
+
+/// Decodes a JSON-RPC 1.0 or 2.0 request body for the full authenticated endpoint (both core
+/// `Call` and local control `ControlCall` methods) with structured, checked parameter parsing.
+pub fn decode_endpoint_request(body: []const u8, scratch: *Scratch) EndpointOutcome {
+    const parsed = parse_request_envelope(body, scratch);
+    const env = switch (parsed) {
+        .failure => |f| return .{ .failure = f },
+        .ok => |e| e,
+    };
+    assert(scratch.id.len == max_id_bytes);
+    return finalize_endpoint_envelope(&env, scratch);
 }
 
 /// Frames an HTTP/1.1 POST request and decodes its JSON-RPC 1.0/2.0 payload in one bounded pass.
@@ -239,6 +300,27 @@ pub fn decode_http_frame(bytes: []const u8, body_limit: u32, scratch: *Scratch) 
     };
 }
 
+/// Frames an HTTP/1.1 POST request and decodes both core and control JSON-RPC calls in one pass.
+pub fn decode_http_endpoint_frame(
+    bytes: []const u8,
+    body_limit: u32,
+    scratch: *Scratch,
+) HttpEndpointOutcome {
+    assert(body_limit <= max_http_body_bytes);
+    const frame = http.parse_frame(bytes, body_limit) catch |err| {
+        return .{ .http_error = err };
+    };
+    const req = switch (frame) {
+        .incomplete => |need| return .{ .incomplete = need },
+        .ready => |r| r,
+    };
+    assert(req.body.len == req.content_length);
+    return switch (decode_endpoint_request(req.body, scratch)) {
+        .request => |rpc_req| .{ .request = .{ .http = req, .rpc = rpc_req } },
+        .failure => |fail| .{ .failure = .{ .http = req, .err = fail } },
+    };
+}
+
 /// Encodes a CLI-compatible HTTP/1.1 POST + JSON-RPC request into `out` (zero-copy body).
 pub fn encode_http_request(
     out: []u8,
@@ -247,11 +329,22 @@ pub fn encode_http_request(
     id: RequestId,
     call: Call,
 ) encode.Error![]const u8 {
+    return encode_http_endpoint_request(out, host, version, id, .{ .core = call });
+}
+
+/// Encodes a CLI-compatible HTTP/1.1 POST + JSON-RPC core or control request into `out`.
+pub fn encode_http_endpoint_request(
+    out: []u8,
+    host: []const u8,
+    version: Version,
+    id: RequestId,
+    call: EndpointCall,
+) encode.Error![]const u8 {
     try http.validate_host(host);
     const reserve: u32 = 96 + @as(u32, @intCast(host.len));
     assert(reserve <= http.request_header_reserve);
     if (out.len <= reserve) return error.NoSpace;
-    const body = try encode_request(out[reserve..], version, id, call);
+    const body = try encode_endpoint_request(out[reserve..], version, id, call);
     if (body.len > max_http_body_bytes) return error.PayloadTooLarge;
     var hdr_tmp: [http.request_header_reserve]u8 = undefined;
     const hdr = std.fmt.bufPrint(
@@ -461,8 +554,16 @@ fn parse_envelope_id(env: *Envelope, val: json.Span, id_buf: []u8) void {
     }
 }
 
-fn finalize_envelope(env: *const Envelope, scratch: *Scratch) Outcome {
-    assert(scratch.work_id.len == max_work_id_bytes);
+const ValidatedMethod = union(enum) {
+    name: []const u8,
+    failure: Failure,
+};
+
+fn validate_envelope_method(
+    env: *const Envelope,
+    method_buf: *[max_method_bytes]u8,
+) ValidatedMethod {
+    assert(method_buf.len == max_method_bytes);
     if (env.bad_id) {
         return .{ .failure = make_failure(
             env.version,
@@ -504,8 +605,7 @@ fn finalize_envelope(env: *const Envelope, scratch: *Scratch) Outcome {
             "JSON-RPC method must be a string",
         ) };
     }
-    var method_buf: [max_method_bytes]u8 = undefined;
-    const method_str = json.unescape_string(mspan.raw, &method_buf) catch {
+    const method_str = json.unescape_string(mspan.raw, method_buf) catch {
         return .{ .failure = make_failure(
             env.version,
             id,
@@ -515,10 +615,21 @@ fn finalize_envelope(env: *const Envelope, scratch: *Scratch) Outcome {
             "Method not found",
         ) };
     };
+    assert(method_str.len <= max_method_bytes);
+    return .{ .name = method_str };
+}
+
+fn finalize_envelope(env: *const Envelope, scratch: *Scratch) Outcome {
+    assert(scratch.work_id.len == max_work_id_bytes);
+    var method_buf: [max_method_bytes]u8 = undefined;
+    const method_str = switch (validate_envelope_method(env, &method_buf)) {
+        .failure => |f| return .{ .failure = f },
+        .name => |n| n,
+    };
     const method = Method.parse(method_str) orelse {
         return .{ .failure = make_failure(
             env.version,
-            id,
+            env.id,
             .not_found,
             .method_not_found,
             .method_not_found,
@@ -526,7 +637,53 @@ fn finalize_envelope(env: *const Envelope, scratch: *Scratch) Outcome {
         ) };
     };
     assert(std.mem.eql(u8, method.name(), method_str));
-    return decode_envelope_call(env.version, id, method, env.params_span, &scratch.work_id);
+    return decode_envelope_call(env.version, env.id, method, env.params_span, &scratch.work_id);
+}
+
+fn finalize_endpoint_envelope(env: *const Envelope, scratch: *Scratch) EndpointOutcome {
+    assert(scratch.work_id.len == max_work_id_bytes);
+    var method_buf: [max_method_bytes]u8 = undefined;
+    const method_str = switch (validate_envelope_method(env, &method_buf)) {
+        .failure => |f| return .{ .failure = f },
+        .name => |n| n,
+    };
+    if (Method.parse(method_str)) |method| {
+        assert(std.mem.eql(u8, method.name(), method_str));
+        return switch (decode_envelope_call(
+            env.version,
+            env.id,
+            method,
+            env.params_span,
+            &scratch.work_id,
+        )) {
+            .request => |r| .{ .request = .{
+                .version = r.version,
+                .id = r.id,
+                .call = .{ .core = r.call },
+            } },
+            .failure => |f| .{ .failure = f },
+        };
+    }
+    if (ControlMethod.parse(method_str)) |cmethod| {
+        assert(std.mem.eql(u8, cmethod.name(), method_str));
+        const ctrl_call = call_codec.decode_control_call(cmethod, env.params_span) catch |err| {
+            return .{ .failure = map_param_error(env.version, env.id, err) };
+        };
+        assert(std.meta.activeTag(ctrl_call) == cmethod);
+        return .{ .request = .{
+            .version = env.version,
+            .id = env.id,
+            .call = .{ .control = ctrl_call },
+        } };
+    }
+    return .{ .failure = make_failure(
+        env.version,
+        env.id,
+        .not_found,
+        .method_not_found,
+        .method_not_found,
+        "Method not found",
+    ) };
 }
 
 fn decode_envelope_call(
@@ -538,35 +695,49 @@ fn decode_envelope_call(
 ) Outcome {
     assert(work_id_scratch.len == max_work_id_bytes);
     const decoded_call = call_codec.decode_call(method, params_span, work_id_scratch) catch |err| {
-        return .{ .failure = switch (err) {
-            error.NamedParamsUnsupported => make_failure(
-                version,
-                id,
-                .internal_server_error,
-                .invalid_params,
-                .named_params_unsupported,
-                "Named object params are not supported; use positional array",
-            ),
-            error.ParamsTooLarge => make_failure(
-                version,
-                id,
-                .internal_server_error,
-                .invalid_params,
-                .params_too_large,
-                "RPC params exceed size or count limits",
-            ),
-            error.InvalidParams => make_failure(
-                version,
-                id,
-                .internal_server_error,
-                .invalid_params,
-                .invalid_params,
-                "Invalid method parameters",
-            ),
-        } };
+        return .{ .failure = map_param_error(version, id, err) };
     };
     assert(std.meta.activeTag(decoded_call) == method);
     return .{ .request = .{ .version = version, .id = id, .call = decoded_call } };
+}
+
+fn map_param_error(version: Version, id: RequestId, err: call_codec.ParamError) Failure {
+    comptime assert(@intFromEnum(ErrorCode.invalid_params) == -32602);
+    comptime assert(@intFromEnum(ErrorCode.invalid_parameter) == -8);
+    return switch (err) {
+        error.NamedParamsUnsupported => make_failure(
+            version,
+            id,
+            .internal_server_error,
+            .invalid_params,
+            .named_params_unsupported,
+            "Named object params are not supported; use positional array",
+        ),
+        error.ParamsTooLarge => make_failure(
+            version,
+            id,
+            .internal_server_error,
+            .invalid_params,
+            .params_too_large,
+            "RPC params exceed size or count limits",
+        ),
+        error.InvalidParameter => make_failure(
+            version,
+            id,
+            .internal_server_error,
+            .invalid_parameter,
+            .invalid_params,
+            "Invalid RPC parameter value",
+        ),
+        error.InvalidParams => make_failure(
+            version,
+            id,
+            .internal_server_error,
+            .invalid_params,
+            .invalid_params,
+            "Invalid method parameters",
+        ),
+    };
 }
 
 fn make_parse_failure(message: []const u8) Failure {
@@ -1302,5 +1473,149 @@ test "getblocktemplate and getmininginfo wire parser/encoder roundtrips and reje
             .{ .mining_info = "123" },
             false,
         ),
+    );
+}
+
+test "control methods structured wire roundtrips, bounds, and negative rejections" {
+    var scratch: Scratch = .{};
+    var req_buf: [2048]u8 = undefined;
+    var rep_buf: [2048]u8 = undefined;
+    const h: c.Hash = @splat(0xab);
+    const stat_mask = BlockStatField.height.bit() | BlockStatField.totalfee.bit();
+
+    const cases = [_]EndpointCall{
+        .{ .control = .{ .getdifficulty = {} } },
+        .{ .control = .{ .getmempoolinfo = {} } },
+        .{ .control = .{ .gettxoutsetinfo = {} } },
+        .{ .control = .{ .getnetworkinfo = {} } },
+        .{ .control = .{ .getblockstats = .{ .target = .{ .height = -1 }, .filter_mask = 0 } } },
+        .{ .control = .{ .getblockstats = .{
+            .target = .{ .hash = h },
+            .filter_mask = stat_mask,
+        } } },
+        .{ .control = .{ .getchaintxstats = .{} } },
+        .{ .control = .{ .getchaintxstats = .{ .nblocks = 128 } } },
+        .{ .control = .{ .getchaintxstats = .{ .nblocks = 64, .block_hash = h } } },
+        .{ .control = .{ .getchaintxstats = .{ .nblocks = null, .block_hash = h } } },
+        .{ .core = .{ .getblockcount = {} } },
+    };
+    for (cases, 0..) |want, i| {
+        const ver: Version = if (i % 2 == 0) .v2 else .v1;
+        const id: RequestId = .{ .integer = @intCast(i + 1) };
+        const http_req = try encode_http_endpoint_request(
+            &req_buf,
+            "127.0.0.1:8232",
+            ver,
+            id,
+            want,
+        );
+        const decoded = decode_http_endpoint_frame(http_req, max_http_body_bytes, &scratch).request;
+        try std.testing.expectEqual(ver, decoded.rpc.version);
+        try std.testing.expectEqual(id.integer, decoded.rpc.id.integer);
+        try std.testing.expectEqualDeep(want, decoded.rpc.call);
+    }
+
+    // Legacy decode_request remains scoped to the 16 core Call methods.
+    const diff_raw = "{\"jsonrpc\":\"2.0\",\"method\":\"getdifficulty\",\"params\":[],\"id\":1}";
+    try std.testing.expectEqual(
+        FailureKind.method_not_found,
+        decode_request(diff_raw, &scratch).failure.kind,
+    );
+
+    // Structured parameter rejections preserve id and emit exact error codes.
+    const bad_cases = [_]struct { body: []const u8, code: ErrorCode, kind: FailureKind }{
+        .{
+            .body = "{\"jsonrpc\":\"2.0\",\"method\":\"getdifficulty\",\"params\":[1],\"id\":1}",
+            .code = .invalid_params,
+            .kind = .invalid_params,
+        },
+        .{
+            .body = "{\"jsonrpc\":\"2.0\",\"method\":\"getmempoolinfo\",\"params\":{},\"id\":2}",
+            .code = .invalid_params,
+            .kind = .named_params_unsupported,
+        },
+        .{
+            .body = "{\"jsonrpc\":\"2.0\",\"method\":\"gettxoutsetinfo\",\"params\":[0],\"id\":3}",
+            .code = .invalid_params,
+            .kind = .invalid_params,
+        },
+        .{
+            .body = "{\"jsonrpc\":\"2.0\",\"method\":\"getnetworkinfo\",\"params\":[1],\"id\":4}",
+            .code = .invalid_params,
+            .kind = .invalid_params,
+        },
+        .{
+            .body = "{\"jsonrpc\":\"2.0\",\"method\":\"getblockstats\",\"params\":[],\"id\":5}",
+            .code = .invalid_params,
+            .kind = .invalid_params,
+        },
+        .{
+            .body = "{\"jsonrpc\":\"2.0\",\"method\":\"getblockstats\"," ++
+                "\"params\":[0,[\"bogus_stat\"]],\"id\":6}",
+            .code = .invalid_parameter,
+            .kind = .invalid_params,
+        },
+        .{
+            .body = "{\"jsonrpc\":\"2.0\",\"method\":\"getblockstats\"," ++
+                "\"params\":[0,[123]],\"id\":7}",
+            .code = .invalid_params,
+            .kind = .invalid_params,
+        },
+        .{
+            .body = "{\"jsonrpc\":\"2.0\",\"method\":\"getchaintxstats\"," ++
+                "\"params\":[0],\"id\":8}",
+            .code = .invalid_parameter,
+            .kind = .invalid_params,
+        },
+        .{
+            .body = "{\"jsonrpc\":\"2.0\",\"method\":\"getchaintxstats\"," ++
+                "\"params\":[-4],\"id\":9}",
+            .code = .invalid_parameter,
+            .kind = .invalid_params,
+        },
+        .{
+            .body = "{\"jsonrpc\":\"2.0\",\"method\":\"getchaintxstats\"," ++
+                "\"params\":[16385],\"id\":10}",
+            .code = .invalid_parameter,
+            .kind = .invalid_params,
+        },
+        .{
+            .body = "{\"jsonrpc\":\"2.0\",\"method\":\"getchaintxstats\"," ++
+                "\"params\":[\"bad\"],\"id\":11}",
+            .code = .invalid_params,
+            .kind = .invalid_params,
+        },
+    };
+    for (bad_cases, 1..) |bc, exp_id| {
+        const fail = decode_endpoint_request(bc.body, &scratch).failure;
+        try std.testing.expectEqual(@as(i64, @intCast(exp_id)), fail.id.integer);
+        try std.testing.expectEqual(bc.code, fail.code);
+        try std.testing.expectEqual(bc.kind, fail.kind);
+    }
+
+    // Filter array exceeding max_blockstats_filter_items (30) fails closed as params_too_large.
+    var big_buf: [1024]u8 = undefined;
+    var bw: json.Writer = .{ .bytes = &big_buf };
+    try bw.put_raw("{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"getblockstats\",\"params\":[0,[");
+    for (0..max_blockstats_filter_items + 1) |k| {
+        if (k > 0) try bw.put_byte(',');
+        try bw.put_string("height");
+    }
+    try bw.put_raw("]]}");
+    const over = decode_endpoint_request(bw.written(), &scratch).failure;
+    try std.testing.expectEqual(FailureKind.params_too_large, over.kind);
+    try std.testing.expectEqual(@as(i64, 99), over.id.integer);
+
+    // Control HTTP replies validate cleanly and reject untrusted payloads.
+    const http_diff = try encode_http_reply(&rep_buf, .v2, .{ .integer = 1 }, .{
+        .difficulty = 2.5,
+    }, false);
+    const diff_off = std.mem.indexOf(u8, http_diff, "\r\n\r\n").? + 4;
+    try expect_valid_json(http_diff[diff_off..]);
+    try std.testing.expectError(
+        error.MalformedJson,
+        encode_http_reply(&rep_buf, .v2, .{ .integer = 1 }, .{
+            .block_stats = "{},\"injected\":1",
+        }, false),
     );
 }

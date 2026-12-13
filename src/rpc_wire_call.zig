@@ -19,16 +19,28 @@ pub const max_work_id_bytes: u32 = 128;
 pub const max_submit_params_bytes: u32 = 256;
 pub const max_template_request_bytes: u32 = 4_096;
 pub const max_generate_blocks: u32 = 10_000;
+/// Maximum `getblockstats` stat-filter elements allowed in `[target, [stats...]]` under
+/// `rpc_wire_json.max_container_items` (32 total container items: 2 outer + 30 inner).
+pub const max_blockstats_filter_items: u32 = json.max_container_items - 2;
+pub const max_blockstats_params_bytes: u32 = 2_048;
+pub const max_txstats_window: u32 = 16_384;
 
 comptime {
     assert(max_params >= 3);
     assert(max_work_id_bytes >= 64);
     assert(max_submit_params_bytes >= max_work_id_bytes + 16);
     assert(max_template_request_bytes <= json.max_json_bytes);
+    assert(max_blockstats_filter_items == 30);
+    assert(std.meta.fields(BlockStatField).len == 32);
+    for (std.meta.fields(ControlMethod)) |cf| {
+        assert(cf.name.len >= 13 and cf.name.len <= 15);
+        assert(Method.parse(cf.name) == null);
+    }
 }
 
 pub const ParamError = error{
     InvalidParams,
+    InvalidParameter,
     ParamsTooLarge,
     NamedParamsUnsupported,
 };
@@ -167,6 +179,122 @@ pub const Call = union(Method) {
     getmininginfo: void,
 };
 
+/// Authenticated local owner control and chain-statistics RPC methods.
+pub const ControlMethod = enum(u8) {
+    getdifficulty,
+    getblockstats,
+    getchaintxstats,
+    getmempoolinfo,
+    gettxoutsetinfo,
+    getnetworkinfo,
+
+    pub fn name(self: ControlMethod) []const u8 {
+        comptime assert(std.meta.fields(ControlMethod).len == 6);
+        const result = @tagName(self);
+        assert(result.len >= 13);
+        return result;
+    }
+
+    pub fn parse(text: []const u8) ?ControlMethod {
+        comptime assert(std.meta.fields(ControlMethod).len == 6);
+        if (text.len < 13 or text.len > 15) return null;
+        inline for (std.meta.fields(ControlMethod)) |field| {
+            if (std.mem.eql(u8, text, field.name)) {
+                const m: ControlMethod = @enumFromInt(field.value);
+                assert(std.mem.eql(u8, m.name(), text));
+                return m;
+            }
+        }
+        return null;
+    }
+};
+
+/// Selectable `getblockstats` fields (bitmask-indexed for zero-heap filtering).
+pub const BlockStatField = enum(u8) {
+    blockhash,
+    height,
+    time,
+    mediantime,
+    block_size,
+    txs,
+    ins,
+    outs,
+    total_size,
+    total_out,
+    avgtxsize,
+    mintxsize,
+    maxtxsize,
+    utxo_increase,
+    subsidy,
+    sigops,
+    sapling_spends,
+    sapling_outputs,
+    orchard_actions,
+    ironwood_actions,
+    v7_txs,
+    pq_ins,
+    pq_outs,
+    fees_available,
+    totalfee,
+    avgfee,
+    minfee,
+    maxfee,
+    avgfeerate,
+    minfeerate,
+    maxfeerate,
+    feerate_percentiles,
+
+    pub fn bit(self: BlockStatField) u64 {
+        const shift: u6 = @intCast(@intFromEnum(self));
+        assert(shift < 32);
+        return @as(u64, 1) << shift;
+    }
+
+    pub fn is_fee_field(self: BlockStatField) bool {
+        const ord = @intFromEnum(self);
+        assert(ord < 32);
+        return ord >= @intFromEnum(BlockStatField.totalfee);
+    }
+
+    pub fn parse(text: []const u8) ?BlockStatField {
+        if (text.len < 3 or text.len > 24) return null;
+        inline for (std.meta.fields(BlockStatField)) |field| {
+            if (std.mem.eql(u8, text, field.name)) {
+                const f: BlockStatField = @enumFromInt(field.value);
+                assert(std.mem.eql(u8, @tagName(f), text));
+                return f;
+            }
+        }
+        return null;
+    }
+};
+
+pub const GetBlockStatsParams = struct {
+    target: BlockRef,
+    /// Zero means emit all available fields; non-zero emits only the requested bitmask.
+    filter_mask: u64 = 0,
+};
+
+pub const GetChainTxStatsParams = struct {
+    nblocks: ?u32 = null,
+    block_hash: ?c.Hash = null,
+};
+
+pub const ControlCall = union(ControlMethod) {
+    getdifficulty: void,
+    getblockstats: GetBlockStatsParams,
+    getchaintxstats: GetChainTxStatsParams,
+    getmempoolinfo: void,
+    gettxoutsetinfo: void,
+    getnetworkinfo: void,
+};
+
+/// Unified endpoint call covering both core (`Call`) and local control (`ControlCall`) RPCs.
+pub const EndpointCall = union(enum) {
+    core: Call,
+    control: ControlCall,
+};
+
 const ArgList = struct {
     items: [max_params]json.Span = undefined,
     count: u32 = 0,
@@ -215,6 +343,34 @@ pub fn decode_call(
             if (args.count != 0) return error.InvalidParams;
             break :blk .{ .getmininginfo = {} };
         },
+    };
+}
+
+pub fn decode_control_call(
+    method: ControlMethod,
+    params_span: ?json.Span,
+) ParamError!ControlCall {
+    const args = try parse_arg_list(params_span);
+    assert(args.count <= max_params);
+    return switch (method) {
+        .getdifficulty => blk: {
+            if (args.count != 0) return error.InvalidParams;
+            break :blk .{ .getdifficulty = {} };
+        },
+        .getmempoolinfo => blk: {
+            if (args.count != 0) return error.InvalidParams;
+            break :blk .{ .getmempoolinfo = {} };
+        },
+        .gettxoutsetinfo => blk: {
+            if (args.count != 0) return error.InvalidParams;
+            break :blk .{ .gettxoutsetinfo = {} };
+        },
+        .getnetworkinfo => blk: {
+            if (args.count != 0) return error.InvalidParams;
+            break :blk .{ .getnetworkinfo = {} };
+        },
+        .getblockstats => .{ .getblockstats = try decode_getblockstats(&args) },
+        .getchaintxstats => .{ .getchaintxstats = try decode_getchaintxstats(&args) },
     };
 }
 
@@ -443,6 +599,73 @@ fn decode_getblocktemplate(args: *const ArgList) ParamError!?[]const u8 {
     return span.raw;
 }
 
+fn decode_getblockstats(args: *const ArgList) ParamError!GetBlockStatsParams {
+    assert(args.count <= max_params);
+    if (args.count < 1 or args.count > 2) return error.InvalidParams;
+    const target = try parse_block_ref(args.items[0]);
+    var mask: u64 = 0;
+    if (args.count == 2 and args.items[1].kind != .null_val) {
+        mask = try parse_blockstats_filter(args.items[1]);
+    }
+    assert(args.count >= 1);
+    return .{ .target = target, .filter_mask = mask };
+}
+
+fn parse_blockstats_filter(span: json.Span) ParamError!u64 {
+    if (span.kind != .array) return error.InvalidParams;
+    if (span.raw.len > max_blockstats_params_bytes) return error.ParamsTooLarge;
+    var sc = json.Scanner.init(span.raw) catch return error.ParamsTooLarge;
+    sc.expect_byte('[') catch return error.InvalidParams;
+    sc.skip_ws();
+    if (sc.peek() == ']') {
+        sc.pos += 1;
+        sc.expect_eof() catch return error.InvalidParams;
+        return 0;
+    }
+    var mask: u64 = 0;
+    var count: u32 = 0;
+    for (0..max_blockstats_filter_items + 1) |i| {
+        if (i > 0) {
+            sc.skip_ws();
+            if (sc.peek() == ']') {
+                sc.pos += 1;
+                sc.expect_eof() catch return error.InvalidParams;
+                assert(count >= 1);
+                assert(count <= max_blockstats_filter_items);
+                return mask;
+            }
+            sc.expect_byte(',') catch return error.InvalidParams;
+            sc.skip_ws();
+        }
+        if (count >= max_blockstats_filter_items) return error.ParamsTooLarge;
+        const item = sc.scan_scalar() catch return error.InvalidParams;
+        if (item.kind != .string) return error.InvalidParams;
+        var buf: [32]u8 = undefined;
+        const name = json.unescape_string(item.raw, &buf) catch return error.InvalidParameter;
+        const field = BlockStatField.parse(name) orelse return error.InvalidParameter;
+        mask |= field.bit();
+        count += 1;
+    }
+    return error.ParamsTooLarge;
+}
+
+fn decode_getchaintxstats(args: *const ArgList) ParamError!GetChainTxStatsParams {
+    assert(args.count <= max_params);
+    if (args.count > 2) return error.InvalidParams;
+    var out: GetChainTxStatsParams = .{};
+    if (args.count >= 1 and args.items[0].kind != .null_val) {
+        if (args.items[0].kind != .number) return error.InvalidParams;
+        const n = json.parse_i64(args.items[0].raw) catch return error.InvalidParams;
+        if (n <= 0 or n > max_txstats_window) return error.InvalidParameter;
+        out.nblocks = @intCast(n);
+    }
+    if (args.count == 2 and args.items[1].kind != .null_val) {
+        out.block_hash = try parse_hash_arg(args.items[1]);
+    }
+    assert(out.nblocks == null or out.nblocks.? <= max_txstats_window);
+    return out;
+}
+
 fn parse_hash_arg(span: json.Span) ParamError!c.Hash {
     if (span.kind != .string) return error.InvalidParams;
     if (json.string_has_escape(span.raw)) return error.InvalidParams;
@@ -551,6 +774,15 @@ fn write_request_prefix(
     id: enc.RequestId,
     method: Method,
 ) json.Error!void {
+    try write_request_prefix_name(w, version, id, method.name());
+}
+
+fn write_request_prefix_name(
+    w: *json.Writer,
+    version: enc.Version,
+    id: enc.RequestId,
+    method_name: []const u8,
+) json.Error!void {
     const before = w.pos;
     try w.put_byte('{');
     var first = true;
@@ -569,7 +801,7 @@ fn write_request_prefix(
         }
     }
     try w.put_key("method", first);
-    try w.put_string(method.name());
+    try w.put_string(method_name);
     try w.put_key("params", false);
     assert(w.pos > before);
     assert(w.pos <= w.bytes.len);
@@ -590,6 +822,91 @@ pub fn encode_request(
     const written = w.written();
     assert(written.len >= 20);
     return written;
+}
+
+/// Encodes a typed control JSON-RPC 1.0 or 2.0 request into `out`.
+pub fn encode_control_request(
+    out: []u8,
+    version: enc.Version,
+    id: enc.RequestId,
+    call: ControlCall,
+) json.Error![]const u8 {
+    assert(out.len <= std.math.maxInt(u32));
+    var w: json.Writer = .{ .bytes = out };
+    const method: ControlMethod = std.meta.activeTag(call);
+    try write_request_prefix_name(&w, version, id, method.name());
+    try write_control_call_params(&w, call);
+    try w.put_byte('}');
+    const written = w.written();
+    assert(written.len >= 20);
+    return written;
+}
+
+/// Encodes a unified `EndpointCall` (core or control) into `out`.
+pub fn encode_endpoint_request(
+    out: []u8,
+    version: enc.Version,
+    id: enc.RequestId,
+    call: EndpointCall,
+) json.Error![]const u8 {
+    assert(out.len <= std.math.maxInt(u32));
+    const written = switch (call) {
+        .core => |core_call| try encode_request(out, version, id, core_call),
+        .control => |ctrl_call| try encode_control_request(out, version, id, ctrl_call),
+    };
+    assert(written.len >= 20);
+    return written;
+}
+
+fn write_control_call_params(w: *json.Writer, call: ControlCall) json.Error!void {
+    const before = w.pos;
+    try w.put_byte('[');
+    switch (call) {
+        .getdifficulty, .getmempoolinfo, .gettxoutsetinfo, .getnetworkinfo => {},
+        .getblockstats => |p| {
+            try write_block_ref(w, p.target);
+            if (p.filter_mask != 0) {
+                try w.put_byte(',');
+                try write_blockstats_filter(w, p.filter_mask);
+            }
+        },
+        .getchaintxstats => |p| {
+            if (p.nblocks) |n| {
+                if (n == 0 or n > max_txstats_window) return error.LimitExceeded;
+                try w.put_int(u32, n);
+                if (p.block_hash) |bh| {
+                    try w.put_byte(',');
+                    try w.put_hash_display(bh);
+                }
+            } else if (p.block_hash) |bh| {
+                try w.put_null();
+                try w.put_byte(',');
+                try w.put_hash_display(bh);
+            }
+        },
+    }
+    try w.put_byte(']');
+    assert(w.pos >= before + 2);
+    assert(w.pos <= w.bytes.len);
+}
+
+fn write_blockstats_filter(w: *json.Writer, mask: u64) json.Error!void {
+    if ((mask >> 32) != 0) return error.MalformedJson;
+    if (@popCount(mask) > max_blockstats_filter_items) return error.LimitExceeded;
+    const before = w.pos;
+    try w.put_byte('[');
+    var first: bool = true;
+    inline for (std.meta.fields(BlockStatField)) |field| {
+        const f: BlockStatField = @enumFromInt(field.value);
+        if ((mask & f.bit()) != 0) {
+            if (!first) try w.put_byte(',');
+            first = false;
+            try w.put_string(field.name);
+        }
+    }
+    try w.put_byte(']');
+    assert(w.pos > before + 2);
+    assert(w.pos <= w.bytes.len);
 }
 
 fn write_call_params(w: *json.Writer, call: Call) json.Error!void {

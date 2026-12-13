@@ -64,7 +64,7 @@ class Rpc:
             reply = conn.getresponse()
             raw = reply.read()
             assert reply.status == expected, (method, reply.status, raw[:200])
-            if expected != 200:
+            if expected not in (200, 500):
                 return None
             value = json.loads(raw)
             assert value["id"] == body["id"]
@@ -132,6 +132,39 @@ def query_tip(api, height, tip):
     return raw
 
 
+def check_metrics(api, height, tip, modern):
+    metadata = api.call("getnetworkinfo")
+    peers = api.call("getpeerinfo")
+    assert metadata["networkactive"] and metadata["localrelay"]
+    assert metadata["connections"] == len(peers)
+    assert metadata["connections_in"] + metadata["connections_out"] == len(peers)
+    assert api.call("getdifficulty") == api.call("getmininginfo")["difficulty"] == 1
+    pool = api.call("getmempoolinfo")
+    assert pool["size"] == pool["bytes"] == len(api.call("getrawmempool")) == 0
+    assert pool["loaded"] and pool["maxmempool"] > 0
+    stats = api.call("getblockstats", height)
+    assert stats == api.call("getblockstats", tip)
+    assert stats["block_size"] * 2 == len(api.call("getblock", tip, 0))
+    assert stats["v7_txs"] == int(modern and height >= 25)
+    assert stats["fees_available"] and stats["totalfee"] == 0
+    fields = {"height": height, "txs": 1, "totalfee": 0, "blockhash": tip}
+    assert api.call("getblockstats", tip, list(fields)) == fields
+    error = api.post("getblockstats", [height, ["invalid-field"]], expected=500)
+    assert error["error"]["code"] == -8
+    chain = api.call("getchaintxstats", min(height, 7))
+    assert chain["window_final_block_hash"] == tip
+    assert chain["window_final_block_height"] == height
+    assert chain["txcount"] == height + 1
+    assert chain["window_tx_count"] == chain["window_block_count"] == min(height, 7)
+    coins = api.call("gettxoutsetinfo")
+    assert coins["transactions"] == height
+    assert coins["txouts"] == coins["legacy_txouts"] >= height and coins["pq_txouts"] == 0
+    assert coins["bestblock"] == tip and coins["height"] == height
+    assert round(coins["total_amount"] * 100_000_000) == coins["total_amount_zat"] > 0
+    assert len(bytes.fromhex(coins["utxo_commitment"])) == 32
+    return coins
+
+
 def exercise(binary, root, count, profile):
     invoke = functools.partial(run, network=profile)
     daemon = functools.partial(serve, network=profile)
@@ -145,6 +178,8 @@ def exercise(binary, root, count, profile):
         assert a.call("getblockcount") == 0
         assert a.call("getrawmempool") == []
         assert a.call("getpeerinfo") == []
+        a.post("gettxoutsetinfo", auth="", expected=401)
+        assert a.call("gettxoutsetinfo")["txouts"] == 0
         assert a.post("generate", [257])["error"]
         assert a.post("sendrawtransaction", ["00"])["error"]
         assert a.call("getblockcount") == 0
@@ -166,6 +201,10 @@ def exercise(binary, root, count, profile):
         with daemon(binary, follower, a.peer) as b:
             b.wait_tip(tip)
             query_tip(b, count, tip)
+            current = check_metrics(a, count, tip, profile == "modern")
+            assert current == check_metrics(b, count, tip, profile == "modern")
+            print("PASS six node statistics methods, filters, and matching UTXO commitments",
+                  flush=True)
             tip = a.call("generate", 7)[-1]
             b.wait_tip(tip)
             query_tip(b, count + 7, tip)

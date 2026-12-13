@@ -342,6 +342,18 @@ pub const Reply = union(enum) {
     /// Strictly validated as a single bounded RFC 8259 object before encoding; never pass
     /// untrusted input directly.
     mining_info: []const u8,
+    /// Verified positive finite tip difficulty (`getdifficulty`).
+    difficulty: f64,
+    /// Server-produced canonical JSON object from `rpc_control.encode_block_stats*` ONLY.
+    block_stats: []const u8,
+    /// Server-produced canonical JSON object from `rpc_control.encode_chain_tx_stats*` ONLY.
+    chain_tx_stats: []const u8,
+    /// Server-produced canonical JSON object from `rpc_control.encode_mempool_info` ONLY.
+    mempool_info: []const u8,
+    /// Server-produced canonical JSON object from `rpc_control.encode_txoutset_info` ONLY.
+    txoutset_info: []const u8,
+    /// Server-produced canonical JSON object from `rpc_control.encode_network_info` ONLY.
+    network_info: []const u8,
 };
 
 /// Validates that `raw` is a single bounded, canonical server-produced RFC 8259 JSON object
@@ -504,7 +516,18 @@ fn write_reply_value(w: *json.Writer, reply: Reply) Error!void {
             .rejected => |reason| try w.put_string(reason),
         },
         .generate => |hashes| try write_hash_array(w, hashes),
-        .block_template, .mining_info => |raw_obj| try write_validated_server_object(w, raw_obj),
+        .difficulty => |d| {
+            if (!std.math.isFinite(d) or d <= 0.0) return error.InvalidFloat;
+            try w.put_f64(d);
+        },
+        .block_template,
+        .mining_info,
+        .block_stats,
+        .chain_tx_stats,
+        .mempool_info,
+        .txoutset_info,
+        .network_info,
+        => |raw_obj| try write_validated_server_object(w, raw_obj),
     }
     assert(w.pos > before);
     assert(w.pos <= w.bytes.len);
@@ -1193,6 +1216,49 @@ test "block_template and mining_info replies validate server JSON and reject unt
         ));
         try std.testing.expect(std.meta.isError(
             encode_reply(&buf, .v2, .{ .integer = 1 }, .{ .mining_info = bad }),
+        ));
+    }
+}
+
+test "control replies validate difficulty and server JSON objects fail closed" {
+    var buf: [512]u8 = undefined;
+    const d_ok = try encode_reply(&buf, .v2, .{ .integer = 1 }, .{ .difficulty = 1.5 });
+    try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"result\":1.5,\"id\":1}", d_ok);
+    const bad_diffs = [_]f64{ 0.0, -1.0, std.math.nan(f64), std.math.inf(f64) };
+    for (bad_diffs) |bad_d| {
+        try std.testing.expectError(
+            error.InvalidFloat,
+            encode_reply(&buf, .v2, .{ .integer = 1 }, .{ .difficulty = bad_d }),
+        );
+    }
+
+    const ok_obj = "{\"height\":3}";
+    const good_replies = [_]Reply{
+        .{ .block_stats = ok_obj },
+        .{ .chain_tx_stats = ok_obj },
+        .{ .mempool_info = ok_obj },
+        .{ .txoutset_info = ok_obj },
+        .{ .network_info = ok_obj },
+    };
+    for (good_replies) |rep| {
+        const enc = try encode_reply(&buf, .v2, .{ .integer = 9 }, rep);
+        try std.testing.expectEqualStrings(
+            "{\"jsonrpc\":\"2.0\",\"result\":{\"height\":3},\"id\":9}",
+            enc,
+        );
+    }
+
+    const bad_obj = "{\"a\":1},\"x\":2";
+    const bad_replies = [_]Reply{
+        .{ .block_stats = bad_obj },
+        .{ .chain_tx_stats = bad_obj },
+        .{ .mempool_info = bad_obj },
+        .{ .txoutset_info = bad_obj },
+        .{ .network_info = bad_obj },
+    };
+    for (bad_replies) |rep| {
+        try std.testing.expect(std.meta.isError(
+            encode_reply(&buf, .v2, .{ .integer = 9 }, rep),
         ));
     }
 }
