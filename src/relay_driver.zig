@@ -406,9 +406,7 @@ pub fn Relay(comptime Host: type) type {
                 }
             }
             if (self.relay.announce_count > 0) {
-                const next = try self.relay.next_outbound(ctx, out);
-                assert(next != null);
-                return next;
+                return self.relay.next_outbound(ctx, out);
             }
             return null;
         }
@@ -434,6 +432,7 @@ pub fn Relay(comptime Host: type) type {
             self.relay.serve_cursor = 0;
             self.relay.serve_missing_count = 0;
             self.relay.announce_count = 0;
+            self.relay.allowance = .{};
             self.relay.known_len = 0;
             self.relay.known_cursor = 0;
             self.relay.rejected_len = 0;

@@ -1034,9 +1034,41 @@ test "tx_relay v7: bulk transport of 160 v7 transactions across bounded batch an
         error.AnnounceQueueFull,
         ann.queue_announcement(tx_relay.TxId.from_pool_entry(&overflow_entry)),
     );
-    const flushed = (try ann.next_outbound(.{ .pool = &pool_a }, &buf_a)).?;
-    try testing.expectEqualStrings("inv", flushed.command);
+    try drain_queued(&ann, &pool_a, all_ids[0..tx_relay.max_announce_queue], &buf_a, &buf_b);
     try testing.expectEqual(@as(u32, 0), ann.announce_count);
+}
+
+fn drain_queued(
+    ann: *tx_relay.Peer,
+    pool: *const txpool.Pool,
+    ordered: []const c.Hash,
+    buf_a: []u8,
+    buf_b: []u8,
+) !void {
+    assert(ordered.len == tx_relay.max_announce_queue);
+    const ctx = tx_relay.Context{ .pool = pool };
+    var consumed: u32 = 0;
+    for (0..tx_relay.max_announce_queue) |i| {
+        if (ann.announce_count == 0) break;
+        const now = 1_000 + i * 500;
+        _ = try ann.tick(now, null);
+        const inv = (try ann.next_outbound(ctx, buf_a)).?;
+        try testing.expectEqualStrings("inv", inv.command);
+        const n = inv.payload[0];
+        try testing.expect(n > 0 and n <= 4);
+        try testing.expectEqual(@as(u32, n) * 68 + 1, inv.payload.len);
+        const ask = @import("peer.zig").Message{ .command = "getdata", .payload = inv.payload };
+        const first = try ann.on_message(ctx, ask, now + 1, buf_b);
+        for (0..n) |j| {
+            const reply = if (j == 0) first.response.? else (try ann.next_outbound(ctx, buf_b)).?;
+            try testing.expectEqualStrings("tx", reply.command);
+            try testing.expectEqualSlices(u8, pool.get(ordered[consumed]).?.raw, reply.payload);
+            consumed += 1;
+        }
+        try testing.expect(try ann.next_outbound(ctx, buf_b) == null);
+    }
+    try testing.expectEqual(ordered.len, consumed);
+    assert(consumed == tx_relay.max_announce_queue);
 }
 
 // -----------------------------------------------------------------------------

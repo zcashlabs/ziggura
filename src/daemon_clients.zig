@@ -112,7 +112,7 @@ const Peer = struct {
         const out = &self.buffer.payload;
         if (try self.engine.more(owner, out)) |msg| return self.enqueue(msg, when.ms);
         if (try self.engine.tick(when, nonce, out)) |msg| return self.enqueue(msg, when.ms);
-        if (!self.inbound or self.updated == owner.changes) return;
+        if (self.updated == owner.changes) return;
         const session = self.engine.session();
         if (session.phase != .ready) return;
         const item = wire.InventoryItem{ .block = owner.host.catalog.tip() };
@@ -142,6 +142,7 @@ const Peer = struct {
         defer self.decoder.release();
         self.partial_deadline = 0;
         self.io.expires = when.ms +| peer_idle_ms;
+        const before = owner.changes;
         const message = try self.engine.receive(
             owner,
             try self.decoder.frame(),
@@ -149,6 +150,8 @@ const Peer = struct {
             &self.buffer.payload,
         );
         try owner.refresh();
+        // A peer that just gave us a block already knows the new tip.
+        if (before != owner.changes) self.updated = owner.changes;
         if (message) |msg| try self.enqueue(msg, when.ms);
         assert(self.decoder.filled == self.decoder.expected);
         assert(self.io.expires > when.ms);

@@ -302,6 +302,54 @@ const InvCursor = struct {
     }
 };
 
+/// Allow four unrequested transaction IDs per peer. Stock Zakura queues at most
+/// five downloads from one peer. A timer alone can overflow its queue after a stall.
+/// A request releases one slot after a short interval for validating the reply.
+/// Peers that already have a transaction may ignore it. Expire those slots too.
+const Allowance = struct {
+    const capacity: u32 = 4;
+    const interval_ms: u64 = 250;
+    const timeout_ms: u64 = 10_000;
+
+    const Slot = struct {
+        item: ?TxId = null,
+        available_at: u64 = 0,
+    };
+    slots: [capacity]Slot = @splat(.{}),
+
+    fn available(self: *const Allowance, now: u64) u32 {
+        var count: u32 = 0;
+        for (&self.slots) |*s| count += @intFromBool(s.available_at <= now);
+        assert(count <= capacity);
+        comptime assert(interval_ms < timeout_ms);
+        return count;
+    }
+
+    fn reserve(self: *Allowance, id: TxId, now: u64) void {
+        assert(self.available(now) > 0);
+        for (&self.slots) |*s| {
+            if (s.available_at > now) continue;
+            s.* = .{ .item = id, .available_at = now +| timeout_ms };
+            assert(s.available_at >= now);
+            return;
+        }
+        unreachable;
+    }
+
+    fn observed(self: *Allowance, id: TxId, now: u64) void {
+        assert(self.slots.len == capacity);
+        for (&self.slots) |*s| {
+            const item = s.item orelse continue;
+            if (!item.eql(id)) continue;
+            s.item = null;
+            // A late request cannot extend an existing reservation.
+            s.available_at = @min(s.available_at, now +| interval_ms);
+            assert(s.available_at <= now +| interval_ms);
+            return;
+        }
+    }
+};
+
 /// Bounded per-peer legacy P2P transaction relay state machine.
 pub const Peer = struct {
     config: Config,
@@ -321,6 +369,7 @@ pub const Peer = struct {
 
     announce_queue: [max_announce_queue]TxId = undefined,
     announce_count: u32 = 0,
+    allowance: Allowance = .{},
 
     known_ring: [max_known_ring]TxId = undefined,
     known_len: u32 = 0,
@@ -490,6 +539,7 @@ pub const Peer = struct {
         while (self.serve_cursor < self.serve_count) {
             const id = self.serve_items[self.serve_cursor];
             self.serve_cursor += 1;
+            self.allowance.observed(id, self.last_ms);
             if (try self.lookup_servable(ctx, id)) |raw_tx| {
                 self.stats.txs_served +|= 1;
                 self.remember_known(id);
@@ -506,7 +556,7 @@ pub const Peer = struct {
             return .{ .command = "notfound", .payload = payload };
         }
 
-        if (self.announce_count > 0) {
+        if (self.announce_count > 0 and self.allowance.available(self.last_ms) != 0) {
             return try self.flush_announcements(out);
         }
         return null;
@@ -538,6 +588,7 @@ pub const Peer = struct {
                 .tx, .wtx => {
                     const id = TxId.from_inventory(item).?;
                     if (id == .witnessed and !self.wtx_enabled()) continue;
+                    self.allowance.observed(id, now_ms);
                     self.remember_known(id);
                     if (self.should_skip_fetch(ctx, id)) continue;
                     if (self.pending_count >= max_pending_requests or
@@ -793,15 +844,19 @@ pub const Peer = struct {
     fn flush_announcements(self: *Peer, out: []u8) Error!peer.Message {
         assert(self.announce_count > 0);
         assert(self.announce_count <= max_announce_queue);
-        var items: [max_announce_queue]wire.InventoryItem = undefined;
-        const count = self.announce_count;
-        for (0..count) |i| {
-            const id = self.announce_queue[i];
-            self.remember_known(id);
-            items[i] = id.to_inventory();
-        }
+        var items: [Allowance.capacity]wire.InventoryItem = undefined;
+        const count = @min(self.announce_count, self.allowance.available(self.last_ms));
+        assert(count > 0 and count <= items.len);
+        const queue = &self.announce_queue;
+        for (queue[0..count], 0..) |id, i| items[i] = id.to_inventory();
         const encoded = try wire.write_inventory(out, items[0..count], self.config.limits);
-        self.announce_count = 0;
+        for (queue[0..count]) |id| {
+            self.allowance.reserve(id, self.last_ms);
+            self.remember_known(id);
+        }
+        const remaining = self.announce_count - count;
+        std.mem.copyForwards(TxId, queue[0..remaining], queue[count..self.announce_count]);
+        self.announce_count = remaining;
         self.stats.invs_sent +|= 1;
         return .{ .command = "inv", .payload = encoded };
     }
@@ -1381,13 +1436,27 @@ test "announcements, backpressure, coinbase/unsolicited rejection, and seeded mi
     );
     const flushed = (try ann.next_outbound(.{ .pool = &pool }, &out)).?;
     try std.testing.expectEqualStrings("inv", flushed.command);
+    try std.testing.expectEqual(max_announce_queue - Allowance.capacity, ann.announce_count);
+    try std.testing.expectEqual(Allowance.capacity, flushed.payload[0]);
+    try std.testing.expect(try ann.next_outbound(.{ .pool = &pool }, &out) == null);
+    var offset: u32 = Allowance.capacity;
+    while (offset < max_announce_queue) : (offset += Allowance.capacity) {
+        const when = (offset / Allowance.capacity) * Allowance.timeout_ms;
+        _ = try ann.tick(when - 1, null);
+        try std.testing.expect(try ann.next_outbound(.{ .pool = &pool }, &out) == null);
+        _ = try ann.tick(when, null);
+        const next = (try ann.next_outbound(.{ .pool = &pool }, &out)).?;
+        try std.testing.expectEqual(Allowance.capacity, next.payload[0]);
+        try std.testing.expectEqual(offset + 1, std.mem.readInt(u32, next.payload[5..9], .little));
+    }
     try std.testing.expectEqual(@as(u32, 0), ann.announce_count);
 
     // Peer with relay = false suppresses announcements.
     var no_relay = Peer.init(.{ .peer_relay = false });
     try std.testing.expect(!(try no_relay.queue_announcement(.{ .legacy = [_]u8{1} ** 32 })));
 
-    // 2. Coinbase tx and unsolicited tx rejected fail-closed.
+    // 2. A fresh peer rejects a coinbase or unsolicited transaction.
+    ann = Peer.init(.{});
     const block = @import("block.zig");
     const main1 = @embedFile("testdata/main-1.bin");
     const parsed1 = try block.Parsed.parse(main1, .mainnet);
@@ -1542,4 +1611,47 @@ test "announcements, backpressure, coinbase/unsolicited rejection, and seeded mi
 
 test {
     _ = @import("tx_relay_v7_test.zig");
+}
+
+test "a stalled receiver bounds the outstanding inventory until exact getdata" {
+    const testing = std.testing;
+    const memory = try testing.allocator.create(SmallPoolMem);
+    defer testing.allocator.destroy(memory);
+    const pool = memory.init();
+    const ctx = Context{ .pool = &pool };
+    var ann = Peer.init(.{ .limits = .{ .allow_wtx = true } });
+    var out: [min_response_buffer_bytes]u8 = undefined;
+    var request: [128]u8 = undefined;
+    var ids: [32]TxId = undefined;
+    for (&ids, 0..) |*id, n| {
+        id.* = .{ .witnessed = .{ .txid = @splat(@intCast(n)), .auth_digest = @splat(1) } };
+        try testing.expect(try ann.queue_announcement(id.*));
+    }
+    const first = (try ann.next_outbound(ctx, &out)).?;
+    try testing.expectEqualStrings("inv", first.command);
+    try testing.expectEqual(Allowance.capacity, first.payload[0]);
+    _ = try ann.tick(6_000, null);
+    try testing.expect(try ann.next_outbound(ctx, &out) == null);
+    var variant = ids[1];
+    variant.witnessed.auth_digest[0] ^= 1;
+    const ask = try wire.write_inventory(&request, &.{variant.to_inventory()}, ann.config.limits);
+    const wrong = peer.Message{ .command = "getdata", .payload = ask };
+    const miss = try ann.on_message(ctx, wrong, 6_000, &out);
+    try testing.expectEqualStrings("notfound", miss.response.?.command);
+    _ = try ann.tick(6_500, null);
+    try testing.expect(try ann.next_outbound(ctx, &out) == null);
+    const exact = try wire.write_inventory(&request, &.{ids[1].to_inventory()}, ann.config.limits);
+    const query = peer.Message{ .command = "getdata", .payload = exact };
+    for (0..2) |_| {
+        const answer = try ann.on_message(ctx, query, 6_500, &out);
+        try testing.expectEqualStrings("notfound", answer.response.?.command);
+    }
+    _ = try ann.tick(6_500 + Allowance.interval_ms - 1, null);
+    try testing.expect(try ann.next_outbound(ctx, &out) == null);
+    _ = try ann.tick(6_500 + Allowance.interval_ms, null);
+    const next = (try ann.next_outbound(ctx, &out)).?;
+    try testing.expectEqualStrings("inv", next.command);
+    try testing.expectEqual(1, next.payload[0]);
+    try testing.expectEqualSlices(u8, &ids[Allowance.capacity].txid(), next.payload[5..37]);
+    try testing.expect(try ann.next_outbound(ctx, &out) == null);
 }

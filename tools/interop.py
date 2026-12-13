@@ -55,7 +55,8 @@ def terminate(child):
 
 
 class Reference:
-    def __init__(self, path, home, *, modern=False, shielded=False, quic=False, upstream=None):
+    def __init__(self, path, home, *, modern=False, shielded=False, quic=False, upstream=None,
+                 force_mempool=False):
         self.home = home
         self.tcp, self.rpc = ports(2)
         self.profile = "modern" if modern else "regtest"
@@ -72,6 +73,7 @@ listen_addr = "{LOOP}:{self.udp}"
 nat_traversal = false
 bootstrap_peers = {json.dumps(peers)}
 '''
+        pool = "[mempool]\ndebug_enable_at_height = 0\n" if force_mempool else ""
         self.cfg = home / "private.toml"
         self.cfg.write_text(f'''[network]
 network = {{ params = {{ checkpoints = false{MODERN if modern else ""} }} }}
@@ -96,7 +98,7 @@ enable_cookie_auth = false
 [mining]
 internal_miner = false
 miner_address = "{self.payout}"
-[tracing]
+{pool}[tracing]
 filter = "info"
 ''')
         env = dict(PATH=os.environ["PATH"], HOME=str(home), TMPDIR=str(home),
