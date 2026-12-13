@@ -7,6 +7,8 @@ test {
     _ = @import("node.zig");
     _ = @import("simulator.zig");
     _ = @import("bls12.zig");
+    _ = @import("bctv14.zig");
+    _ = @import("quic_tls_server.zig");
     _ = @import("v7.zig");
     _ = @import("reassembly.zig");
     _ = @import("quic_wire.zig");
