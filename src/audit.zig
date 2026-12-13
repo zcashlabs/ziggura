@@ -114,6 +114,7 @@ pub const Memory = struct {
 
     fn seed(self: *Memory, reader: *reference.Reader) Error!void {
         var prefix = reference.Check{};
+        var nsm: ?funding.ReserveState = null;
         var item: reference.Record = undefined;
         for (reference.first..reference.activation + 1) |height| {
             self.height = @intCast(height);
@@ -124,6 +125,24 @@ pub const Memory = struct {
             }
             const parsed = try block.Parsed.parse(item.bytes, .mainnet);
             try seed_nullifiers(&self.index, &parsed, item.height);
+            if (height < reference.activation) {
+                nsm = try pools.finish_reserve(.mainnet, item.height, item.balances, nsm);
+            } else {
+                // Fees in the pinned activation block are a fixture, like the supplied coins.
+                var r = try c.Reader.init(parsed.transactions);
+                const cb = try tx.Tx.read(&r);
+                const payout = try funding.validate_coinbase(
+                    .mainnet,
+                    item.height,
+                    &cb,
+                    300_000,
+                    nsm,
+                );
+                nsm = payout.reserve.next;
+                if (nsm == null or nsm.?.balance != try reserve(&item)) {
+                    return error.ReserveMismatch;
+                }
+            }
         }
         const trees = try pools.Trees.from_legacy(reader.trees);
         if (!std.meta.eql(trees.roots, item.roots)) return error.NoteMismatch;
@@ -132,7 +151,7 @@ pub const Memory = struct {
             .tree = prefix.tree,
             .notes = trees,
             .balances = item.balances,
-            .reserve = .{ .balance = try reserve(&item) },
+            .reserve = nsm,
         };
         self.index.publish(item.hash);
         self.probe.init(&self.index, &self.parent, &self.work);

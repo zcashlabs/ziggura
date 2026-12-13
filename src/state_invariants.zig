@@ -34,6 +34,7 @@ const history = @import("history.zig");
 const idx = @import("index.zig");
 const journal = @import("journal.zig");
 const ledger = @import("ledger.zig");
+const subsidy = @import("subsidy.zig");
 const sapling_tree = @import("sapling_tree.zig");
 const orchard_tree = @import("orchard_tree.zig");
 const sprout_tree = @import("sprout_tree.zig");
@@ -426,12 +427,44 @@ fn check_balances(head: *const ledger.State) Error!void {
     if (head.reserve) |res| {
         if (res.balance > @as(u64, @intCast(c.max_money))) return error.BalanceInvalid;
     }
+    if (head.chain.network != .regtest) {
+        try check_public_supply(
+            head.chain.network,
+            head.chain.height,
+            head.reserve,
+            @intCast(total),
+        );
+    }
     if (head.balances[1] > 0 and head.sprout_tree.size() == 0) return error.BalanceInvalid;
     if (head.balances[2] > 0 and head.notes.s.size() == 0) return error.BalanceInvalid;
     if (head.balances[3] > 0 and head.notes.o.size() == 0) return error.BalanceInvalid;
     if (head.balances[4] > 0 and head.notes.i.size() == 0) return error.BalanceInvalid;
     assert(total >= 0);
     assert(total <= c.max_money);
+}
+
+// At NU7-1 the independently measured gap becomes a tracked balance. Removal and
+// reissuance move value between this reserve and the seven pools including FDLDF.
+fn check_public_supply(
+    network: rules.Network,
+    h: u32,
+    reserve: ?subsidy.ReserveState,
+    total: u128,
+) Error!void {
+    assert(network != .regtest);
+    assert(total <= c.max_money);
+    const net: subsidy.Network = if (network == .mainnet) .mainnet else .testnet;
+    const seed_height = subsidy.params(net).nu7.? - 1;
+    if (h < seed_height) {
+        if (reserve != null) return error.BalanceInvalid;
+        return;
+    }
+    const balance = (reserve orelse return error.BalanceInvalid).balance;
+    if (h == seed_height and balance != subsidy.ReserveState.seed(net).balance) {
+        return error.BalanceInvalid;
+    }
+    const scheduled = subsidy.scheduled_issuance(net, h) catch return error.BalanceInvalid;
+    if (total + balance != scheduled) return error.BalanceInvalid;
 }
 
 fn check_payload(index: *const idx.Index, start: u32, size: u32) Error![]const u8 {
@@ -533,4 +566,22 @@ fn check_index(index: *const idx.Index, head: *const ledger.State) Error!IndexSt
     assert(slot == len);
     assert(stats.live == index.live);
     return stats;
+}
+
+test "verified state reconciles public pools and the NU7 reserve across activation" {
+    const expect_error = std.testing.expectError;
+    const seed = subsidy.ReserveState.seed(.mainnet);
+    const total = 1_702_620_172_804_480;
+    const issued = 1_702_620_224_707_813;
+    const removed = subsidy.ReserveState{ .balance = seed.balance + 180_000 };
+    try check_public_supply(.mainnet, 3_543_403, null, total);
+    try expect_error(error.BalanceInvalid, check_public_supply(.mainnet, 3_543_403, seed, total));
+    try check_public_supply(.mainnet, 3_543_404, seed, total);
+    try expect_error(error.BalanceInvalid, check_public_supply(.mainnet, 3_543_404, null, total));
+    try check_public_supply(.mainnet, 3_543_405, removed, issued);
+    try expect_error(error.BalanceInvalid, check_public_supply(.mainnet, 3_543_405, seed, issued));
+    try expect_error(
+        error.BalanceInvalid,
+        check_public_supply(.mainnet, 3_543_405, removed, issued + 1),
+    );
 }

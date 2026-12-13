@@ -16,6 +16,33 @@ pub const Error = block.Error || idx.Error || sapling.Error || orchard.Error ||
     history.Error || error{ UnknownAnchor, BadPoolBalance, SupplyMismatch };
 pub const Roots = [3]c.Hash;
 pub const Balances = [6]i64;
+
+/// ZIP 234 initializes the reserve once, from the final balances before NU7.
+/// The network's measured value is a check on the history we actually accepted.
+pub fn finish_reserve(
+    network: funding.Network,
+    height: u32,
+    balances: Balances,
+    advanced: ?funding.ReserveState,
+) (Error || funding.Error)!?funding.ReserveState {
+    const activation = funding.subsidy.params(network).nu7 orelse return advanced;
+    assert(activation > 0);
+    assert(network != .regtest);
+    if (height >= activation) return advanced orelse error.MissingReserveState;
+    if (advanced != null) return error.SupplyMismatch;
+    if (height != activation - 1) return null;
+
+    var circulating: u128 = 0;
+    for (balances) |amount| {
+        if (amount < 0 or amount > c.max_money) return error.BadPoolBalance;
+        circulating += @intCast(amount);
+    }
+    const issued = try funding.subsidy.scheduled_issuance(network, height);
+    const seed = funding.ReserveState.seed(network);
+    if (circulating + seed.balance != issued) return error.SupplyMismatch;
+    return seed;
+}
+
 pub const Delta = struct {
     // Use a signed wide accumulator across an entire block. A valid transaction
     // may move the same value again and again through local transparent outputs.

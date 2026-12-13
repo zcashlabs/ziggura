@@ -275,7 +275,7 @@ pub const Workspace = struct {
             );
             self.next.balances = next.balances;
             self.next.fdldf = next.fdldf;
-            self.next.reserve = next.reserve;
+            self.next.reserve = next.reserve orelse return error.MissingReserveState;
             return;
         }
         if (coinbase.* != .legacy or self.stats.burns != 0) return error.Version;
@@ -287,7 +287,12 @@ pub const Workspace = struct {
             self.next.reserve,
         );
         self.next.balances = try delta.apply(self.next.balances, &payout);
-        self.next.reserve = payout.reserve.next;
+        self.next.reserve = try pools.finish_reserve(
+            network,
+            chain.height,
+            self.next.balances,
+            payout.reserve.next,
+        );
     }
 
     fn settle_modern(

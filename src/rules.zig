@@ -211,14 +211,18 @@ pub fn transaction_rules(
     if (s.outputs.len == 0 and s.balance < 0) return error.BadBalance;
     try action_rules(&t.orchard, active);
     try action_rules(&t.ironwood, active);
-    if (active.at_least(.nu7)) {
+    if (active.at_least(.nu6_3)) {
         if (first and t.orchard.count > 0) return error.Coinbase;
         if (t.orchard.balance < 0) return error.BadBalance;
+    }
+    if (active.at_least(.nu8)) {
+        if (first and s.output_count > 0) return error.Coinbase;
+        if (s.balance < 0) return error.BadBalance;
     }
     if (first) try coinbase(t, active, height);
     if (!first or !active.at_least(.nu5)) {
         if (t.expiry >= 500_000_000) return error.Expiry;
-        if (t.expiry > 0 and height > t.expiry) return error.Expiry;
+        if (!first and t.expiry > 0 and height > t.expiry) return error.Expiry;
     }
     const target = if (t.lock_time < 500_000_000) height else block_time;
     var inputs = try c.Reader.init(t.inputs);
