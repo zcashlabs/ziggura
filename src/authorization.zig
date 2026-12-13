@@ -14,14 +14,15 @@ const sapling = @import("sapling_auth.zig");
 const decrypt = @import("sapling_recovery.zig");
 const recover = @import("orchard_recovery.zig");
 const groth = @import("groth16.zig");
+const bctv = @import("bctv14.zig");
 const sprout = @import("sprout.zig");
 const keys = @import("halo_keys.zig");
 const halo = @import("halo.zig");
 const max_actions = @import("halo_queries.zig").max_actions;
 
 pub const Error = script.Error || tx.Error || sighash.Error || keys.Error || halo.Error ||
-    sapling.Error || actions.Error || groth.Error || sprout.Error || decrypt.Error ||
-    recover.Error || error{
+    sapling.Error || actions.Error || groth.Error || bctv.Error || sprout.Error ||
+    decrypt.Error || recover.Error || error{
     UnsupportedJoinSplit,
 };
 pub const Coin = sighash.Coin;
@@ -30,6 +31,7 @@ pub const Workspace = struct {
     coins: [c.max_block / 41]Coin,
     halo_keys: halo.Keys,
     groth_keys: groth.Keys,
+    bctv_keys: bctv.Keys,
     loaded: ?halo.Version,
     prover_inputs: [max_actions]halo.Statement,
     scratch: halo.Workspace,
@@ -39,6 +41,7 @@ pub const Workspace = struct {
         comptime assert(@sizeOf(halo.Statement) == 320);
         self.loaded = null;
         self.groth_keys.initialized = false;
+        self.bctv_keys.initialized = false;
     }
 
     fn verify_actions(
@@ -106,8 +109,7 @@ pub fn verify(work: *Workspace, t: *const tx.Tx, active: rules.Epoch) Error!void
     assert(t.input_count <= work.coins.len);
     assert(active.permits(t.version));
     const has_joinsplits = t.joinsplits.len > 0;
-    if (has_joinsplits and (t.version == 2 or t.version == 3)) return error.UnsupportedJoinSplit;
-    if (has_joinsplits and t.version != 4) return error.MalformedBundle;
+    if (has_joinsplits and (t.version < 2 or t.version > 4)) return error.MalformedBundle;
     const s = t.sapling.spend_count + t.sapling.output_count;
     const shielded = has_joinsplits or s + t.orchard.count + t.ironwood.count > 0;
     const coinbase = t.is_coinbase();
@@ -147,13 +149,23 @@ fn verify_joinsplits(
     hash: c.Hash,
 ) Error!void {
     assert(t.joinsplits.len > 0);
-    assert(t.version == 4);
+    assert(t.version >= 2 and t.version <= 4);
     const bundle = (try sprout.Bundle.from_tx(t)) orelse return error.MalformedBundle;
     _ = try bundle.summarize(active);
-    const rule = sprout.ed25519.rule_for_epoch(active);
-    try sprout.verify_signature_with_digest(t, hash, rule);
-    if (!work.groth_keys.initialized) try work.groth_keys.init();
-    try groth.verify_sprout(&work.groth_keys, t);
+    if (t.version == 2) {
+        // Legacy V2 JoinSplit sighash includes the 64-byte all-zero joinSplitSig placeholder.
+        try sprout.verify_signature(t, active);
+    } else {
+        const rule = sprout.ed25519.rule_for_epoch(active);
+        try sprout.verify_signature_with_digest(t, hash, rule);
+    }
+    if (t.version == 4) {
+        if (!work.groth_keys.initialized) try work.groth_keys.init();
+        try groth.verify_sprout(&work.groth_keys, t);
+    } else {
+        if (!work.bctv_keys.initialized) try work.bctv_keys.init();
+        try bctv.verify_sprout(&work.bctv_keys, t);
+    }
 }
 
 fn scripts(
@@ -256,29 +268,29 @@ test "real Testnet V4 block 280003 JoinSplit passes full ECDSA + Ed25519 + Groth
     try std.testing.expectError(error.EvalFalse, verify(work, &parsed, .canopy));
 }
 
-test "authorization rejects BCTV14 JoinSplits, bad V4 Groth16 proofs, and enforces ZIP 215" {
+test "real Mainnet V2 and V3 BCTV14 JoinSplits verify end to end and reject mutations" {
     const work = try std.testing.allocator.create(Workspace);
     defer std.testing.allocator.destroy(work);
     work.init();
 
-    // Real Mainnet V2 and V3 BCTV14 JoinSplits return UnsupportedJoinSplit.
-    var raw_v2: [sprout_vectors.mainnet_block_396_tx1_len]u8 = undefined;
-    sprout_vectors.decode_hex(
-        sprout_vectors.mainnet_block_396_tx1_len,
-        sprout_vectors.mainnet_block_396_tx1_hex,
-        &raw_v2,
-    );
-    const t_v2 = try tx.Tx.decode(&raw_v2);
-    try std.testing.expectError(error.UnsupportedJoinSplit, verify(work, &t_v2, .sprout));
+    // Real Mainnet V3 Overwinter block 347,501 tx[2] (0 vin, real Ed25519 + real BCTV14 proof).
+    const t_v3_ow = try tx.Tx.decode(@embedFile("testdata/bctv14-main-347501-tx2.bin"));
+    try verify(work, &t_v3_ow, .overwinter);
 
-    var raw_v3: [sprout_vectors.mainnet_block_347501_tx2_len]u8 = undefined;
-    sprout_vectors.decode_hex(
-        sprout_vectors.mainnet_block_347501_tx2_len,
-        sprout_vectors.mainnet_block_347501_tx2_hex,
-        &raw_v3,
-    );
-    const t_v3 = try tx.Tx.decode(&raw_v3);
-    try std.testing.expectError(error.UnsupportedJoinSplit, verify(work, &t_v3, .overwinter));
+    // Real Mainnet V3 Overwinter block 419,199 tx[7] (0 vin, real Ed25519 + real BCTV14 proof).
+    const t_v3_pre = try tx.Tx.decode(@embedFile("testdata/bctv14-main-419199-tx7.bin"));
+    try verify(work, &t_v3_pre, .overwinter);
+
+    // Real Mainnet V2 Sprout block 396 tx[1] (OP_TRUE input stand-in, real Ed25519 + BCTV14).
+    const t_v2 = try tx.Tx.decode(@embedFile("testdata/bctv14-main-396-tx1.bin"));
+    work.coins[0] = .{ .value = 14_260_000, .script = &.{0x51} };
+    try verify(work, &t_v2, .sprout);
+
+    // Mutated V3 BCTV14 proof fails closed (Ed25519 rejects proof byte tamper first).
+    var bad_v3 = @embedFile("testdata/bctv14-main-347501-tx2.bin").*;
+    bad_v3[320] ^= 0x01;
+    const t_bad_v3 = try tx.Tx.decode(&bad_v3);
+    try std.testing.expectError(error.InvalidSignature, verify(work, &t_bad_v3, .overwinter));
 
     // V4 with valid Ed25519 but all-zero Groth16 proof fails at Groth16 verification.
     var buf: [4096]u8 = undefined;

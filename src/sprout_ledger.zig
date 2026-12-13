@@ -124,9 +124,8 @@ pub const Session = struct {
         return session;
     }
 
-    /// Validates and applies one transaction's Sprout JoinSplits exactly once.
+    /// Validates and applies one transaction's Sprout JoinSplits (V2-V4) exactly once.
     /// Returns zero `Summary` without touching `mem` when `t` has no JoinSplits.
-    /// Rejects historical V2/V3 BCTV14 JoinSplits fail-closed with `UnsupportedJoinSplit`.
     pub fn apply_tx(
         self: *Session,
         index: *idx.Index,
@@ -141,8 +140,7 @@ pub const Session = struct {
             if ((try sprout.Bundle.from_tx(t)) != null) return error.MalformedBundle;
             return .{};
         }
-        if (t.version == 2 or t.version == 3) return error.UnsupportedJoinSplit;
-        if (t.version != 4) return error.MalformedBundle;
+        if (t.version < 2 or t.version > 4) return error.MalformedBundle;
 
         if (self.ws == null) self.ws = mem.init();
         const ws = &self.ws.?;
@@ -184,8 +182,6 @@ pub const Session = struct {
 // -----------------------------------------------------------------------------
 // Unit & Integration Tests
 // -----------------------------------------------------------------------------
-
-const vectors = @import("sprout_vectors.zig");
 
 const SynthItem = struct {
     vpub_old: u64 = 0,
@@ -325,7 +321,7 @@ test "multi-block Sprout anchors at tag 8, nullifiers at tag 7, empty by value, 
     try std.testing.expect(try index.contains(idx.sprout_nullifier(@splat(0xa1))));
 }
 
-test "sprout_ledger rejects BCTV14, spent tag-7 nullifiers, ZIP 211, and discards cleanly" {
+test "sprout_ledger applies real Mainnet V2 block 396, rejects spent nfs & ZIP 211" {
     const Small = idx.Memory(.{
         .cells = 64,
         .changes = 32,
@@ -336,59 +332,44 @@ test "sprout_ledger rejects BCTV14, spent tag-7 nullifiers, ZIP 211, and discard
     defer std.testing.allocator.destroy(mem);
     var backing: Small = undefined;
     var index = backing.init(c.zero);
-    const parent_tree = sprout.Tree.init();
+    var parent_tree = sprout.Tree.init();
 
-    // Seed one spent Sprout nullifier at tag 7 in parent snapshot.
+    // Real Mainnet V2 block 396 tx[1]: empty tree by value -> exact Mainnet block 396 root.
+    const t_v2 = try tx.Tx.decode(@embedFile("testdata/bctv14-main-396-tx1.bin"));
     try index.begin(index.stamp);
-    try index.mark(idx.sprout_nullifier(@splat(0xee)), 1);
+    var s_v2 = Session.init(parent_tree);
+    const sum_v2 = try s_v2.apply_tx(&index, mem, &t_v2, .sprout, 396);
+    try std.testing.expectEqual(@as(i64, 14_250_000), sum_v2.pool_delta);
+    try s_v2.finish(&index, 396, &parent_tree);
     index.publish(@splat(1));
-
-    // Historical V2 & V3 BCTV14 JoinSplits fail closed with UnsupportedJoinSplit.
-    var raw_v2: [vectors.mainnet_block_396_tx1_len]u8 = undefined;
-    vectors.decode_hex(
-        vectors.mainnet_block_396_tx1_len,
-        vectors.mainnet_block_396_tx1_hex,
-        &raw_v2,
+    var expected_root: c.Hash = undefined;
+    _ = try std.fmt.hexToBytes(
+        &expected_root,
+        "6a5710d1ca7d079baf1ce6ed1ea1b0756e219e9f3ebb9c0ec5b8ca1ff81c8f06",
     );
-    const t_v2 = try tx.Tx.decode(&raw_v2);
-    var raw_v3: [vectors.mainnet_block_347501_tx2_len]u8 = undefined;
-    vectors.decode_hex(
-        vectors.mainnet_block_347501_tx2_len,
-        vectors.mainnet_block_347501_tx2_hex,
-        &raw_v3,
-    );
-    const t_v3 = try tx.Tx.decode(&raw_v3);
+    std.mem.reverse(u8, &expected_root);
+    try std.testing.expectEqualSlices(u8, &expected_root, &parent_tree.root());
+    try std.testing.expect((try index.lookup_sprout_anchor(expected_root, false)) != null);
 
+    // Replaying block 396 tx[1] fails closed with NullifierAlreadySpent (tag 7).
     try index.begin(index.stamp);
     var sess = Session.init(parent_tree);
     try std.testing.expectError(
-        error.UnsupportedJoinSplit,
-        sess.apply_tx(&index, mem, &t_v2, .sprout, 2),
-    );
-    try std.testing.expectError(
-        error.UnsupportedJoinSplit,
-        sess.apply_tx(&index, mem, &t_v3, .overwinter, 2),
+        error.NullifierAlreadySpent,
+        sess.apply_tx(&index, mem, &t_v2, .sprout, 397),
     );
 
-    // Spent tag-7 nullifier fails with NullifierAlreadySpent.
-    var tx_buf: [4096]u8 = undefined;
-    const t_spent = try build_v4_joinsplit_tx(&tx_buf, rules.Epoch.canopy.branch(), &.{.{
-        .vpub_new = 10,
-        .anchor = parent_tree.root(),
-        .nf0 = @splat(0xee),
-        .nf1 = @splat(0xef),
-        .cm0 = @splat(1),
-        .cm1 = @splat(2),
-    }}, @splat(5));
+    // Wrong epoch for V2 (Overwinter) fails closed with UnsupportedByEpoch.
     try std.testing.expectError(
-        error.NullifierAlreadySpent,
-        sess.apply_tx(&index, mem, &t_spent, .canopy, 2),
+        error.UnsupportedByEpoch,
+        sess.apply_tx(&index, mem, &t_v2, .overwinter, 397),
     );
 
     // ZIP 211: vpub_old > 0 in Canopy fails closed.
+    var tx_buf: [4096]u8 = undefined;
     const t_zip211 = try build_v4_joinsplit_tx(&tx_buf, rules.Epoch.canopy.branch(), &.{.{
         .vpub_old = 10,
-        .anchor = parent_tree.root(),
+        .anchor = expected_root,
         .nf0 = @splat(0xd1),
         .nf1 = @splat(0xd2),
         .cm0 = @splat(1),
@@ -396,8 +377,8 @@ test "sprout_ledger rejects BCTV14, spent tag-7 nullifiers, ZIP 211, and discard
     }}, @splat(6));
     try std.testing.expectError(
         error.SproutPoolAddDisabled,
-        sess.apply_tx(&index, mem, &t_zip211, .canopy, 2),
+        sess.apply_tx(&index, mem, &t_zip211, .canopy, 397),
     );
     index.discard();
-    try std.testing.expectEqual(@as(u32, 1), index.live);
+    try std.testing.expectEqual(@as(u32, 3), index.live); // 2 tag-7 nfs + 1 tag-8 anchor
 }

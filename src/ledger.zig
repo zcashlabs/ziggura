@@ -582,3 +582,64 @@ test "ledger prepare rolls back UTXOs and Sprout tag-7 writes on bad proof and Z
     try std.testing.expectEqual(@as(u32, 2), work.next.chain.height);
     try std.testing.expectEqual(@as(i64, 5000), work.next.balances[1]);
 }
+
+test "ledger apply_transaction verifies real Mainnet V2 BCTV14 tx, persists tag 7/8, and undoes" {
+    const Memory = idx.Memory(.{
+        .cells = 128,
+        .changes = 32,
+        .scripts = 8192,
+        .added_scripts = 2048,
+    });
+    const work = try std.testing.allocator.create(Workspace);
+    defer std.testing.allocator.destroy(work);
+    work.verification.init();
+
+    const chain = try headers.Chain.init(.mainnet);
+    var storage: Memory = undefined;
+    var index = storage.init(chain.tip);
+    var parent = try State.init(.mainnet, &index);
+    const t_v2 = try tx.Tx.decode(@embedFile("testdata/bctv14-main-396-tx1.bin"));
+    var in_reader = try c.Reader.init(t_v2.inputs);
+    const tx_in = try tx.Input.read(&in_reader);
+    const coin_key = idx.outpoint(tx_in.prev.hash, tx_in.prev.index);
+
+    // Seed the spent transparent prevout (OP_TRUE stand-in for missing pre-396 pubkey).
+    try index.begin(index.stamp);
+    try index.insert(coin_key, .{
+        .amount = 14_260_000,
+        .height = 1,
+        .coinbase = false,
+        .script = &.{0x51},
+    });
+    index.publish(parent.chain.tip);
+    parent.balances[0] = 14_260_000;
+
+    work.next = parent;
+    work.next.chain.height = 396;
+    work.stats = .{};
+    var delta = pools.Delta{};
+    try index.begin(index.stamp);
+    var session = sprout_ledger.Session.init(work.next.sprout_tree);
+    try work.apply_transaction(&index, &session, &t_v2, .sprout, &delta);
+    try session.finish(&index, 396, &work.next.sprout_tree);
+    index.publish(@splat(0x39));
+
+    // Exact Mainnet block 396 final Sprout root persisted at tag 8, fee=10000, pool=+14250000.
+    var expected_root: c.Hash = undefined;
+    _ = try std.fmt.hexToBytes(
+        &expected_root,
+        "6a5710d1ca7d079baf1ce6ed1ea1b0756e219e9f3ebb9c0ec5b8ca1ff81c8f06",
+    );
+    std.mem.reverse(u8, &expected_root);
+    try std.testing.expectEqual(@as(u64, 10_000), work.stats.fees);
+    try std.testing.expectEqual(@as(i128, 14_250_000), delta.amounts[1]);
+    try std.testing.expectEqualSlices(u8, &expected_root, &work.next.sprout_tree.root());
+    const stored = (try index.lookup_sprout_anchor(expected_root, false)).?;
+    const decoded = try sprout.Tree.from_legacy(stored);
+    try std.testing.expectEqualSlices(u8, &expected_root, &decoded.root());
+
+    // Undo restores UTXO and removes both tag-7 nullifiers and the tag-8 Sprout frontier.
+    try index.undo_last(index.stamp);
+    try std.testing.expect(try index.contains(coin_key));
+    try std.testing.expect((try index.lookup_sprout_anchor(expected_root, false)) == null);
+}
