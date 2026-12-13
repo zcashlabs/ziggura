@@ -25,6 +25,7 @@ test {
     _ = @import("state_digest.zig");
     _ = @import("state_invariants_test.zig");
     _ = @import("vesta_fixed.zig");
+    _ = @import("halo_circuit_vectors.zig");
     _ = @import("state_compare.zig");
     _ = @import("property.zig");
     _ = @import("header_model.zig");
