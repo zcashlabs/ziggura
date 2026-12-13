@@ -19,6 +19,7 @@ pub const Error = ledger.Error || book.Error || journal.Error || error{
 };
 
 pub const Lease = struct {
+    session: journal.JournalId,
     parent: index.Stamp,
     sequence: u64,
 };

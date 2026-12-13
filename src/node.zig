@@ -68,6 +68,7 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
         head: ledger.State,
         stopped: bool,
         side: u1,
+        session: journal.JournalId,
         lease: u64,
         competing: bool,
 
@@ -115,6 +116,10 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             self.modern = modern;
             self.stopped = true;
             self.memory = memory;
+            // The caller supplies a unique nonce for this open. For a new file
+            // this also initializes the journal id. Recovery keeps the durable
+            // journal id and uses the fresh nonce only for ephemeral fork leases.
+            self.session = id;
             self.lease = 0;
             memory.work.verification.init();
             self.network = network;
@@ -289,12 +294,17 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             self.competing = true;
             assert(fork.base == height);
             assert(self.index.table.ptr != fork.coins.table.ptr);
-            return .{ .parent = self.index.stamp, .sequence = self.lease };
+            return .{
+                .session = self.session,
+                .parent = self.index.stamp,
+                .sequence = self.lease,
+            };
         }
 
         pub fn candidate(self: *Self, lease: branch.Lease) Error!*branch.Candidate {
             if (self.stopped) return error.RecoveryRequired;
             if (!self.competing or self.lease != lease.sequence) return error.StaleLease;
+            if (!std.mem.eql(u8, &lease.session, &self.session)) return error.StaleLease;
             if (!self.index.stamp.same(lease.parent)) return error.StaleParent;
             assert(self.memory.candidate.base < self.catalog.height);
             assert(self.memory.candidate.catalog.network == self.network);
@@ -692,4 +702,31 @@ test "insufficient mapping fails before block or branch acknowledgement" {
     try testing.expectEqual(tip, node.catalog.tip());
     try testing.expectEqual(calls, disk.write_calls);
     try expect_mapped(&node, &disk);
+}
+
+test "a lease from a crashed owner cannot publish a different fork after recovery" {
+    const mem = try testing.allocator.create(Trial.Memory);
+    defer testing.allocator.destroy(mem);
+    var volatile_bytes: [32768]u8 = undefined;
+    var stable: [32768]u8 = undefined;
+    var disk = journal.FaultStore.init(&volatile_bytes, &stable);
+    var host: Trial = undefined;
+    try host.open(mem, &disk, .regtest, known_id, never);
+    _ = try host.accept(reg1, never);
+    const old = try host.open_fork(0, never);
+    disk.fail_sync_countdown = 0;
+    try testing.expectError(error.IoError, host.accept(reg2, never));
+    disk.crash_drop_unflushed();
+    disk.clear_faults();
+    try host.open(mem, &disk, .regtest, @splat(2), never);
+    const current = try host.open_fork(0, never);
+    try testing.expectEqual(old.sequence, current.sequence);
+    try testing.expect(old.parent.same(current.parent));
+    try testing.expectError(error.StaleLease, host.extend_fork(old, reg2, never));
+    try divergent(&host, current, 381);
+    try divergent(&host, current, 382);
+    const before = disk.write_calls;
+    try testing.expectError(error.StaleLease, host.select_fork(old));
+    try testing.expectEqual(before, disk.write_calls);
+    try testing.expectEqual(1, try host.select_fork(current));
 }
