@@ -30,11 +30,13 @@ pub const max_method_bytes: u32 = 64;
 pub const max_envelope_fields: u32 = 8;
 pub const max_params: u32 = call_codec.max_params;
 pub const max_work_id_bytes: u32 = call_codec.max_work_id_bytes;
+pub const max_template_request_bytes: u32 = call_codec.max_template_request_bytes;
 pub const max_generate_blocks: u32 = call_codec.max_generate_blocks;
 pub const max_http_header_bytes: u32 = http.max_header_bytes;
 pub const max_http_body_bytes: u32 = http.max_body_bytes;
 pub const max_http_request_bytes: u32 = http.max_request_bytes;
 pub const max_reply_bytes: u32 = encode.max_reply_bytes;
+pub const max_server_json_bytes: u32 = encode.max_server_json_bytes;
 pub const max_http_response_bytes: u32 = encode.max_http_response_bytes;
 
 // Re-exported HTTP, JSON-RPC, method, param, and reply types.
@@ -93,6 +95,7 @@ pub const encode_reply = encode.encode_reply;
 pub const encode_error = encode.encode_error;
 pub const encode_http_reply = encode.encode_http_reply;
 pub const encode_http_error = encode.encode_http_error;
+pub const validate_server_json_object = encode.validate_server_json_object;
 pub const encode_request = call_codec.encode_request;
 pub const encode_sendrawtransaction_bytes = call_codec.encode_sendrawtransaction_bytes;
 pub const encode_submitblock_bytes = call_codec.encode_submitblock_bytes;
@@ -1158,6 +1161,146 @@ test "CLI defaults, optional params, escaped workid, and HTTP error status mappi
             .v2,
             .{ .integer = 11 },
             .{ .getblockcount = {} },
+        ),
+    );
+}
+
+test "getblocktemplate and getmininginfo wire parser/encoder roundtrips and rejections" {
+    var scratch: Scratch = .{};
+    var req_buf: [2048]u8 = undefined;
+    var rep_buf: [2048]u8 = undefined;
+
+    // 1) getblocktemplate: omitted, [], [null], and bounded JSON object roundtrips.
+    const tpl_opt = "{\"mode\":\"template\",\"capabilities\":[\"coinbasetxn\",\"workid\"]}";
+    const rt_calls = [_]Call{
+        .{ .getblocktemplate = null },
+        .{ .getblocktemplate = "{}" },
+        .{ .getblocktemplate = tpl_opt },
+        .{ .getmininginfo = {} },
+    };
+    for (rt_calls, 0..) |call, i| {
+        const id: RequestId = .{ .integer = @intCast(i + 1) };
+        const http_req = try encode_http_request(&req_buf, "127.0.0.1:8232", .v2, id, call);
+        const decoded = decode_http_frame(http_req, max_http_body_bytes, &scratch).request;
+        try std.testing.expectEqual(std.meta.activeTag(call), std.meta.activeTag(decoded.rpc.call));
+        try std.testing.expectEqual(id.integer, decoded.rpc.id.integer);
+        switch (call) {
+            .getblocktemplate => |want| {
+                if (want) |w| {
+                    try std.testing.expectEqualStrings(w, decoded.rpc.call.getblocktemplate.?);
+                } else {
+                    try std.testing.expect(decoded.rpc.call.getblocktemplate == null);
+                }
+            },
+            .getmininginfo => {},
+            else => unreachable,
+        }
+    }
+
+    // 2) Omitted params and [null] both decode to getblocktemplate = null; getmininginfo allows [].
+    const omitted = decode_request(
+        "{\"method\":\"getblocktemplate\",\"id\":\"t0\"}",
+        &scratch,
+    ).request;
+    try std.testing.expect(omitted.call.getblocktemplate == null);
+    try std.testing.expectEqualStrings("t0", omitted.id.string);
+
+    const null_arg = decode_request(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"getblocktemplate\",\"params\":[null],\"id\":null}",
+        &scratch,
+    ).request;
+    try std.testing.expect(null_arg.call.getblocktemplate == null);
+    try std.testing.expect(null_arg.id == .null_id);
+
+    const info_v1 = decode_request(
+        "{\"method\":\"getmininginfo\",\"params\":[],\"id\":42}",
+        &scratch,
+    ).request;
+    try std.testing.expectEqual(Method.getmininginfo, std.meta.activeTag(info_v1.call));
+    try std.testing.expectEqual(@as(i64, 42), info_v1.id.integer);
+
+    // 3) Negative request rejections preserve IDs and fail closed.
+    const invalid_reqs = [_]struct { body: []const u8, kind: FailureKind }{
+        .{
+            .body = "{\"jsonrpc\":\"2.0\",\"method\":\"getblocktemplate\"," ++
+                "\"params\":[123],\"id\":1}",
+            .kind = .invalid_params,
+        },
+        .{
+            .body = "{\"jsonrpc\":\"2.0\",\"method\":\"getblocktemplate\"," ++
+                "\"params\":[\"a\"],\"id\":2}",
+            .kind = .invalid_params,
+        },
+        .{
+            .body = "{\"jsonrpc\":\"2.0\",\"method\":\"getblocktemplate\"," ++
+                "\"params\":[{},{}],\"id\":3}",
+            .kind = .invalid_params,
+        },
+        .{
+            .body = "{\"jsonrpc\":\"2.0\",\"method\":\"getblocktemplate\",\"params\":{},\"id\":4}",
+            .kind = .named_params_unsupported,
+        },
+        .{
+            .body = "{\"jsonrpc\":\"2.0\",\"method\":\"getmininginfo\",\"params\":[1],\"id\":5}",
+            .kind = .invalid_params,
+        },
+        .{
+            .body = "{\"jsonrpc\":\"2.0\",\"method\":\"getmininginfo\",\"params\":{},\"id\":6}",
+            .kind = .named_params_unsupported,
+        },
+    };
+    for (invalid_reqs) |case| {
+        const out = decode_request(case.body, &scratch);
+        try std.testing.expectEqual(case.kind, out.failure.kind);
+    }
+
+    // Oversized getblocktemplate param (> max_template_request_bytes) fails closed.
+    var big_req: [max_template_request_bytes + 128]u8 = undefined;
+    var bw: json.Writer = .{ .bytes = &big_req };
+    try bw.put_raw("{\"jsonrpc\":\"2.0\",\"method\":\"getblocktemplate\",\"params\":[{\"a\":\"");
+    for (0..max_template_request_bytes) |_| try bw.put_byte('x');
+    try bw.put_raw("\"}],\"id\":9}");
+    const big_res = decode_request(bw.written(), &scratch);
+    try std.testing.expectEqual(FailureKind.params_too_large, big_res.failure.kind);
+
+    // encode_request rejects non-object or malformed raw getblocktemplate params.
+    try std.testing.expectError(
+        error.MalformedJson,
+        encode_request(&req_buf, .v2, .{ .integer = 1 }, .{ .getblocktemplate = "[1]" }),
+    );
+    try std.testing.expectError(
+        error.MalformedJson,
+        encode_request(&req_buf, .v2, .{ .integer = 1 }, .{ .getblocktemplate = "{bad" }),
+    );
+
+    // 4) HTTP reply roundtrips for block_template and mining_info reject untrusted payloads.
+    const http_tpl = try encode_http_reply(
+        &rep_buf,
+        .v2,
+        .{ .string = "tpl" },
+        .{ .block_template = "{\"version\":4,\"height\":1}" },
+        false,
+    );
+    const tpl_off = std.mem.indexOf(u8, http_tpl, "\r\n\r\n").? + 4;
+    try expect_valid_json(http_tpl[tpl_off..]);
+    try std.testing.expectError(
+        error.MalformedJson,
+        encode_http_reply(
+            &rep_buf,
+            .v2,
+            .{ .integer = 1 },
+            .{ .block_template = "{},\"evil\":1" },
+            false,
+        ),
+    );
+    try std.testing.expectError(
+        error.MalformedJson,
+        encode_http_reply(
+            &rep_buf,
+            .v2,
+            .{ .integer = 1 },
+            .{ .mining_info = "123" },
+            false,
         ),
     );
 }

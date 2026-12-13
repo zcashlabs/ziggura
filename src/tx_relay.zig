@@ -8,22 +8,24 @@
 //!   (`*const` pointers in `Context`): inbound `"tx"` frames are decoded, checked for coinbase
 //!   prohibition, matched against pending `MSG_TX` / `MSG_WTX` requests, and emitted as an
 //!   untrusted `CandidateTx` event for the caller's separate validation and admission service.
-//! - Full ZIP 239 separation between `v1..v4` (`MSG_TX`, 32-byte `txid`) and `v5+` (`MSG_WTX`,
+//! - Full ZIP 239 separation between `v1..v4` (`MSG_TX`, 32-byte `txid`) and `v5..v7` (`MSG_WTX`,
 //!   64-byte `txid || auth_digest`): rejects mismatched `auth_digest` (witness malleation),
-//!   version/type mismatches, unexpected hashes, pre-ZIP-239 `MSG_WTX`, and pre-NU5 v5 relay.
+//!   version/type mismatches, unexpected hashes, pre-ZIP-239 `MSG_WTX`, pre-NU5 v5+ relay, and
+//!   pre-NU8 v7 relay when `allow_v7_relay == false`.
 //! - Inbound inventory payloads (`inv`, `getdata`, `notfound`) are fully validated in O(1) space
 //!   via `wire.validate_inventory` before mutating peer state, then streamed with bounded queue
 //!   backpressure (`max_pending_requests`, `max_serve_items`, `max_announce_queue`).
 //!
 //! Provenance and licensing of protocol rules and constants:
 //! - Legacy P2P message framing (`inv`, `getdata`, `notfound`, `tx`, `mempool`), BIP 35 mempool,
-//!   and ZIP 239 `MSG_WTX` (type 5, protocol version 170,014): Zcash Protocol Specification &
-//!   ZIP 239 (Electric Coin Company, CC-BY-SA-4.0 / Zcash ZIPs MIT).
+//!   ZIP 239 `MSG_WTX` (type 5, protocol version 170,014), and ZIP 248/273/280 NU8 v7 digests:
+//!   Zcash Protocol Specification & Zcash ZIPs (Electric Coin Company, CC-BY-SA-4.0 / MIT).
 //! - Per-peer request timeout (`20s`), consolidated trailing `notfound` after `tx` batches, empty
 //!   `inv` reply to empty `mempool`, and tx-inventory batch caps: stock Zakura / Zebra P2P
 //!   behavior (`zakura-network/src/{constants.rs,peer/connection.rs}`, MIT OR Apache-2.0).
 //! - Local wire, pool, and lookup integration: `src/wire.zig`, `src/peer.zig`, `src/txpool.zig`,
-//!   `src/tx_lookup.zig`, `src/catalog.zig`, `src/transaction.zig`, `src/digest.zig`.
+//!   `src/tx_lookup.zig`, `src/catalog.zig`, `src/transaction.zig`, `src/digest.zig`,
+//!   `src/v7_bridge.zig`, `src/tx_relay_v7.zig`.
 const std = @import("std");
 const assert = std.debug.assert;
 const c = @import("codec.zig");
@@ -34,6 +36,8 @@ const peer = @import("peer.zig");
 const txpool = @import("txpool.zig");
 const tx_lookup = @import("tx_lookup.zig");
 const catalog = @import("catalog.zig");
+const bridge = @import("v7_bridge.zig");
+const v7_relay = @import("tx_relay_v7.zig");
 
 /// Explicit fail-closed error set for per-peer transaction relay handling.
 pub const Error = wire.Error || tx_lookup.Error || error{
@@ -143,8 +147,23 @@ pub const TxId = union(enum) {
         return .{ .witnessed = .{ .txid = ids.txid, .auth_digest = ids.auth } };
     }
 
+    pub fn from_ledger_tx(t: *const bridge.LedgerTx) TxId {
+        const ver = t.version();
+        const ids = t.ids();
+        assert(ver >= 1 and ver <= 7);
+        assert(t.raw_bytes().len > 0);
+        if (ver <= 4) return .{ .legacy = ids.txid };
+        return .{ .witnessed = .{ .txid = ids.txid, .auth_digest = ids.auth } };
+    }
+
+    pub fn from_v7(t: *const bridge.V7Tx) TxId {
+        assert(t.view.version == 7);
+        assert(t.view.raw.len > 0);
+        return .{ .witnessed = .{ .txid = t.tx_ids.txid, .auth_digest = t.tx_ids.auth } };
+    }
+
     pub fn from_pool_entry(entry: *const txpool.EntryView) TxId {
-        assert(entry.version >= 1 and entry.version <= 6);
+        assert(entry.version >= 1 and entry.version <= 7);
         assert(entry.raw.len > 0);
         if (entry.version <= 4) return .{ .legacy = entry.ids.txid };
         return .{ .witnessed = .{ .txid = entry.ids.txid, .auth_digest = entry.ids.auth } };
@@ -156,6 +175,8 @@ pub const Config = struct {
     limits: wire.Limits = .{},
     /// True once NU5+ is active (ZIP 239: before NU5, MUST NOT advertise/fetch/serve v5+ txs).
     allow_v5_relay: bool = true,
+    /// True once NU8+ v7 relay is permitted (requires `wtx_enabled()` as well).
+    allow_v7_relay: bool = true,
     /// Mirrors the remote peer's BIP 37 `version.relay` flag (false suppresses outbound `inv`).
     peer_relay: bool = true,
     /// Fail-closed default: reject unsolicited `"tx"` messages unless explicitly enabled.
@@ -322,6 +343,20 @@ pub const Peer = struct {
         self.config.limits.assert_valid();
         assert(self.config.request_timeout_ms > 0);
         return self.config.limits.allow_wtx and self.config.allow_v5_relay;
+    }
+
+    pub fn v7_enabled(self: *const Peer) bool {
+        self.config.limits.assert_valid();
+        assert(self.config.request_timeout_ms > 0);
+        return self.wtx_enabled() and self.config.allow_v7_relay;
+    }
+
+    fn version_relay_allowed(self: *const Peer, version: u32) bool {
+        const wtx = self.wtx_enabled();
+        const v7_ok = self.v7_enabled();
+        assert(!v7_ok or wtx);
+        assert(self.pending_count <= max_pending_requests);
+        return v7_relay.version_allowed(version, wtx, v7_ok);
     }
 
     pub fn has_pending_outbound(self: *const Peer) bool {
@@ -619,14 +654,17 @@ pub const Peer = struct {
         if (payload.len == 0 or payload.len > self.config.limits.payload_bytes_max) {
             return error.InvalidTransaction;
         }
-        const decoded = tx.Tx.decode(payload) catch return error.InvalidTransaction;
-        if (decoded.is_coinbase()) return error.CoinbaseTransaction;
-        if (decoded.version >= 5 and !self.wtx_enabled()) return error.UnsupportedTxVersion;
+        const decoded = v7_relay.decode_tx(payload) catch return error.InvalidTransaction;
+        if (decoded.is_coinbase) return error.CoinbaseTransaction;
+        if (!self.version_relay_allowed(decoded.version)) return error.UnsupportedTxVersion;
 
-        const ids = digest.ids(&decoded);
-        const actual_id = TxId.from_decoded(&decoded, ids);
-        assert(decoded.raw.len == payload.len);
-        assert(!decoded.is_coinbase());
+        const ids = decoded.ids;
+        const actual_id: TxId = if (decoded.version <= 4)
+            .{ .legacy = ids.txid }
+        else
+            .{ .witnessed = .{ .txid = ids.txid, .auth_digest = ids.auth } };
+        assert(decoded.version >= 1 and decoded.version <= 7);
+        assert(!decoded.is_coinbase);
 
         if (self.remove_pending_exact(actual_id)) {
             self.remember_known(actual_id);
@@ -720,13 +758,12 @@ pub const Peer = struct {
         out_items: *[max_inv_send]wire.InventoryItem,
     ) u32 {
         var written: u32 = 0;
-        const allow_v5 = self.wtx_enabled();
         if (pool.count <= max_inv_send) {
             var ordered: [max_inv_send]c.Hash = undefined;
             const hashes = pool.ordered_txids(ordered[0..pool.count]) catch unreachable;
             for (hashes) |txid| {
                 const entry = pool.get(txid).?;
-                if (entry.version >= 5 and !allow_v5) continue;
+                if (!self.version_relay_allowed(entry.version)) continue;
                 const id = TxId.from_pool_entry(&entry);
                 self.remember_known(id);
                 out_items[written] = id.to_inventory();
@@ -739,7 +776,7 @@ pub const Peer = struct {
         // Pool exceeds single-message cap: deterministically take up to `max_inv_send` live slots.
         for (pool.slots) |slot| {
             if (!slot.active) continue;
-            if (slot.version >= 5 and !allow_v5) continue;
+            if (!self.version_relay_allowed(slot.version)) continue;
             const id: TxId = if (slot.version <= 4)
                 .{ .legacy = slot.ids.txid }
             else
@@ -787,7 +824,9 @@ pub const Peer = struct {
             .witnessed => |w| {
                 if (!self.wtx_enabled()) return null;
                 if (ctx.pool.get_by_wtxid(.{ .txid = w.txid, .auth = w.auth_digest })) |entry| {
-                    if (entry.version >= 5) return entry.raw;
+                    if (entry.version >= 5 and self.version_relay_allowed(entry.version)) {
+                        return entry.raw;
+                    }
                     return null;
                 }
                 if (ctx.tx_index) |tidx| {
@@ -795,22 +834,35 @@ pub const Peer = struct {
                         const raw = (try tidx.lookup_wtx_raw(cat, w.txid, w.auth_digest)) orelse {
                             return null;
                         };
-                        const version = read_tx_version(raw.bytes) orelse return null;
-                        return if (version >= 5) raw.bytes else null;
+                        const version = v7_relay.read_tx_version(raw.bytes) orelse return null;
+                        if (version >= 5 and self.version_relay_allowed(version)) {
+                            return raw.bytes;
+                        }
+                        return null;
                     }
                 }
                 return null;
             },
             .legacy => |txid| {
                 if (ctx.pool.get(txid)) |entry| {
-                    if (entry.version <= 4 or self.config.serve_v5_on_msg_tx) return entry.raw;
+                    if (entry.version <= 4) return entry.raw;
+                    if (self.config.serve_v5_on_msg_tx and
+                        self.version_relay_allowed(entry.version))
+                    {
+                        return entry.raw;
+                    }
                     return null;
                 }
                 if (ctx.tx_index) |tidx| {
                     if (ctx.cat) |cat| {
                         const raw = (try tidx.lookup_raw(cat, txid)) orelse return null;
-                        const version = read_tx_version(raw.bytes) orelse return null;
-                        if (version <= 4 or self.config.serve_v5_on_msg_tx) return raw.bytes;
+                        const version = v7_relay.read_tx_version(raw.bytes) orelse return null;
+                        if (version <= 4) return raw.bytes;
+                        if (self.config.serve_v5_on_msg_tx and
+                            self.version_relay_allowed(version))
+                        {
+                            return raw.bytes;
+                        }
                         return null;
                     }
                 }
@@ -916,15 +968,6 @@ pub const Peer = struct {
         return false;
     }
 };
-
-fn read_tx_version(raw: []const u8) ?u32 {
-    if (raw.len < 4) return null;
-    const encoded = std.mem.readInt(u32, raw[0..4], .little);
-    const version = encoded & 0x7fff_ffff;
-    assert(version <= 0x7fff_ffff);
-    assert(raw.len >= 4);
-    return version;
-}
 
 // ============================================================================
 // Tests (real mainnet nu7.zref exchange, ZIP 239, catalog serving, timeouts, seeded misbehavior)
@@ -1492,4 +1535,8 @@ test "announcements, backpressure, coinbase/unsolicited rejection, and seeded mi
     try std.testing.expect(victim.stats.backpressure_drops > 0);
     try std.testing.expect(victim.stats.truncated_serve_items > 0);
     try std.testing.expect(victim.stats.hash_mismatches + victim.stats.unsolicited_rejected > 0);
+}
+
+test {
+    _ = @import("tx_relay_v7_test.zig");
 }

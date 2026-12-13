@@ -20,10 +20,12 @@ const json = @import("rpc_wire_json.zig");
 const v7_enc = @import("rpc_query_v7_encode.zig");
 
 pub const max_reply_bytes: u32 = 2 * c.max_block + 65_536;
+pub const max_server_json_bytes: u32 = max_reply_bytes - 128;
 pub const max_http_response_bytes: u32 = http.response_header_reserve + max_reply_bytes;
 
 comptime {
     assert(max_reply_bytes >= 2 * c.max_block);
+    assert(max_server_json_bytes >= 2 * c.max_block);
     assert(max_http_response_bytes <= std.math.maxInt(u32) / 2);
 }
 
@@ -332,7 +334,29 @@ pub const Reply = union(enum) {
     send_raw_transaction: c.Hash,
     submit_block: SubmitBlockReply,
     generate: []const c.Hash,
+    /// Server-produced canonical JSON object from `rpc_template.encode` ONLY.
+    /// Strictly validated as a single bounded RFC 8259 object before encoding; never pass
+    /// untrusted input directly.
+    block_template: []const u8,
+    /// Server-produced canonical JSON object from `rpc_template.info` ONLY.
+    /// Strictly validated as a single bounded RFC 8259 object before encoding; never pass
+    /// untrusted input directly.
+    mining_info: []const u8,
 };
+
+/// Validates that `raw` is a single bounded, canonical server-produced RFC 8259 JSON object
+/// with no leading/trailing whitespace, no trailing tokens, and bounded nesting/item count.
+pub fn validate_server_json_object(raw: []const u8) json.Error!void {
+    if (raw.len < 2) return error.MalformedJson;
+    if (raw.len > max_server_json_bytes) return error.LimitExceeded;
+    if (raw[0] != '{' or raw[raw.len - 1] != '}') return error.MalformedJson;
+    var sc = try json.Scanner.init(raw);
+    const span = try sc.scan_value_bounded(json.max_scan_items);
+    try sc.expect_eof();
+    if (span.kind != .object or span.raw.len != raw.len) return error.MalformedJson;
+    assert(sc.pos == raw.len);
+    assert(span.raw[0] == '{');
+}
 
 pub fn encode_reply(
     out: []u8,
@@ -480,9 +504,18 @@ fn write_reply_value(w: *json.Writer, reply: Reply) Error!void {
             .rejected => |reason| try w.put_string(reason),
         },
         .generate => |hashes| try write_hash_array(w, hashes),
+        .block_template, .mining_info => |raw_obj| try write_validated_server_object(w, raw_obj),
     }
     assert(w.pos > before);
     assert(w.pos <= w.bytes.len);
+}
+
+fn write_validated_server_object(w: *json.Writer, raw: []const u8) Error!void {
+    try validate_server_json_object(raw);
+    const before = w.pos;
+    try w.put_raw(raw);
+    assert(w.pos == before + raw.len);
+    assert(w.bytes[before] == '{');
 }
 
 fn write_hash_array(w: *json.Writer, hashes: []const c.Hash) Error!void {
@@ -1113,5 +1146,53 @@ test "ParsedBlockInfo verbosity 1 and 2 stream real modern v6/v7 and shielded bl
                 try std.testing.expect(std.mem.indexOf(u8, rep, item.expect_sub) != null);
             }
         }
+    }
+}
+
+test "block_template and mining_info replies validate server JSON and reject untrusted input" {
+    var buf: [512]u8 = undefined;
+    const sample_info = "{\"blocks\":1,\"chain\":\"regtest\",\"pooledtx\":0}";
+    const sample_tpl = "{\"version\":4,\"height\":2,\"transactions\":[]}";
+
+    const r_info = try encode_reply(&buf, .v2, .{ .integer = 7 }, .{ .mining_info = sample_info });
+    try std.testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"result\":{\"blocks\":1,\"chain\":\"regtest\"," ++
+            "\"pooledtx\":0},\"id\":7}",
+        r_info,
+    );
+    const r_tpl = try encode_reply(
+        &buf,
+        .v1,
+        .{ .string = "gbt-1" },
+        .{ .block_template = sample_tpl },
+    );
+    try std.testing.expectEqualStrings(
+        "{\"result\":{\"version\":4,\"height\":2,\"transactions\":[]}," ++
+            "\"error\":null,\"id\":\"gbt-1\"}",
+        r_tpl,
+    );
+
+    const untrusted_cases = [_][]const u8{
+        "",
+        "{",
+        "[]",
+        "123",
+        "\"raw\"",
+        "null",
+        " {\"a\":1}",
+        "{\"a\":1} ",
+        "{\"a\":1},\"injected\":true",
+        "{\"a\":1}{\"b\":2}",
+        "{\"bad\":01}",
+        "{\"a\":{\"b\":{\"c\":{\"d\":{\"e\":{\"f\":{\"g\":{\"h\":{\"i\":1}}}}}}}}}",
+    };
+    for (untrusted_cases) |bad| {
+        try std.testing.expect(std.meta.isError(validate_server_json_object(bad)));
+        try std.testing.expect(std.meta.isError(
+            encode_reply(&buf, .v2, .{ .integer = 1 }, .{ .block_template = bad }),
+        ));
+        try std.testing.expect(std.meta.isError(
+            encode_reply(&buf, .v2, .{ .integer = 1 }, .{ .mining_info = bad }),
+        ));
     }
 }

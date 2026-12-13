@@ -8,6 +8,7 @@ test {
     _ = @import("quic_lab.zig");
     _ = @import("state_digest.zig");
     _ = @import("property.zig");
+    _ = @import("v7_admission.zig");
     _ = @import("nu8_funding.zig");
     _ = @import("tx_lookup.zig");
     _ = @import("modern_regtest.zig");

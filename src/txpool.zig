@@ -1,21 +1,23 @@
-//! Bounded, deterministic, dependency-aware mempool for coordinator-verified transactions.
+//! Bounded, deterministic, dependency-aware mempool for coordinator-verified v1..v7 transactions.
 //!
 //! All memory is allocated once at startup via `Memory(limits)`. The pool tracks effecting
 //! transaction IDs (`txid`), authorizing commitments (`auth`, forming ZIP 239 `WtxId`),
-//! serialized transaction bodies, transparent input conflicts, per-pool shielded nullifier
-//! conflicts (`sapling`, `orchard`, `ironwood`), unconfirmed transparent parent-child
-//! dependencies, and ZIP 203 expiry heights.
+//! serialized transaction bodies, legacy (namespace 0) and ZIP 273 PQ (namespace 9) transparent
+//! input conflicts, per-pool shielded nullifier conflicts (`sapling`, `orchard`, `ironwood`),
+//! unconfirmed transparent parent-child dependencies (legacy and PQ), and ZIP 203 expiry heights.
 //!
 //! No consensus authorization, script/proof verification, fee policy, or networking lives
 //! here: the caller validates transactions and fee policy prior to admission.
 //!
 //! Provenance and licensing of protocol constants and formats:
-//! - Transaction encodings, ZIP 203 expiry threshold (`500_000_000`), ZIP 225/244/229
-//!   digests and nullifier offsets, and ZIP 239 `WtxId` pairing: Zcash Protocol
-//!   Specification (Electric Coin Company, CC-BY-SA-4.0 / Zcash ZIPs MIT).
-//! - Key namespacing (`index.Key`, `index.Pool`) and `transaction.Tx` / `digest.Ids`
-//!   integration: local repository modules `src/index.zig`, `src/transaction.zig`,
-//!   `src/digest.zig`, and `src/pools.zig`.
+//! - Transaction encodings, ZIP 203 expiry threshold (`500_000_000`), ZIP 225/244/229/248
+//!   digests and nullifier offsets, ZIP 273 shared legacy+PQ transparent outpoint numbering and
+//!   namespace-9 isolation, and ZIP 239 `WtxId` pairing: Zcash Protocol Specification
+//!   (Electric Coin Company, CC-BY-SA-4.0 / Zcash ZIPs MIT).
+//! - Key namespacing (`index.Key`, `index.Pool`) and `transaction.Tx` / `digest.Ids` /
+//!   `v7_bridge.V7Tx` / `v7_block_tx.BlockTx` integration: local repository modules
+//!   `src/index.zig`, `src/transaction.zig`, `src/digest.zig`, `src/v7_bridge.zig`,
+//!   `src/v7_block_tx.zig`, and `src/txpool_v7.zig`.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -24,11 +26,17 @@ const tx = @import("transaction.zig");
 const digest = @import("digest.zig");
 const idx = @import("index.zig");
 const block = @import("block.zig");
+const block_tx = @import("v7_block_tx.zig");
+const bridge = @import("v7_bridge.zig");
+const v7_ops = @import("txpool_v7.zig");
 
 pub const Hash = c.Hash;
 pub const Ids = digest.Ids;
 pub const Key = idx.Key;
 pub const PoolKind = idx.Pool;
+pub const pq_utxo_namespace: u8 = v7_ops.pq_utxo_namespace;
+pub const pq_outpoint = v7_ops.pq_outpoint;
+pub const count_v7_conflicts = v7_ops.count_v7_conflicts;
 
 /// ZIP 203 upper bound: non-zero expiry heights must be strictly below 500,000,000.
 pub const expiry_threshold: u32 = 500_000_000;
@@ -128,6 +136,8 @@ const Slot = struct {
     ids: Ids = .{ .txid = c.zero, .auth = c.zero },
     version: u32 = 0,
     expiry: u32 = 0,
+    legacy_output_count: u32 = 0,
+    pq_output_count: u32 = 0,
     output_count: u32 = 0,
     fee: u64 = 0,
     added_height: u32 = 0,
@@ -326,14 +336,27 @@ pub const Pool = struct {
         return self.slots[owner].ids.txid;
     }
 
-    /// Returns true if `prev` is created by an unconfirmed pooled tx and not yet spent.
+    /// Returns true if `prev` is an unspent legacy output created by a pooled transaction.
     pub fn has_unspent_output(self: *const Pool, prev: tx.OutPoint) bool {
         const slot_idx = self.txid_lookup(&prev.hash) orelse return false;
         const slot = &self.slots[slot_idx];
         assert(slot.active);
-        if (prev.index >= slot.output_count) return false;
+        if (prev.index >= slot.legacy_output_count) return false;
         const key = idx.outpoint(prev.hash, prev.index);
         assert(key[0] == 0);
+        return self.conflict_lookup(&key) == null;
+    }
+
+    /// Returns true if `prev` is an unspent ZIP 273 PQ output created by a pooled v7 tx.
+    pub fn has_unspent_pq_output(self: *const Pool, prev: tx.OutPoint) bool {
+        const slot_idx = self.txid_lookup(&prev.hash) orelse return false;
+        const slot = &self.slots[slot_idx];
+        assert(slot.active);
+        if (prev.index < slot.legacy_output_count or prev.index >= slot.output_count) {
+            return false;
+        }
+        const key = v7_ops.pq_outpoint(prev.hash, prev.index);
+        assert(key[0] == pq_utxo_namespace);
         return self.conflict_lookup(&key) == null;
     }
 
@@ -391,7 +414,7 @@ pub const Pool = struct {
         return out[0..written];
     }
 
-    /// Decodes `bytes` and inserts the transaction via `insert`.
+    /// Decodes `bytes` (v1..v6 or NU8 v7) and inserts the transaction via `insert` / `insert_v7`.
     pub fn insert_bytes(
         self: *Pool,
         bytes: []const u8,
@@ -400,13 +423,18 @@ pub const Pool = struct {
     ) Error!Ids {
         if (bytes.len == 0) return error.EmptyTx;
         if (bytes.len > self.max_tx_bytes) return error.TxTooLarge;
+        if (v7_ops.is_v7_bytes(bytes)) {
+            const decoded = v7_ops.decode_v7_tx(bytes) catch |err| return map_v7_error(err);
+            assert(decoded.view.raw.len == bytes.len);
+            return self.insert_v7(&decoded, meta, next_height);
+        }
         const decoded = try tx.Tx.decode(bytes);
         assert(decoded.raw.len == bytes.len);
         assert(decoded.raw.len <= self.max_tx_bytes);
         return self.insert(&decoded, meta, next_height);
     }
 
-    /// Admits a coordinator-verified transaction into the pool atomically.
+    /// Admits a coordinator-verified v1..v6 transaction into the pool atomically.
     /// Rejects conflicts, duplicates, invalid expiry, and capacity overflow without mutation.
     pub fn insert(
         self: *Pool,
@@ -421,6 +449,8 @@ pub const Pool = struct {
             .ids = ids,
             .version = t.version,
             .expiry = t.expiry,
+            .legacy_output_count = t.output_count,
+            .pq_output_count = 0,
             .output_count = t.output_count,
             .fee = meta.fee,
             .added_height = meta.added_height,
@@ -431,13 +461,56 @@ pub const Pool = struct {
 
         try self.attach_inputs_and_parents(slot_idx, t, &ids.txid);
         try self.attach_shielded_nullifiers(slot_idx, t);
+        self.commit_slot(slot_idx, t.raw);
 
-        // All fallible checks passed; compact if needed and commit infallibly.
-        const body_len: u32 = @intCast(t.raw.len);
+        assert(self.live_bytes <= self.body_tail);
+        assert(self.count + self.slot_free_len == self.slots.len);
+        return ids;
+    }
+
+    /// Admits a coordinator-verified NU8 v7 transaction into the pool atomically.
+    /// Rejects conflicts, duplicates, invalid expiry, and capacity overflow without mutation.
+    pub fn insert_v7(
+        self: *Pool,
+        t: *const bridge.V7Tx,
+        meta: Meta,
+        next_height: u32,
+    ) Error!Ids {
+        const ids = try self.precheck_insert_v7(t, next_height);
+        const tr = &t.view.transparent;
+        const total_out = v7_ops.total_output_count(t).?;
+        const slot_idx = self.alloc_slot();
+        self.slots[slot_idx] = .{
+            .active = false,
+            .ids = ids,
+            .version = t.view.version,
+            .expiry = t.view.expiry,
+            .legacy_output_count = tr.output_count,
+            .pq_output_count = tr.pq_output_count,
+            .output_count = total_out,
+            .fee = meta.fee,
+            .added_height = meta.added_height,
+            .added_time = meta.added_time,
+            .sequence = self.next_sequence,
+        };
+        errdefer self.rollback_slot(slot_idx);
+
+        try self.attach_v7_inputs(slot_idx, t, &ids.txid);
+        try self.attach_shielded_nullifiers(slot_idx, &t.standard);
+        self.commit_slot(slot_idx, t.view.raw);
+
+        assert(self.live_bytes <= self.body_tail);
+        assert(self.count + self.slot_free_len == self.slots.len);
+        return ids;
+    }
+
+    fn commit_slot(self: *Pool, slot_idx: u32, raw: []const u8) void {
+        assert(!self.slots[slot_idx].active);
+        const body_len: u32 = @intCast(raw.len);
         if (body_len > self.body_bytes.len - self.body_tail) self.compact_bodies();
         assert(body_len <= self.body_bytes.len - self.body_tail);
         const offset = self.body_tail;
-        @memcpy(self.body_bytes[offset..][0..body_len], t.raw);
+        @memcpy(self.body_bytes[offset..][0..body_len], raw);
         self.slots[slot_idx].body_offset = offset;
         self.slots[slot_idx].body_len = body_len;
         self.slots[slot_idx].active = true;
@@ -446,10 +519,6 @@ pub const Pool = struct {
         self.txid_insert(slot_idx);
         self.count += 1;
         self.next_sequence += 1;
-
-        assert(self.live_bytes <= self.body_tail);
-        assert(self.count + self.slot_free_len == self.slots.len);
-        return ids;
     }
 
     /// Removes `txid` and all unconfirmed transitive descendants from the pool.
@@ -515,24 +584,24 @@ pub const Pool = struct {
         };
     }
 
-    /// Applies a confirmed block at `block_height`: confirms matching txids (preserving
-    /// children), evicts conflicting txs + descendants, and expires txs for `block_height + 1`.
+    /// Applies a confirmed block (v1..v6 and/or NU8 v7) at `block_height`: confirms matching
+    /// txids (preserving children), evicts conflicting txs + descendants, and expires txs for
+    /// `block_height + 1`. Validates every tx before mutating any pool state.
     pub fn confirm_block(
         self: *Pool,
         block_height: u32,
         parsed: *const block.Parsed,
     ) Error!ConfirmReport {
-        // Validate the entire transaction list before mutating any pool state.
-        var check_r = try c.Reader.init(parsed.transactions);
-        for (0..parsed.count) |_| _ = try tx.Tx.read(&check_r);
-        if (check_r.left() != 0) return error.TrailingData;
+        v7_ops.validate_block_txs(parsed.transactions, parsed.count) catch |err| {
+            return map_v7_error(err);
+        };
 
         var report: ConfirmReport = .{};
         var r1 = c.Reader.init(parsed.transactions) catch unreachable;
         for (0..parsed.count) |_| {
-            const t = tx.Tx.read(&r1) catch unreachable;
-            if (!t.is_coinbase()) {
-                const id = digest.ids(&t).txid;
+            const btx = block_tx.BlockTx.read(&r1) catch unreachable;
+            if (!v7_ops.is_block_tx_coinbase(&btx)) {
+                const id = btx.ids().txid;
                 if (self.txid_lookup(&id)) |slot_idx| {
                     self.remove_slot_now(slot_idx);
                     report.confirmed += 1;
@@ -545,8 +614,8 @@ pub const Pool = struct {
         var q_tail: u32 = 0;
         var r2 = c.Reader.init(parsed.transactions) catch unreachable;
         for (0..parsed.count) |_| {
-            const t = tx.Tx.read(&r2) catch unreachable;
-            self.collect_tx_conflicts(&t, &q_tail);
+            const btx = block_tx.BlockTx.read(&r2) catch unreachable;
+            self.collect_block_tx_conflicts(&btx, &q_tail);
         }
         assert(r2.left() == 0);
         self.finish_confirm_report(block_height, q_tail, &report);
@@ -599,6 +668,7 @@ pub const Pool = struct {
             conflicts_sum += slot.conflict_count;
             parents_sum += slot.parent_count;
             children_sum += slot.child_count;
+            assert(slot.legacy_output_count + slot.pq_output_count == slot.output_count);
             assert(slot.body_offset + slot.body_len <= self.body_tail);
             assert(self.txid_lookup(&slot.ids.txid).? == slot_idx);
             self.check_slot_links(slot_idx);
@@ -657,6 +727,38 @@ pub const Pool = struct {
         if (self.next_sequence == std.math.maxInt(u64)) return error.SequenceExhausted;
 
         const ids = digest.ids(t);
+        try self.check_insert_capacity(ids, @intCast(t.raw.len), count_legacy_conflicts(t));
+        assert(self.slot_free_len > 0);
+        assert(t.raw.len <= self.body_bytes.len - self.live_bytes);
+        return ids;
+    }
+
+    pub fn precheck_insert_v7(
+        self: *const Pool,
+        t: *const bridge.V7Tx,
+        next_height: u32,
+    ) Error!Ids {
+        if (t.view.raw.len == 0) return error.EmptyTx;
+        if (t.view.raw.len > self.max_tx_bytes) return error.TxTooLarge;
+        if (t.is_coinbase()) return error.Coinbase;
+        if (t.view.expiry >= expiry_threshold) return error.InvalidExpiry;
+        if (is_expired(t.view.expiry, next_height)) return error.Expired;
+        if (self.next_sequence == std.math.maxInt(u64)) return error.SequenceExhausted;
+        if (v7_ops.total_output_count(t) == null) return error.InvalidParentOutput;
+
+        const ids = t.tx_ids;
+        try self.check_insert_capacity(ids, @intCast(t.view.raw.len), count_v7_conflicts(t));
+        assert(self.slot_free_len > 0);
+        assert(t.view.raw.len <= self.body_bytes.len - self.live_bytes);
+        return ids;
+    }
+
+    fn check_insert_capacity(
+        self: *const Pool,
+        ids: Ids,
+        raw_len: u32,
+        needed_conflicts: u32,
+    ) Error!void {
         if (self.txid_lookup(&ids.txid)) |existing| {
             if (std.mem.eql(u8, &self.slots[existing].ids.auth, &ids.auth)) {
                 return error.AlreadyPresent;
@@ -664,12 +766,10 @@ pub const Pool = struct {
             return error.DifferentAuth;
         }
         if (self.count == self.slots.len) return error.TxCapacity;
-        if (t.raw.len > self.body_bytes.len - self.live_bytes) return error.ByteCapacity;
-        const needed = count_tx_conflicts(t);
-        if (needed > self.conflict_free_len) return error.ConflictCapacity;
-        assert(self.slot_free_len > 0);
-        assert(needed <= self.conflict_nodes.len - self.conflict_count);
-        return ids;
+        if (raw_len > self.body_bytes.len - self.live_bytes) return error.ByteCapacity;
+        if (needed_conflicts > self.conflict_free_len) return error.ConflictCapacity;
+        assert(self.count < self.slots.len);
+        assert(needed_conflicts <= self.conflict_nodes.len - self.conflict_count);
     }
 
     fn attach_inputs_and_parents(
@@ -688,13 +788,58 @@ pub const Pool = struct {
             try self.attach_conflict_key(slot_idx, key, error.InputConflict);
             if (self.txid_lookup(&input.prev.hash)) |parent_slot| {
                 assert(parent_slot != slot_idx);
-                if (input.prev.index >= self.slots[parent_slot].output_count) {
+                if (input.prev.index >= self.slots[parent_slot].legacy_output_count) {
                     return error.InvalidParentOutput;
                 }
                 try self.attach_parent_edge(parent_slot, slot_idx);
             }
         }
         assert(reader.left() == 0);
+    }
+
+    fn attach_v7_inputs(
+        self: *Pool,
+        slot_idx: u32,
+        t: *const bridge.V7Tx,
+        txid: *const Hash,
+    ) Error!void {
+        assert(!self.slots[slot_idx].active);
+        const tr = &t.view.transparent;
+        for (0..tr.input_count) |i| {
+            const prev = tr.legacy_input(@intCast(i)).prev;
+            if (prev.is_null()) return error.NullPrevout;
+            if (std.mem.eql(u8, &prev.hash, txid)) return error.SelfSpend;
+            const key = idx.outpoint(prev.hash, prev.index);
+            try self.attach_conflict_key(slot_idx, key, error.InputConflict);
+            if (self.txid_lookup(&prev.hash)) |parent_slot| {
+                assert(parent_slot != slot_idx);
+                if (prev.index >= self.slots[parent_slot].legacy_output_count) {
+                    return error.InvalidParentOutput;
+                }
+                try self.attach_parent_edge(parent_slot, slot_idx);
+            }
+        }
+        for (0..tr.pq_input_count) |i| {
+            const prev = tr.pq_input(@intCast(i)).prev;
+            if (prev.is_null()) return error.NullPrevout;
+            if (std.mem.eql(u8, &prev.hash, txid)) return error.SelfSpend;
+            const legacy_key = idx.outpoint(prev.hash, prev.index);
+            if (self.conflict_lookup(&legacy_key)) |existing| {
+                if (self.conflict_nodes[existing].owner == slot_idx) {
+                    return error.DuplicateConflict;
+                }
+            }
+            const pq_key = v7_ops.pq_outpoint(prev.hash, prev.index);
+            try self.attach_conflict_key(slot_idx, pq_key, error.InputConflict);
+            if (self.txid_lookup(&prev.hash)) |parent_slot| {
+                const parent = &self.slots[parent_slot];
+                if (prev.index < parent.legacy_output_count or prev.index >= parent.output_count) {
+                    return error.InvalidParentOutput;
+                }
+                try self.attach_parent_edge(parent_slot, slot_idx);
+            }
+        }
+        assert(self.slots[slot_idx].conflict_count == tr.input_count + tr.pq_input_count);
     }
 
     fn attach_shielded_nullifiers(self: *Pool, slot_idx: u32, t: *const tx.Tx) Error!void {
@@ -897,6 +1042,31 @@ pub const Pool = struct {
         return .{ .total = tail, .bytes = freed_bytes };
     }
 
+    fn collect_block_tx_conflicts(self: *Pool, btx: *const block_tx.BlockTx, q_tail: *u32) void {
+        assert(q_tail.* <= self.count);
+        switch (btx.*) {
+            .legacy => |*l| self.collect_tx_conflicts(l, q_tail),
+            .v7 => |*v| {
+                if (!v.view.is_coinbase()) {
+                    const tr = &v.view.transparent;
+                    for (0..tr.input_count) |i| {
+                        const prev = tr.legacy_input(@intCast(i)).prev;
+                        self.enqueue_conflict_key(idx.outpoint(prev.hash, prev.index), q_tail);
+                    }
+                    for (0..tr.pq_input_count) |i| {
+                        const prev = tr.pq_input(@intCast(i)).prev;
+                        self.enqueue_conflict_key(
+                            v7_ops.pq_outpoint(prev.hash, prev.index),
+                            q_tail,
+                        );
+                    }
+                }
+                self.collect_shielded_conflicts(&v.standard, q_tail);
+            },
+        }
+        assert(q_tail.* <= self.count);
+    }
+
     fn collect_tx_conflicts(self: *Pool, t: *const tx.Tx, q_tail: *u32) void {
         assert(q_tail.* <= self.count);
         if (!t.is_coinbase()) {
@@ -907,9 +1077,15 @@ pub const Pool = struct {
             }
             assert(reader.left() == 0);
         }
+        self.collect_shielded_conflicts(t, q_tail);
+    }
+
+    fn collect_shielded_conflicts(self: *Pool, t: *const tx.Tx, q_tail: *u32) void {
+        assert(q_tail.* <= self.count);
         const s = &t.sapling;
         const modern = t.version >= 5;
         const stride: u32 = if (modern) 96 else 384;
+        assert(s.spends.len == stride * s.spend_count);
         for (0..s.spend_count) |i| {
             const spend = s.spends[i * stride ..];
             const nf = if (modern) spend[32..64].* else spend[64..96].*;
@@ -1197,13 +1373,35 @@ fn hash_bytes(bytes: []const u8) u32 {
     return @truncate(full);
 }
 
-fn count_tx_conflicts(t: *const tx.Tx) u32 {
+pub fn count_legacy_conflicts(t: *const tx.Tx) u32 {
+    assert(t.version >= 1 and t.version <= 6);
     const sum: u64 = @as(u64, t.input_count) +
         @as(u64, t.sapling.spend_count) +
         @as(u64, t.orchard.count) +
         @as(u64, t.ironwood.count);
     assert(sum <= c.max_block / 41);
     return @intCast(sum);
+}
+
+fn map_v7_error(err: bridge.Error) Error {
+    comptime assert(@typeInfo(Error).error_set != null);
+    comptime assert(@typeInfo(bridge.Error).error_set != null);
+    return switch (err) {
+        error.Truncated => error.Truncated,
+        error.NonCanonical => error.NonCanonical,
+        error.Limit => error.Limit,
+        error.NoSpace => error.NoSpace,
+        error.Version => error.Version,
+        error.Group => error.Group,
+        error.Money => error.Money,
+        error.Flags => error.Flags,
+        error.TrailingData => error.TrailingData,
+        error.NullPrevout => error.NullPrevout,
+        error.DuplicatePrevout => error.DuplicateConflict,
+        error.Expiry => error.InvalidExpiry,
+        error.CoinbaseRule, error.CoinbaseField => error.Coinbase,
+        else => error.NonCanonical,
+    };
 }
 
 fn count_occupied(table: []const u32) u32 {
@@ -2172,4 +2370,8 @@ test "real Mainnet NU7 recording replay: admission, confirmation, and double-spe
     try testing.expectEqual(summary.admitted, summary.confirmed);
     try testing.expect(summary.saw_v4 and summary.saw_v5 and summary.saw_v6);
     try testing.expect(summary.saw_shielded_conflict_evict);
+}
+
+test {
+    _ = @import("txpool_v7_test.zig");
 }

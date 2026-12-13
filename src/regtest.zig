@@ -28,6 +28,8 @@ const modern = @import("regtest_modern.zig");
 
 pub const modern_candidate = modern.modern_candidate;
 pub const modern_candidate_with = modern.modern_candidate_with;
+pub const modern_template = modern.modern_template;
+pub const modern_template_with = modern.modern_template_with;
 
 pub const Error = c.Error || funding.Error || difficulty.Error || txpool.Error ||
     policy.Error || sigops.Error || rules.Error || modern_regtest.Error || error{
@@ -79,7 +81,7 @@ pub const Workspace = struct {
         assert(self.index_table[0] == none);
     }
 
-    fn index_insert(self: *Workspace, txid: *const c.Hash, pos: u32) void {
+    pub fn index_insert(self: *Workspace, txid: *const c.Hash, pos: u32) void {
         assert(pos < max_pool_txs);
         var slot = hash_txid(txid) & lookup_mask;
         for (0..lookup_buckets) |_| {
@@ -93,7 +95,7 @@ pub const Workspace = struct {
         unreachable;
     }
 
-    fn index_lookup(self: *const Workspace, txid: *const c.Hash, count: u32) ?u32 {
+    pub fn index_lookup(self: *const Workspace, txid: *const c.Hash, count: u32) ?u32 {
         assert(count <= max_pool_txs);
         var slot = hash_txid(txid) & lookup_mask;
         for (0..lookup_buckets) |_| {
@@ -358,7 +360,7 @@ fn try_select_tx(
     assert(projected_size <= state.size_limit);
 }
 
-fn parents_all_included(
+pub fn parents_all_included(
     pending: *const txpool.Pool,
     work: *Workspace,
     id: c.Hash,
@@ -470,4 +472,5 @@ test "private generator respects median-time ceiling after a stock miner" {
 
 test "regtest template and modern_candidate test suite" {
     _ = @import("regtest_test.zig");
+    _ = @import("regtest_modern_test.zig");
 }

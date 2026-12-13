@@ -17,12 +17,14 @@ const enc = @import("rpc_wire_encode.zig");
 pub const max_params: u32 = 4;
 pub const max_work_id_bytes: u32 = 128;
 pub const max_submit_params_bytes: u32 = 256;
+pub const max_template_request_bytes: u32 = 4_096;
 pub const max_generate_blocks: u32 = 10_000;
 
 comptime {
     assert(max_params >= 3);
     assert(max_work_id_bytes >= 64);
     assert(max_submit_params_bytes >= max_work_id_bytes + 16);
+    assert(max_template_request_bytes <= json.max_json_bytes);
 }
 
 pub const ParamError = error{
@@ -46,16 +48,18 @@ pub const Method = enum(u8) {
     sendrawtransaction,
     submitblock,
     generate,
+    getblocktemplate,
+    getmininginfo,
 
     pub fn name(self: Method) []const u8 {
-        comptime assert(std.meta.fields(Method).len == 14);
+        comptime assert(std.meta.fields(Method).len == 16);
         const result = @tagName(self);
         assert(result.len >= 7);
         return result;
     }
 
     pub fn parse(text: []const u8) ?Method {
-        comptime assert(std.meta.fields(Method).len == 14);
+        comptime assert(std.meta.fields(Method).len == 16);
         if (text.len < 7 or text.len > 18) return null;
         inline for (std.meta.fields(Method)) |field| {
             if (std.mem.eql(u8, text, field.name)) {
@@ -157,6 +161,10 @@ pub const Call = union(Method) {
     sendrawtransaction: SendRawTransactionParams,
     submitblock: SubmitBlockParams,
     generate: GenerateParams,
+    /// Optional bounded raw JSON object parameter for `getblocktemplate` (validated via
+    /// `rpc_template.parse_template_request` at dispatch time to keep `rpc_wire` cycle-free).
+    getblocktemplate: ?[]const u8,
+    getmininginfo: void,
 };
 
 const ArgList = struct {
@@ -202,6 +210,11 @@ pub fn decode_call(
         .sendrawtransaction => .{ .sendrawtransaction = try decode_sendrawtransaction(&args) },
         .submitblock => .{ .submitblock = try decode_submitblock(&args, work_id_scratch) },
         .generate => .{ .generate = try decode_generate(&args) },
+        .getblocktemplate => .{ .getblocktemplate = try decode_getblocktemplate(&args) },
+        .getmininginfo => blk: {
+            if (args.count != 0) return error.InvalidParams;
+            break :blk .{ .getmininginfo = {} };
+        },
     };
 }
 
@@ -417,6 +430,19 @@ fn decode_generate(args: *const ArgList) ParamError!GenerateParams {
     return .{ .num_blocks = num_blocks, .max_tries = max_tries };
 }
 
+fn decode_getblocktemplate(args: *const ArgList) ParamError!?[]const u8 {
+    assert(args.count <= max_params);
+    if (args.count == 0) return null;
+    if (args.count > 1) return error.InvalidParams;
+    const span = args.items[0];
+    if (span.kind == .null_val) return null;
+    if (span.kind != .object) return error.InvalidParams;
+    if (span.raw.len > max_template_request_bytes) return error.ParamsTooLarge;
+    assert(span.raw.len >= 2);
+    assert(span.raw[0] == '{');
+    return span.raw;
+}
+
 fn parse_hash_arg(span: json.Span) ParamError!c.Hash {
     if (span.kind != .string) return error.InvalidParams;
     if (json.string_has_escape(span.raw)) return error.InvalidParams;
@@ -570,7 +596,13 @@ fn write_call_params(w: *json.Writer, call: Call) json.Error!void {
     const before = w.pos;
     try w.put_byte('[');
     switch (call) {
-        .getblockcount, .getbestblockhash, .getblockchaininfo, .getinfo, .getpeerinfo => {},
+        .getblockcount,
+        .getbestblockhash,
+        .getblockchaininfo,
+        .getinfo,
+        .getpeerinfo,
+        .getmininginfo,
+        => {},
         .getblockhash => |p| try w.put_int(i32, p.index),
         .getblockheader => |p| {
             try w.put_hash_display(p.hash);
@@ -613,10 +645,27 @@ fn write_call_params(w: *json.Writer, call: Call) json.Error!void {
                 try w.put_int(u32, mt);
             }
         },
+        .getblocktemplate => |opt_raw| {
+            if (opt_raw) |raw| {
+                try write_validated_template_param(w, raw);
+            }
+        },
     }
     try w.put_byte(']');
     assert(w.pos >= before + 2);
     assert(w.pos <= w.bytes.len);
+}
+
+fn write_validated_template_param(w: *json.Writer, raw: []const u8) json.Error!void {
+    if (raw.len < 2) return error.MalformedJson;
+    if (raw.len > max_template_request_bytes) return error.LimitExceeded;
+    var sc = try json.Scanner.init(raw);
+    const span = try sc.scan_value();
+    try sc.expect_eof();
+    if (span.kind != .object or span.raw.len != raw.len) return error.MalformedJson;
+    try w.put_raw(raw);
+    assert(span.raw[0] == '{');
+    assert(span.raw[span.raw.len - 1] == '}');
 }
 
 fn write_block_ref(w: *json.Writer, target: BlockRef) json.Error!void {

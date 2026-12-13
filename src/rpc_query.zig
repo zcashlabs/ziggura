@@ -389,6 +389,8 @@ fn dispatch(
         .z_gettreestate => |p| handle_z_gettreestate(work, view, p),
         .getrawtransaction => |p| handle_getrawtransaction(work, view, lookup, p),
         .getpeerinfo,
+        .getmininginfo,
+        .getblocktemplate,
         .getrawmempool,
         .submitblock,
         .generate,

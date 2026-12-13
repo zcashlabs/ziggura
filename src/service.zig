@@ -5,16 +5,17 @@ const std = @import("std");
 const assert = std.debug.assert;
 const c = @import("codec.zig");
 const block = @import("block.zig");
-const tx = @import("transaction.zig");
+const bridge = @import("v7_bridge.zig");
+const typed_admission = @import("v7_admission.zig");
 const node = @import("node.zig");
 const book = @import("catalog.zig");
 const txpool = @import("txpool.zig");
 const admission = @import("admission.zig");
 const tx_lookup = @import("tx_lookup.zig");
 const regtest = @import("regtest.zig");
-const digest = @import("digest.zig");
 
-pub const Error = node.Error || tx_lookup.Error || regtest.Error || admission.Error || error{
+pub const Error = node.Error || tx_lookup.Error || regtest.Error || admission.Error ||
+    typed_admission.Error || bridge.Error || error{
     AlreadyConfirmed,
     QueryIndexUnavailable,
     GenerateLimit,
@@ -24,6 +25,7 @@ pub const Memory = struct {
     lookup: tx_lookup.Memory(.{}),
     storage: txpool.Memory(.{}),
     validation: admission.Workspace,
+    typed: typed_admission.Workspace,
     assembly: regtest.Workspace,
     raw: [c.max_block]u8,
     generated: [max_generated]c.Hash,
@@ -96,16 +98,28 @@ pub fn Service(comptime Host: type) type {
             try self.refresh();
             const h = self.host;
             if (!self.indexed) return error.QueryIndexUnavailable;
-            const t = try tx.Tx.decode(bytes);
-            if (self.lookup.lookup(digest.ids(&t).txid) != null) return error.AlreadyConfirmed;
-            const receipt = try self.memory.validation.submit(
-                &self.pending.pool,
-                &h.index,
-                &h.head,
-                &h.memory.work,
-                bytes,
-                now,
-            );
+            const t = try bridge.LedgerTx.decode(bytes);
+            if (self.lookup.lookup(t.ids().txid) != null) return error.AlreadyConfirmed;
+            const receipt: admission.Receipt = if (t == .legacy)
+                try self.memory.validation.submit(
+                    &self.pending.pool,
+                    &h.index,
+                    &h.head,
+                    &h.memory.work,
+                    bytes,
+                    now,
+                )
+            else typed: {
+                const approved = try self.memory.typed.submit(
+                    &self.pending.pool,
+                    &h.index,
+                    &h.head,
+                    &h.memory.work.typed_mem,
+                    bytes,
+                    now,
+                );
+                break :typed .{ .ids = approved.ids, .pricing = approved.pricing };
+            };
             self.announcement = receipt.ids;
             assert(self.pending.pool.contains_wtxid(receipt.ids));
             assert(self.pending.stamp.same(h.index.stamp));
@@ -121,6 +135,31 @@ pub fn Service(comptime Host: type) type {
             assert(self.pending.stamp.same(h.index.stamp));
         }
 
+        // A read-only template can borrow the same assembly buffers as generate.
+        // Only a generation request advances the salt. The block is validated
+        // through the normal owner again when a client submits it.
+        pub fn candidate(self: *Self) Error![]const u8 {
+            const h = self.host;
+            if (h.network != .regtest) return error.PrivateNetworkOnly;
+            try self.refresh();
+            const mem = self.memory;
+            const params = regtest.Params{
+                .tag = self.salt,
+                .nonce = self.salt ^ 0xb727aab5d9a1df90,
+            };
+            const template = if (h.head.modern) &regtest.modern_template else &regtest.template;
+            const bytes = try template(
+                &h.head,
+                params,
+                &self.pending.pool,
+                &mem.assembly,
+                &mem.raw,
+            );
+            assert(bytes.len <= mem.raw.len);
+            assert(self.pending.stamp.same(h.index.stamp));
+            return bytes;
+        }
+
         pub fn generate(self: *Self, count: u32, now: u32) Error![]const c.Hash {
             const h = self.host;
             if (h.network != .regtest) return error.PrivateNetworkOnly;
@@ -131,20 +170,7 @@ pub fn Service(comptime Host: type) type {
             const memory = self.memory;
             for (memory.generated[0..count]) |*id| {
                 self.salt +%= 0x9e3779b97f4a7c15;
-                const params = regtest.Params{
-                    .tag = self.salt,
-                    .nonce = self.salt ^ 0xb727aab5d9a1df90,
-                };
-                const bytes = if (h.head.modern)
-                    try regtest.modern_candidate(&h.head, params, &memory.assembly, &memory.raw)
-                else
-                    try regtest.template(
-                        &h.head,
-                        params,
-                        &self.pending.pool,
-                        &memory.assembly,
-                        &memory.raw,
-                    );
+                const bytes = try self.candidate();
                 try self.accept(bytes, now);
                 id.* = h.catalog.tip();
             }

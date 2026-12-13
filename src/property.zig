@@ -446,3 +446,16 @@ test "injected Regtest fork-select bug shrinks stably and replays via failure.se
     try std.testing.expectEqual(f_node.shrink_rounds, replay_node.shrink_rounds);
     try std.testing.expectEqualStrings(f_node.text(), replay_node.text());
 }
+
+test "property.run passes regression seeds 53 and 11165" {
+    var f: Failure = .{};
+    const r53 = try run(std.testing.allocator, 53, 1, &f);
+    try std.testing.expectEqual(@as(u64, 53), r53.seed);
+    try std.testing.expectEqual(@as(u32, 1), r53.cases);
+    try std.testing.expect(f.detail == null);
+
+    const r11165 = try run(std.testing.allocator, 11165, 1, &f);
+    try std.testing.expectEqual(@as(u64, 11165), r11165.seed);
+    try std.testing.expectEqual(@as(u32, 1), r11165.cases);
+    try std.testing.expect(f.detail == null);
+}
