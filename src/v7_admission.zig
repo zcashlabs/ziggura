@@ -658,13 +658,7 @@ fn install_v7_parent(
     assert(next_legacy <= tr.output_count);
 }
 
-fn is_v7_bytes(raw: []const u8) bool {
-    const r: c.Reader = .{ .bytes = raw };
-    const matched = v7.is_v7_prefix(&r);
-    assert(r.pos == 0);
-    assert(!matched or raw.len >= 8);
-    return matched;
-}
+const is_v7_bytes = @import("txpool_v7.zig").is_v7_bytes;
 
 fn count_distinct_parents(sorted: []const Request) u32 {
     assert(sorted.len <= v7_ledger.max_tx_inputs);

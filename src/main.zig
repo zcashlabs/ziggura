@@ -29,7 +29,7 @@ const help =
     \\  chaos SEED [CASES [strict]]       exercise authenticated QUIC with packet faults
     \\  compare NETWORK LOG OTHER         locate the first divergent block and keys
     \\  fingerprint NETWORK LOG           hash logical state after complete recovery
-    \\  proptest SEED [CASES]            check models and shrink counterexamples
+    \\  proptest SEED [CASES [MODEL]]    use core, headers, pool, v7, or all
     \\  simulate SEED [CASES]            replay selected network and crash cases
     \\  powercut SEED [STEPS]            test reordered, short and failed disk operations
     \\  daemon NETWORK LOG PORT RPC_PORT [DURATION_MS [TCP_PORT [QUIC_ID@PORT ...]]]
@@ -651,28 +651,49 @@ fn chaos(args: *std.process.ArgIterator) !void {
 }
 
 fn proptest(args: *std.process.ArgIterator) !void {
-    const property = @import("property.zig");
     const value = args.next() orelse return error.MissingSeed;
     const seed = try std.fmt.parseUnsigned(u64, value, 0);
     const count = try std.fmt.parseUnsigned(u32, args.next() orelse "256", 10);
+    const suite_name = args.next() orelse "core";
     if (args.next() != null) return error.InvalidArguments;
+    const all = std.mem.eql(u8, suite_name, "all");
+    inline for (.{
+        .{ "core", @import("property.zig") },
+        .{ "headers", @import("header_model.zig") },
+        .{ "pool", @import("txpool_model.zig") },
+        .{ "v7", @import("v7_model.zig") },
+    }) |entry| {
+        if (all or std.mem.eql(u8, suite_name, entry[0])) {
+            try check_model(entry[1], entry[0], seed, count);
+            if (!all) return;
+        }
+    }
+    if (!all) return error.UnknownModel;
+    assert(suite_name.len == 3);
+    assert(count > 0);
+}
+
+fn check_model(comptime property: type, comptime name: []const u8, seed: u64, count: u32) !void {
     var fail = property.Failure{};
     const s = property.run(std.heap.page_allocator, seed, count, &fail) catch |err| {
         if (err == error.PropertyFailed) {
-            std.debug.print("Replay with proptest {d} 1\n", .{fail.seed});
-            std.debug.print("{s} failed {s}, shrank {d} to {d} steps in {d} rounds\n{s}\n", .{
-                @tagName(fail.suite),
-                @tagName(fail.class),
-                fail.steps,
-                fail.minimized,
-                fail.shrink_rounds,
-                fail.text(),
+            std.debug.print("Replay with proptest {d} 1 {s}\n", .{ fail.seed, name });
+            const suite = if (@hasField(property.Failure, "suite")) @tagName(fail.suite) else name;
+            std.debug.print("{s} failed {s} in {d} steps", .{
+                suite, @tagName(fail.class), fail.steps,
             });
+            if (@hasField(property.Failure, "minimized")) {
+                std.debug.print(", shrank to {d} steps in {d} rounds", .{
+                    fail.minimized, fail.shrink_rounds,
+                });
+            }
+            std.debug.print("\n{s}\n", .{fail.text()});
         }
         return err;
     };
     assert(s.seed == seed);
     assert(s.cases == count);
+    if (!std.mem.eql(u8, name, "core")) try print("Model {s}\n", .{name});
     try print("Properties seed {d} cases {d} steps {d}\nDigest {x}\n", .{
         s.seed, s.cases, s.steps, s.digest,
     });
