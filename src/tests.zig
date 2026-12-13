@@ -1,5 +1,9 @@
 test {
     _ = @import("reference.zig");
+    _ = @import("rpc_wire.zig");
+    _ = @import("tx_lookup.zig");
+    _ = @import("modern_regtest.zig");
+    _ = @import("v7_bridge.zig");
     _ = @import("node.zig");
     _ = @import("simulator.zig");
     _ = @import("bls12.zig");
