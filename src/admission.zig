@@ -55,6 +55,7 @@ pub const Workspace = struct {
         assert(confirmed.state == .idle);
         const added = try pending.insert(&t, .{
             .added_height = parent.chain.height,
+            .added_time = seconds,
             .fee = price.paid_fee,
         }, height);
         assert(std.meta.eql(ids, added));

@@ -1,0 +1,155 @@
+//! Single owner of the ephemeral services derived from the committed tip.
+//! A lookup failure disables transaction lookups. A successful durable block
+//! remains successful even if a derived index reaches its memory limit.
+const std = @import("std");
+const assert = std.debug.assert;
+const c = @import("codec.zig");
+const block = @import("block.zig");
+const tx = @import("transaction.zig");
+const node = @import("node.zig");
+const book = @import("catalog.zig");
+const txpool = @import("txpool.zig");
+const admission = @import("admission.zig");
+const tx_lookup = @import("tx_lookup.zig");
+const regtest = @import("regtest.zig");
+const digest = @import("digest.zig");
+
+pub const Error = node.Error || tx_lookup.Error || regtest.Error || admission.Error || error{
+    AlreadyConfirmed,
+    QueryIndexUnavailable,
+    GenerateLimit,
+};
+pub const max_generated = 256;
+pub const Memory = struct {
+    lookup: tx_lookup.Memory(.{}),
+    storage: txpool.Memory(.{}),
+    validation: admission.Workspace,
+    assembly: regtest.Workspace,
+    raw: [c.max_block]u8,
+    generated: [max_generated]c.Hash,
+};
+
+pub fn Service(comptime Host: type) type {
+    return struct {
+        const Self = @This();
+        host: *Host,
+        memory: *Memory,
+        pending: admission.Pending,
+        lookup: tx_lookup.Index,
+        indexed: bool,
+        salt: u64,
+        announcement: ?txpool.Ids,
+        changes: u64,
+
+        pub fn init(self: *Self, host: *Host, memory: *Memory, seed: u64) Error!void {
+            if (host.stopped) return error.RecoveryRequired;
+            self.host = host;
+            self.memory = memory;
+            self.salt = seed;
+            self.changes = 0;
+            self.announcement = null;
+            self.pending = admission.Pending.init(
+                memory.storage.init(),
+                &host.head,
+                host.index.stamp,
+            );
+            self.lookup = memory.lookup.init(seed);
+            self.rebuild();
+            assert(self.pending.pool.count == 0);
+            assert(self.pending.stamp.same(host.index.stamp));
+        }
+
+        fn rebuild(self: *Self) void {
+            assert(!self.host.stopped);
+            self.indexed = false;
+            self.lookup.rebuild_from_catalog(&self.host.catalog) catch return;
+            self.indexed = true;
+            assert(self.lookup.tip_height().? == self.host.catalog.height);
+        }
+
+        // Call after a network, RPC or mining operation. The common path for
+        // one new block is incremental. Rebuild only on a fork or a gap.
+        pub fn refresh(self: *Self) Error!void {
+            const h = self.host;
+            if (h.stopped) return error.RecoveryRequired;
+            if (self.pending.stamp.same(h.index.stamp)) return;
+            const height = h.catalog.height;
+            const raw = try h.catalog.at(height);
+            const parsed = try block.Parsed.parse(raw, h.network);
+            const previous = self.pending.stamp.tip;
+            const linear = std.mem.eql(u8, &previous, &parsed.header.parent);
+            self.announcement = null;
+            self.pending.update(&h.head, h.index.stamp, &parsed);
+            self.changes +|= 1;
+            if (!linear) {
+                self.rebuild();
+            } else if (self.indexed) {
+                self.lookup.append_from_catalog(&h.catalog, height) catch {
+                    self.indexed = false;
+                };
+            }
+            assert(self.pending.stamp.same(h.index.stamp));
+            assert(!self.indexed or self.lookup.tip_height().? == height);
+        }
+
+        pub fn submit(self: *Self, bytes: []const u8, now: u32) Error!admission.Receipt {
+            try self.refresh();
+            const h = self.host;
+            if (!self.indexed) return error.QueryIndexUnavailable;
+            const t = try tx.Tx.decode(bytes);
+            if (self.lookup.lookup(digest.ids(&t).txid) != null) return error.AlreadyConfirmed;
+            const receipt = try self.memory.validation.submit(
+                &self.pending.pool,
+                &h.index,
+                &h.head,
+                &h.memory.work,
+                bytes,
+                now,
+            );
+            self.announcement = receipt.ids;
+            assert(self.pending.pool.contains_wtxid(receipt.ids));
+            assert(self.pending.stamp.same(h.index.stamp));
+            return receipt;
+        }
+
+        pub fn accept(self: *Self, raw: []const u8, now: u32) Error!void {
+            const h = self.host;
+            const before = h.catalog.height;
+            _ = try h.accept(raw, now);
+            try self.refresh();
+            assert(h.catalog.height == before + 1);
+            assert(self.pending.stamp.same(h.index.stamp));
+        }
+
+        pub fn generate(self: *Self, count: u32, now: u32) Error![]const c.Hash {
+            const h = self.host;
+            if (h.network != .regtest) return error.PrivateNetworkOnly;
+            if (count == 0 or count > max_generated) return error.GenerateLimit;
+            const before = h.catalog.height;
+            if (before + count >= h.catalog.entries.len) return error.GenerateLimit;
+            try self.refresh();
+            const memory = self.memory;
+            for (memory.generated[0..count]) |*id| {
+                self.salt +%= 0x9e3779b97f4a7c15;
+                const bytes = try regtest.template(&h.head, .{
+                    .tag = self.salt,
+                    .nonce = self.salt ^ 0xb727aab5d9a1df90,
+                }, &self.pending.pool, &memory.assembly, &memory.raw);
+                try self.accept(bytes, now);
+                id.* = h.catalog.tip();
+            }
+            assert(h.catalog.height == before + count);
+            assert(std.mem.eql(u8, &memory.generated[count - 1], &h.catalog.tip()));
+            return memory.generated[0..count];
+        }
+
+        pub fn raw_transaction(self: *Self, hash: c.Hash) ?txpool.EntryView {
+            assert(!self.host.stopped);
+            assert(self.pending.stamp.same(self.host.index.stamp));
+            return self.pending.pool.get(hash);
+        }
+    };
+}
+
+pub const Production = Service(node.Production);
+pub const Trial = Service(node.Trial);

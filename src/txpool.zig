@@ -81,6 +81,7 @@ pub const Limits = struct {
 pub const Meta = struct {
     fee: u64 = 0,
     added_height: u32 = 0,
+    added_time: u32 = 0,
 };
 
 /// Immutable view of a pooled transaction. `raw` remains valid until the next mutation.
@@ -92,6 +93,7 @@ pub const EntryView = struct {
     output_count: u32,
     fee: u64,
     added_height: u32,
+    added_time: u32 = 0,
     sequence: u64,
     parent_count: u32,
     child_count: u32,
@@ -129,6 +131,7 @@ const Slot = struct {
     output_count: u32 = 0,
     fee: u64 = 0,
     added_height: u32 = 0,
+    added_time: u32 = 0,
     sequence: u64 = 0,
     body_offset: u32 = 0,
     body_len: u32 = 0,
@@ -421,6 +424,7 @@ pub const Pool = struct {
             .output_count = t.output_count,
             .fee = meta.fee,
             .added_height = meta.added_height,
+            .added_time = meta.added_time,
             .sequence = self.next_sequence,
         };
         errdefer self.rollback_slot(slot_idx);
@@ -995,6 +999,7 @@ pub const Pool = struct {
             .output_count = slot.output_count,
             .fee = slot.fee,
             .added_height = slot.added_height,
+            .added_time = slot.added_time,
             .sequence = slot.sequence,
             .parent_count = slot.parent_count,
             .child_count = slot.child_count,

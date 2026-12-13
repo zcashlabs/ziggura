@@ -1,0 +1,306 @@
+//! Authenticated HTTP/JSON-RPC boundary. Each call consumes a complete
+//! request and yields one immutable response in the connection's output area.
+//! The caller owns transport deadlines, credentials, and all memory.
+const std = @import("std");
+const assert = std.debug.assert;
+const c = @import("codec.zig");
+const rpc = @import("rpc_wire.zig");
+const query = @import("rpc_query.zig");
+const inventory = @import("rpc_pool.zig");
+const tx = @import("transaction.zig");
+const service = @import("service.zig");
+const encoder = std.base64.standard.Encoder;
+const cookie_prefix = "__cookie__:";
+const auth_prefix = "Basic ";
+const raw_len = cookie_prefix.len + 64;
+const auth_len = auth_prefix.len + encoder.calcSize(raw_len);
+const Header = [auth_len]u8;
+const no_content = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+pub const max_in = rpc.max_http_request_bytes;
+pub const max_out = rpc.max_http_response_bytes;
+
+pub const Cookie = struct {
+    bytes: [raw_len]u8,
+    header: Header,
+
+    pub fn init(self: *Cookie, nonce: [32]u8) void {
+        const value = std.fmt.bytesToHex(nonce, .lower);
+        self.bytes = cookie_prefix.* ++ value;
+        @memcpy(self.header[0..auth_prefix.len], auth_prefix);
+        const dst = self.header[auth_prefix.len..];
+        const encoded = encoder.encode(dst, &self.bytes);
+        assert(encoded.len + auth_prefix.len == auth_len);
+        assert(encoded.ptr == dst.ptr);
+    }
+
+    pub fn matches(self: *const Cookie, value: ?[]const u8) bool {
+        const raw = value orelse return false;
+        if (raw.len != self.header.len) return false;
+        assert(raw.len > auth_prefix.len);
+        comptime assert(auth_len <= 128);
+        return std.crypto.timing_safe.eql(Header, self.header, raw[0..auth_len].*);
+    }
+
+    pub fn clear(self: *Cookie) void {
+        std.crypto.secureZero(u8, &self.header);
+        std.crypto.secureZero(u8, &self.bytes);
+        assert(self.bytes[0] == 0);
+        assert(self.header[0] == 0);
+    }
+};
+
+const Response = union(enum) {
+    value: rpc.Reply,
+    failure: rpc.RpcError,
+};
+
+fn reject(code: rpc.ErrorCode, message: []const u8) Response {
+    assert(@intFromEnum(code) < 0);
+    assert(message.len != 0);
+    return .{ .failure = rpc.RpcError.from_code(code, message) };
+}
+
+pub const Workspace = struct {
+    scratch: rpc.Scratch,
+    reader: query.Workspace,
+    pool: inventory.Workspace,
+    unconfirmed: tx.Tx,
+
+    pub fn init(self: *Workspace) void {
+        self.scratch = .{};
+        self.reader.init();
+        comptime assert(max_in >= 2 * c.max_block);
+        comptime assert(max_out >= 2 * c.max_block);
+    }
+
+    // A null response asks for more input. Every other outcome closes the
+    // connection after writing the returned bytes. Never process a prefix
+    // of an ambiguous or pipelined HTTP request.
+    pub fn handle(
+        self: *Workspace,
+        owner: anytype,
+        cookie: *const Cookie,
+        input: []const u8,
+        out: []u8,
+        now: u32,
+        peers: []const rpc.PeerInfo,
+    ) !?[]const u8 {
+        assert(input.len <= max_in);
+        assert(out.len >= max_out);
+        const parsed = rpc.parse_http_frame(input, rpc.max_http_body_bytes) catch |err|
+            return try http_error(out, rpc.http_error_status(err));
+        const frame = switch (parsed) {
+            .incomplete => return null,
+            .ready => |ready| ready,
+        };
+        if (input.len != frame.total_bytes) return try http_error(out, .bad_request);
+        if (!cookie.matches(frame.authorization)) return try http_error(out, .unauthorized);
+        if (!std.mem.eql(u8, frame.target, "/")) return try http_error(out, .not_found);
+        const decoded = rpc.decode_request(frame.body, &self.scratch);
+        switch (decoded) {
+            .failure => |f| return try rpc.encode_http_error(
+                out,
+                f.http_status,
+                f.version,
+                f.id,
+                f.rpc_error(),
+                false,
+            ),
+            .request => |*r| {
+                const response = self.dispatch(owner, &r.call, now, peers);
+                if (r.id.is_notification()) return no_content;
+                return try encode(out, r, response);
+            },
+        }
+    }
+
+    fn dispatch(
+        self: *Workspace,
+        owner: anytype,
+        call: *const rpc.Call,
+        now: u32,
+        peers: []const rpc.PeerInfo,
+    ) Response {
+        owner.refresh() catch |err| return reject(.database, @errorName(err));
+        assert(owner.pending.stamp.same(owner.host.index.stamp));
+        assert(!owner.host.stopped);
+        const buf = &owner.memory.raw;
+        switch (call.*) {
+            .getpeerinfo => return .{ .value = .{ .peer_info = peers } },
+            .getrawmempool => |p| {
+                const view = self.pool.report(&owner.pending.pool, p.verbose) catch |err|
+                    return reject(.internal_error, @errorName(err));
+                return .{ .value = .{ .raw_mempool = view } };
+            },
+            .sendrawtransaction => |p| {
+                const raw = p.decode_bytes(buf) catch return reject(.deserialization, "Bad hex");
+                const receipt = owner.submit(raw, now) catch |err| switch (err) {
+                    error.AlreadyConfirmed => return reject(
+                        .verify_already_in_chain,
+                        "Confirmed",
+                    ),
+                    error.AlreadyPresent => return reject(.verify, "Already in mempool"),
+                    else => return reject(.verify_rejected, @errorName(err)),
+                };
+                return .{ .value = .{ .send_raw_transaction = receipt.ids.txid } };
+            },
+            .submitblock => |p| {
+                const raw = p.decode_bytes(buf) catch return reject(.deserialization, "Bad hex");
+                owner.accept(raw, now) catch |err| {
+                    if (owner.host.stopped) return reject(.database, @errorName(err));
+                    return .{ .value = .{ .submit_block = .{ .rejected = @errorName(err) } } };
+                };
+                return .{ .value = .{ .submit_block = .accepted } };
+            },
+            .generate => |p| {
+                if (p.max_tries == 0) return reject(.invalid_parameter, "Zero tries");
+                const ids = owner.generate(p.num_blocks, now) catch |err| switch (err) {
+                    error.GenerateLimit => return reject(.invalid_parameter, "Use 1 to 256 blocks"),
+                    error.PrivateNetworkOnly => return reject(.method_not_found, "Regtest only"),
+                    else => return reject(.database, @errorName(err)),
+                };
+                return .{ .value = .{ .generate = ids } };
+            },
+            else => return self.read(owner, call, peers),
+        }
+    }
+
+    fn read(
+        self: *Workspace,
+        owner: anytype,
+        call: *const rpc.Call,
+        peers: []const rpc.PeerInfo,
+    ) Response {
+        assert(owner.pending.stamp.same(owner.host.index.stamp));
+        assert(!owner.host.stopped);
+        if (call.* == .getrawtransaction) {
+            const p = call.getrawtransaction;
+            if (p.block_hash == null) {
+                if (owner.raw_transaction(p.txid)) |entry| {
+                    if (!p.verbose) {
+                        return .{ .value = .{ .raw_transaction = .{ .raw = entry.raw } } };
+                    }
+                    self.unconfirmed = tx.Tx.decode(entry.raw) catch
+                        return reject(.internal_error, "Bad mempool entry");
+                    return .{ .value = .{ .raw_transaction = .{ .verbose = .{
+                        .decoded = &self.unconfirmed,
+                        .confirmations = 0,
+                    } } } };
+                }
+            }
+        }
+        if (!owner.indexed and call.* == .getrawtransaction) {
+            return reject(.database, "Transaction index is full");
+        }
+        var result = query.query(&self.reader, owner.host, &owner.lookup, call) catch |err|
+            return .{ .failure = query.to_rpc_error(err) };
+        if (result == .node_info) result.node_info.connections = @intCast(peers.len);
+        return .{ .value = result };
+    }
+};
+
+fn http_error(out: []u8, code: rpc.HttpStatus) ![]const u8 {
+    assert(code != .ok);
+    assert(out.len >= rpc.http.response_header_reserve);
+    return rpc.encode_http_response(out, code, "{}", false);
+}
+
+fn encode(out: []u8, request: *const rpc.Request, response: Response) ![]const u8 {
+    assert(!request.id.is_notification());
+    assert(out.len >= max_out);
+    const v = request.version;
+    const id = request.id;
+    switch (response) {
+        .failure => |failure| return rpc.encode_http_error(out, .ok, v, id, failure, false),
+        .value => |value| return rpc.encode_http_reply(out, v, id, value, false) catch
+            return rpc.encode_http_error(
+                out,
+                .ok,
+                v,
+                id,
+                rpc.RpcError.from_code(.response_too_large, "Cannot encode response"),
+                false,
+            ),
+    }
+}
+
+const testing = std.testing;
+const node = @import("node.zig");
+const journal = @import("journal.zig");
+
+fn post(buf: []u8, body: []const u8, header: []const u8) ![]const u8 {
+    assert(body.len > 0);
+    assert(header.len > 0);
+    return std.fmt.bufPrint(buf, "POST / HTTP/1.1\r\nHost: localhost\r\n" ++
+        "Content-Type: application/json\r\n" ++
+        "Authorization: {s}\r\nContent-Length: {d}\r\n\r\n{s}", .{
+        header,
+        body.len,
+        body,
+    });
+}
+
+test "authenticated RPC executes exactly once and publishes durable tip and transaction lookup" {
+    const alloc = testing.allocator;
+    const memory = try alloc.create(node.Trial.Memory);
+    defer alloc.destroy(memory);
+    const scratch = try alloc.create(Workspace);
+    defer alloc.destroy(scratch);
+    const data = try alloc.create(service.Memory);
+    defer alloc.destroy(data);
+    const out = try alloc.alloc(u8, max_out);
+    defer alloc.free(out);
+    var raw: [2 * 65536]u8 = undefined;
+    var disk = journal.FaultStore.init(raw[0..65536], raw[65536..]);
+    var host: node.Trial = undefined;
+    const now = 1_900_000_000;
+    try host.open(memory, &disk, .regtest, @splat(1), now);
+    var owner: service.Trial = undefined;
+    try owner.init(&host, data, 66);
+    scratch.init();
+    var cookie: Cookie = undefined;
+    cookie.init(@splat(0x75));
+    defer cookie.clear();
+    var buf: [2048]u8 = undefined;
+    const body = "{\"id\":1,\"method\":\"generate\",\"params\":[3],\"jsonrpc\":\"2.0\"}";
+    const first = try post(&buf, body, "Basic unknown");
+    const denied = (try scratch.handle(&owner, &cookie, first, out, now, &.{})).?;
+    try testing.expect(std.mem.startsWith(u8, denied, "HTTP/1.1 401"));
+    try testing.expectEqual(0, host.catalog.height);
+    const message = try post(&buf, body, &cookie.header);
+    for (0..message.len) |i| {
+        try testing.expect(try scratch.handle(
+            &owner,
+            &cookie,
+            message[0..i],
+            out,
+            now,
+            &.{},
+        ) == null);
+    }
+    try testing.expectEqual(0, host.catalog.height);
+    const accepted = (try scratch.handle(&owner, &cookie, message, out, now, &.{})).?;
+    try testing.expect(std.mem.startsWith(u8, accepted, "HTTP/1.1 200"));
+    try testing.expectEqual(3, host.catalog.height);
+    try testing.expectEqual(3, owner.lookup.tip_height().?);
+    try testing.expect(std.mem.indexOf(u8, accepted, &c.display(host.catalog.tip())) != null);
+    const invalid = (try scratch.handle(
+        &owner,
+        &cookie,
+        buf[0 .. message.len + 1],
+        out,
+        now,
+        &.{},
+    )).?;
+    try testing.expect(std.mem.startsWith(u8, invalid, "HTTP/1.1 400"));
+    const tip = host.catalog.tip();
+    disk.crash_drop_unflushed();
+    try host.open(memory, &disk, .regtest, @splat(0), now);
+    try testing.expectEqual(tip, host.catalog.tip());
+    try owner.init(&host, data, 4);
+    try testing.expectEqual(3, owner.lookup.tip_height().?);
+    const query_body = "{\"id\":4,\"method\":\"getblockcount\",\"params\":[]}";
+    const read_back = try post(&buf, query_body, &cookie.header);
+    const reply = (try scratch.handle(&owner, &cookie, read_back, out, now, &.{})).?;
+    try testing.expect(std.mem.indexOf(u8, reply, "\"result\":3") != null);
+}
