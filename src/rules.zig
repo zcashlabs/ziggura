@@ -5,6 +5,26 @@ const assert = std.debug.assert;
 const c = @import("codec.zig");
 const tx = @import("transaction.zig");
 pub const Network = enum { mainnet, testnet, regtest };
+// Zakura parameters/network/testnet.rs::new_regtest enables unshielded
+// coinbase spending on the private network. Maturity applies on every network.
+// Treat both kinds of transparent output alike, including PQ outputs.
+pub const OriginError = error{ WrongOrigin, ImmatureCoinbase, CoinbaseMustShield };
+
+pub fn check_origin(
+    network: Network,
+    height: u32,
+    created: u32,
+    is_coinbase: bool,
+    has_transparent: bool,
+) OriginError!void {
+    if (created == 0 or created > height) return error.WrongOrigin;
+    assert(height >= created);
+    assert(height > 0);
+    if (!is_coinbase) return;
+    if (height - created < 100) return error.ImmatureCoinbase;
+    if (has_transparent and network != .regtest) return error.CoinbaseMustShield;
+}
+
 pub const Epoch = enum(u8) {
     sprout,
     overwinter,

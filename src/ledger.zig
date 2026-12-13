@@ -13,6 +13,7 @@ const history = @import("history.zig");
 const idx = @import("index.zig");
 const sigops = @import("sigops.zig");
 const funding = @import("funding.zig");
+const nu8_funding = @import("nu8_funding.zig");
 const auth = @import("authorization.zig");
 const pools = @import("pools.zig");
 const sprout = @import("sprout.zig");
@@ -23,7 +24,8 @@ const typed = @import("v7_ledger.zig");
 const bridge = @import("v7_bridge.zig");
 
 pub const Error = idx.Error || pools.Error || auth.Error || sprout_ledger.Error ||
-    funding.Error || sigops.Error || headers.Error || modern_rules.Error || typed.Error || error{
+    funding.Error || nu8_funding.Error || sigops.Error || headers.Error || modern_rules.Error ||
+    typed.Error || error{
     WrongProfile,
     ImmatureCoinbase,
     CoinbaseMustShield,
@@ -216,6 +218,7 @@ pub const Workspace = struct {
             &self.stats.sigops,
             .{
                 .active = context.active,
+                .network = self.next.chain.network,
                 .height = self.next.chain.height,
                 .block_time = context.time,
                 .first = first,
@@ -247,7 +250,23 @@ pub const Workspace = struct {
             .testnet => .testnet,
             .regtest => .regtest,
         };
-        if (active.at_least(.nu8)) return error.WrongProfile;
+        if (active.at_least(.nu8)) {
+            const next = try nu8_funding.settle(
+                network,
+                chain.height,
+                coinbase,
+                self.stats.fees,
+                self.stats.burns,
+                self.next.reserve,
+                self.next.balances,
+                self.next.fdldf,
+                delta,
+            );
+            self.next.balances = next.balances;
+            self.next.fdldf = next.fdldf;
+            self.next.reserve = next.reserve;
+            return;
+        }
         if (coinbase.* != .legacy or self.stats.burns != 0) return error.Version;
         const payout = try funding.validate_coinbase(
             network,
@@ -363,7 +382,13 @@ pub const Workspace = struct {
             const input = try tx.Input.read(&inputs);
             const key = idx.outpoint(input.prev.hash, input.prev.index);
             const spent = try index.spend(key);
-            try maturity(spent, height, t.output_count);
+            try rules.check_origin(
+                self.next.chain.network,
+                height,
+                spent.height,
+                spent.coinbase,
+                t.output_count != 0,
+            );
             _ = try self.stats.sigops.charge_p2sh(input.script, spent.script);
             coin.* = .{ .value = spent.amount, .script = spent.script };
             self.stats.spent += 1;
@@ -375,15 +400,6 @@ pub const Workspace = struct {
         return value;
     }
 };
-
-fn maturity(coin: idx.Coin, height: u32, outputs: u32) Error!void {
-    if (coin.height == 0 or coin.height > height) return error.WrongOrigin;
-    assert(height >= coin.height);
-    assert(height > 0);
-    if (!coin.coinbase) return;
-    if (height - coin.height < 100) return error.ImmatureCoinbase;
-    if (outputs != 0) return error.CoinbaseMustShield;
-}
 
 pub fn fee(input: i64, t: *const tx.Tx) Error!u64 {
     assert(input >= 0 and input <= c.max_money);
@@ -461,10 +477,19 @@ test "published state follows known blocks on two networks" {
 }
 
 test "fee arithmetic, maturity and duplicate ids include boundary values" {
-    const coin = idx.Coin{ .height = 1, .amount = 42, .coinbase = true, .script = "" };
-    try std.testing.expectError(error.ImmatureCoinbase, maturity(coin, 100, 0));
-    try std.testing.expectError(error.CoinbaseMustShield, maturity(coin, 101, 1));
-    try maturity(coin, 101, 0);
+    const expect_error = std.testing.expectError;
+    inline for (.{ rules.Network.mainnet, rules.Network.testnet, rules.Network.regtest }) |net| {
+        try expect_error(error.ImmatureCoinbase, rules.check_origin(net, 100, 1, true, true));
+        try expect_error(error.WrongOrigin, rules.check_origin(net, 101, 0, true, false));
+        try expect_error(error.WrongOrigin, rules.check_origin(net, 101, 102, false, false));
+        try rules.check_origin(net, 101, 1, true, false);
+        try rules.check_origin(net, 101, 101, false, true);
+        if (net == .regtest) {
+            try rules.check_origin(net, 101, 1, true, true);
+        } else {
+            try expect_error(error.CoinbaseMustShield, rules.check_origin(net, 101, 1, true, true));
+        }
+    }
     var t = tx.Tx{ .output_value = 40, .sapling = .{ .balance = -2 } };
     try std.testing.expectEqual(0, try fee(42, &t));
     try std.testing.expectError(error.InsufficientValue, fee(41, &t));

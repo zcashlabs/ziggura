@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import select
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -115,12 +116,12 @@ filter = "info"
                 raise ValueError(operation, result["error"])
             return result["result"]
 
-    def wait(self):
+    def wait(self, height=0):
         for _ in range(500):
             if self.child.poll() is not None:
                 raise RuntimeError("Reference exited during startup")
             try:
-                if self.call("getblockcount") == 0:
+                if self.call("getblockcount") == height:
                     return
             except (OSError, ValueError):
                 pass
@@ -324,17 +325,33 @@ def main():
     parser.add_argument("--inbound", action="store_true")
     parser.add_argument("--modern", action="store_true")
     parser.add_argument("--shielded", action="store_true")
+    parser.add_argument("--archive", type=Path,
+                        help="copy an existing private phase-7 Regtest recording into a fresh home")
     args = parser.parse_args()
     BINARY = args.bin.resolve(strict=True)
     LAB.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=LAB, prefix="private-") as work:
+        hashes = None
+        if args.archive:
+            if args.inbound or not args.modern:
+                parser.error("--archive requires --modern and excludes --inbound")
+            source = args.archive.resolve(strict=True)
+            hashes = json.loads((source / "chain.json").read_text())["hashes"]
+            if not hashes or not (source / "disk/state/v35/regtest").is_dir():
+                parser.error("expected a Regtest recording")
+            if any(p.is_symlink() for p in (source / "disk").rglob("*")):
+                parser.error("symlink in recording")
+            shutil.copytree(source / "disk", Path(work) / "db")
         if args.inbound:
             return inbound(args.zakurad.resolve(strict=True), Path(work), args.mine, args.modern)
         ref = Reference(args.zakurad.resolve(strict=True), Path(work), modern=args.modern,
                         quic=args.quic, shielded=args.shielded)
         try:
-            ref.wait()
-            hashes = ref.generate(args.mine)
+            ref.wait(len(hashes) if hashes else 0)
+            if hashes is None:
+                hashes = ref.generate(args.mine)
+            elif ref.call("getbestblockhash") != hashes[-1]:
+                raise ValueError("recording tip disagrees with reference")
             print("Regtest reference", len(hashes), hashes[-1], flush=True)
             if args.export:
                 ref.export(hashes)

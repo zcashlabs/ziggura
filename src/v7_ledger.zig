@@ -88,6 +88,7 @@ pub const Error = idx.Error || pools.Error || sigops.Error || funding.Error ||
 
 /// Block-contextual parameters for applying one v7 transaction in isolation.
 pub const Context = struct {
+    network: rules.Network = .mainnet,
     active: rules.Epoch = .nu8,
     height: u32,
     block_time: u32,
@@ -264,7 +265,13 @@ fn resolve_legacy_inputs(
             inp.prev.hash,
             inp.prev.index,
         );
-        try check_coin_origin_and_maturity(t, coin.coinbase, coin.height, context.height);
+        try rules.check_origin(
+            context.network,
+            context.height,
+            coin.height,
+            coin.coinbase,
+            t.total_output_count() != 0,
+        );
         if (coin.amount < 0 or coin.amount > c.max_money) return error.InvalidCoinValue;
         const p2sh_ops = try sig_budget.charge_p2sh(inp.script_sig, coin.script);
         out.sigops_charged = try sigops.checked_add(out.sigops_charged, p2sh_ops);
@@ -302,7 +309,13 @@ fn resolve_pq_inputs(
             eff.prev.hash,
             eff.prev.index,
         );
-        try check_coin_origin_and_maturity(t, coin.coinbase, coin.height, context.height);
+        try rules.check_origin(
+            context.network,
+            context.height,
+            coin.height,
+            coin.coinbase,
+            t.total_output_count() != 0,
+        );
         const spent = try coin.to_pq_spent();
         const scanned = try pq.scan_input_script(inp_auth.script_sig);
         try pq.verify_commitment(scanned.body, spent);
@@ -361,18 +374,6 @@ fn spend_pq_checked(
         },
         else => return err,
     };
-}
-
-fn check_coin_origin_and_maturity(
-    t: *const bridge.V7Tx,
-    spent_is_coinbase: bool,
-    spent_height: u32,
-    block_height: u32,
-) Error!void {
-    assert(block_height > 0);
-    if (spent_height == 0 or spent_height > block_height) return error.WrongOrigin;
-    try t.check_coinbase_spend(spent_is_coinbase, spent_height, block_height);
-    assert(spent_height <= block_height);
 }
 
 fn verify_all_authorization(
