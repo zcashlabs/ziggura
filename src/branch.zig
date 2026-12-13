@@ -1,0 +1,107 @@
+//! Candidate state stays isolated from the selected branch. A checked parent stamp
+//! and a lease identify the only peer allowed to finish this candidate. Populate
+//! the inactive bank first, commit once, then swap views without copying a block.
+const std = @import("std");
+const assert = std.debug.assert;
+const c = @import("codec.zig");
+const index = @import("index.zig");
+const book = @import("catalog.zig");
+const ledger = @import("ledger.zig");
+const block = @import("block.zig");
+const journal = @import("journal.zig");
+pub const depth_max: u32 = 100;
+pub const Error = ledger.Error || book.Error || journal.Error || error{
+    CandidateTooLong,
+    ForkTooDeep,
+    InsufficientWork,
+    StaleLease,
+    SameChain,
+};
+
+pub const Lease = struct {
+    parent: index.Stamp,
+    sequence: u64,
+};
+
+pub const Candidate = struct {
+    base: u32,
+    catalog: book.Catalog,
+    coins: index.Index,
+    head: ledger.State,
+
+    pub fn derive(
+        self: *Candidate,
+        work: *ledger.Workspace,
+        selected: *const book.Catalog,
+        height: u32,
+        now: u64,
+    ) Error!void {
+        if (height >= selected.height) return error.InvalidRollback;
+        if (selected.height - height > depth_max) return error.ForkTooDeep;
+        self.base = height;
+        assert(self.catalog.height == 0);
+        assert(self.coins.live == 0);
+        self.head = try ledger.State.init(selected.network, &self.coins);
+        for (1..height + 1) |h| {
+            const bytes = try selected.at(@intCast(h));
+            try self.apply(work, bytes, now);
+        }
+        assert(self.head.chain.height == height);
+        assert(std.mem.eql(u8, &self.head.chain.tip, &selected.entries[height].hash));
+    }
+
+    pub fn extend(
+        self: *Candidate,
+        work: *ledger.Workspace,
+        selected: *const book.Catalog,
+        bytes: []const u8,
+        now: u64,
+    ) Error!void {
+        assert(self.base < selected.height);
+        assert(self.catalog.height >= self.base);
+        if (self.catalog.height - self.base >= journal.replacement_max) {
+            return error.CandidateTooLong;
+        }
+        if (self.catalog.height == self.base) {
+            const parsed = try block.Parsed.parse(bytes, self.catalog.network);
+            const old = &selected.entries[self.base + 1].hash;
+            if (std.mem.eql(u8, old, &parsed.header.hash)) return error.SameChain;
+        }
+        try self.apply(work, bytes, now);
+        assert(self.catalog.height - self.base <= journal.replacement_max);
+    }
+
+    fn apply(
+        self: *Candidate,
+        work: *ledger.Workspace,
+        bytes: []const u8,
+        now: u64,
+    ) Error!void {
+        const parsed = try block.Parsed.parse(bytes, self.catalog.network);
+        try self.catalog.reserve(&parsed, bytes.len);
+        try work.prepare(&self.coins, &self.head, &parsed, now);
+        assert(work.next.chain.height == self.head.chain.height + 1);
+        self.catalog.publish(&parsed, bytes);
+        self.coins.publish(parsed.header.hash);
+        self.head = work.next;
+        assert(std.mem.eql(u8, &self.head.chain.tip, &self.coins.stamp.tip));
+    }
+
+    pub fn replacement(
+        self: *const Candidate,
+        work_to_beat: u256,
+        out: *[journal.replacement_max]journal.Replacement,
+    ) Error![]const journal.Replacement {
+        if (self.head.chain.work <= work_to_beat) return error.InsufficientWork;
+        const count = self.catalog.height - self.base;
+        assert(count > 0);
+        assert(count <= journal.replacement_max);
+        for (out[0..count], self.base + 1..) |*item, height| {
+            item.* = .{
+                .hash = self.catalog.entries[height].hash,
+                .body = try self.catalog.at(@intCast(height)),
+            };
+        }
+        return out[0..count];
+    }
+};

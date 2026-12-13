@@ -88,12 +88,15 @@ const Machine = struct {
 
     fn restart(self: *Machine) Error!void {
         const old = self.host.catalog.tip();
+        const count = self.host.log.record_count();
         self.disk.crash_drop_unflushed();
         self.disk.clear_faults();
         try self.host.open(self.memory, &self.disk, .regtest, @splat(1), now);
         if (!std.mem.eql(u8, &old, &self.host.catalog.tip())) return error.LostPrefix;
         assert(!self.host.stopped);
-        assert(self.host.log.record_count() == self.host.catalog.height + 1);
+        // The journal retains the abandoned suffix after a fork.
+        assert(self.host.log.record_count() == count);
+        assert(count >= self.host.catalog.height + 1);
     }
 };
 
@@ -163,11 +166,12 @@ pub const Lab = struct {
         assert(self.follower.host.catalog.height == height);
     }
 
-    fn generate(self: *Lab, height: u32) Error!void {
-        assert(height >= 3);
+    fn generate(self: *Lab, count: u32) Error!void {
+        const height = self.source.host.catalog.height + count;
+        assert(count >= 3);
         assert(height <= max_height);
         var bytes: [512]u8 = undefined;
-        for (0..height) |_| {
+        for (0..count) |_| {
             const params = regtest.Params{ .tag = self.random.next(), .nonce = self.random.next() };
             const raw = try regtest.candidate(&self.source.host.head, params, &bytes);
             _ = try self.source.host.accept(raw, now);
@@ -297,4 +301,43 @@ test "every transport fault has a stable replay and converges after restart" {
     try std.testing.expect(first.blocks >= 3 * faults);
     const different = try lab.run(1, faults);
     try std.testing.expect(!std.mem.eql(u8, &first.digest, &different.digest));
+}
+
+test "a sparse locator finds the true fork point and publishes only the heavier branch" {
+    const lab = try std.testing.allocator.create(Lab);
+    defer std.testing.allocator.destroy(lab);
+    lab.current = 0;
+    lab.at = 0;
+    lab.trace = c.hash_init("ZigNetworkSim001".*);
+    lab.report = .{};
+    lab.random = .{ .state = 0x1122_3344 };
+    lab.clock = .{ .ms = 0, .seconds = now };
+    try lab.source.init(&lab.source_memory);
+    try lab.follower.init(&lab.follower_memory);
+    try lab.generate(25);
+    try lab.exchange(.none);
+    try lab.compare();
+    const follower = &lab.follower;
+    const source = &lab.source;
+    const before = follower.host.index.stamp;
+    const generation = follower.host.log.generation();
+    try source.host.rollback(7, now);
+    try lab.generate(19);
+    try lab.exchange(.none);
+    try std.testing.expectEqual(18, follower.protocol.removed);
+    try std.testing.expectEqual(19, follower.protocol.blocks);
+    try std.testing.expectEqual(generation + 1, follower.host.log.generation());
+    try std.testing.expect(!before.same(follower.host.index.stamp));
+    try std.testing.expectEqual(26 + 1 + 19, follower.host.log.record_count());
+    try follower.restart();
+    try std.testing.expectEqual(source.host.catalog.tip(), follower.host.catalog.tip());
+    try std.testing.expectEqual(source.host.head.balances, follower.host.head.balances);
+    for (0..27) |i| {
+        const height: u32 = @intCast(i);
+        try std.testing.expectEqualSlices(
+            u8,
+            try source.host.catalog.at(height),
+            try follower.host.catalog.at(height),
+        );
+    }
 }

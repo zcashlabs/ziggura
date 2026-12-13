@@ -9,7 +9,7 @@ const difficulty = @import("difficulty.zig");
 const funding = @import("funding.zig");
 const ledger = @import("ledger.zig");
 
-pub const Error = c.Error || funding.Error || error{
+pub const Error = c.Error || funding.Error || difficulty.Error || error{
     PrivateNetworkOnly,
     TimestampLimit,
     InvalidPayout,
@@ -56,9 +56,14 @@ pub fn candidate(parent: *const ledger.State, params: Params, out: []u8) Error![
     const height = parent.chain.height + 1;
     var storage: [192]u8 = undefined;
     const reward = try coinbase(height, params, &storage);
-    const previous_time = parent.chain.samples[0].time;
-    const next = params.seconds orelse
-        std.math.add(u32, previous_time, 75) catch return error.TimestampLimit;
+    const history = parent.chain.samples[0..parent.chain.count];
+    const median = try difficulty.median_time_past(height, history);
+    if (median == std.math.maxInt(u32)) return error.TimestampLimit;
+    // A reference miner can choose the latest permitted timestamp for many
+    // consecutive blocks. Adding the target spacing to that time is invalid.
+    const ceiling = median +| difficulty.max_time_since_median_seconds;
+    const ideal = history[0].time +| difficulty.post_blossom_spacing_seconds;
+    const next = params.seconds orelse std.math.clamp(ideal, median + 1, ceiling);
     var w = c.Writer{ .bytes = out };
     try w.int(u32, 4);
     try w.put(&parent.chain.tip);
@@ -101,4 +106,32 @@ test "private candidates cross height encoding and subsidy changes" {
     const tip = host.head.chain.tip;
     try host.open(mem, &disk, .regtest, @splat(0), now);
     try testing.expectEqual(tip, host.head.chain.tip);
+}
+
+test "private generator respects median-time ceiling after a stock miner" {
+    const node = @import("node.zig");
+    const journal = @import("journal.zig");
+    const mem = try std.testing.allocator.create(node.Trial.Memory);
+    defer std.testing.allocator.destroy(mem);
+    var a: [32768]u8 = undefined;
+    var b: [32768]u8 = undefined;
+    var disk = journal.FaultStore.init(&a, &b);
+    var host: node.Trial = undefined;
+    const now = std.math.maxInt(u32);
+    try host.open(mem, &disk, .regtest, @splat(1), now);
+    var storage: [512]u8 = undefined;
+    for (0..16) |i| {
+        const height = host.head.chain.height + 1;
+        const chain = &host.head.chain;
+        const median = try difficulty.median_time_past(height, chain.samples[0..chain.count]);
+        const maximum = median + difficulty.max_time_since_median_seconds;
+        const bytes = try candidate(&host.head, .{
+            .nonce = 1,
+            .tag = i,
+            .seconds = if (i < 15) maximum else null,
+        }, &storage);
+        _ = try host.accept(bytes, now);
+        try std.testing.expect(host.head.chain.samples[0].time > median);
+        try std.testing.expect(host.head.chain.samples[0].time <= maximum);
+    }
 }

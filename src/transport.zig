@@ -25,6 +25,7 @@ pub const Stats = struct {
     sent: u64 = 0,
     frames: u32 = 0,
     accepted: u32 = 0,
+    removed: u32 = 0,
     served: u32 = 0,
     remote: u32 = 0,
     elapsed_ms: u64 = 0,
@@ -76,7 +77,7 @@ pub fn follow(host: *Host, memory: *Memory, port: u16, until: ?u32) !Stats {
     defer stream.close();
     const before = host.catalog.height;
     const result = try exchange(host, memory, stream, .{ .follow = until }, 0);
-    assert(host.catalog.height == before + result.accepted);
+    assert(host.catalog.height + result.removed == before + result.accepted);
     assert(until == null or until.? == host.catalog.height);
     return result;
 }
@@ -159,6 +160,7 @@ const Link = struct {
         } else return error.StepLimit;
         self.stats.remote = self.protocol.session.remote_height;
         self.stats.accepted = self.protocol.blocks;
+        self.stats.removed = self.protocol.removed;
         self.stats.served = self.protocol.served;
         self.stats.elapsed_ms = self.timer.read() / std.time.ns_per_ms;
         assert(self.stats.frames >= 2);

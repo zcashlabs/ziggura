@@ -7,6 +7,7 @@ const wire = @import("wire.zig");
 const peer = @import("peer.zig");
 const block = @import("block.zig");
 const node = @import("node.zig");
+const branch = @import("branch.zig");
 const sync = @import("sync.zig");
 pub const Clock = struct { ms: u64, seconds: u32 };
 pub const Error = node.Error || sync.Error || error{
@@ -28,6 +29,8 @@ pub fn Driver(comptime Host: type) type {
         download: sync.Download = .{},
         request: sync.DataRequest = .{},
         blocks: u32 = 0,
+        removed: u32 = 0,
+        fork: ?branch.Lease = null,
         served: u32 = 0,
 
         pub fn init(host: *const Host, role: Role, nonce: u64, listening_port: u16) Self {
@@ -118,13 +121,9 @@ pub fn Driver(comptime Host: type) type {
             }
             if (self.role != .follow) return null;
             if (std.mem.eql(u8, cmd, "headers")) {
-                try self.download.on_headers(&host.head.chain, msg.payload, when.seconds, when.ms);
+                try self.on_headers(host, msg.payload, when, out);
             } else if (std.mem.eql(u8, cmd, "block")) {
-                const parsed = try block.Parsed.parse(msg.payload, host.network);
-                try self.download.expected_body(&parsed);
-                _ = try host.accept(msg.payload, when.seconds);
-                try self.download.committed(&host.catalog, when.ms);
-                self.blocks += 1;
+                try self.on_body(host, msg.payload, when);
             } else if (std.mem.eql(u8, cmd, "notfound")) {
                 return error.UnavailableBlock;
             } else if (std.mem.eql(u8, cmd, "reject")) {
@@ -134,6 +133,62 @@ pub fn Driver(comptime Host: type) type {
                 return null;
             }
             return self.advance(host, when, out);
+        }
+
+        fn on_headers(
+            self: *Self,
+            host: *Host,
+            payload: []const u8,
+            when: Clock,
+            out: *Buffer,
+        ) Error!void {
+            if (self.download.phase != .headers) return error.ExpectedHeaders;
+            if (!std.mem.eql(u8, &self.download.parent, &host.catalog.tip())) {
+                return error.StaleParent;
+            }
+            const plan = try sync.start_at(&host.catalog, payload, out);
+            assert(self.fork == null);
+            if (plan.parent < host.catalog.height) {
+                const lease = try host.open_fork(plan.parent, when.seconds);
+                const candidate = try host.candidate(lease);
+                self.download.parent = candidate.head.chain.tip;
+                try self.download.on_headers(
+                    &candidate.head.chain,
+                    plan.payload,
+                    when.seconds,
+                    when.ms,
+                );
+                self.fork = lease;
+            } else {
+                try self.download.on_headers(
+                    &host.head.chain,
+                    plan.payload,
+                    when.seconds,
+                    when.ms,
+                );
+            }
+            assert(self.download.phase != .headers);
+        }
+
+        fn on_body(self: *Self, host: *Host, bytes: []const u8, when: Clock) Error!void {
+            const parsed = try block.Parsed.parse(bytes, host.network);
+            try self.download.expected_body(&parsed);
+            if (self.fork) |lease| {
+                try host.extend_fork(lease, bytes, when.seconds);
+                const candidate = try host.candidate(lease);
+                try self.download.committed(&candidate.catalog, when.ms);
+                if (self.download.phase == .body) return;
+                const added = candidate.catalog.height - candidate.base;
+                self.removed += try host.select_fork(lease);
+                self.blocks += added;
+                self.fork = null;
+            } else {
+                _ = try host.accept(bytes, when.seconds);
+                try self.download.committed(&host.catalog, when.ms);
+                self.blocks += 1;
+            }
+            assert(std.mem.eql(u8, &host.catalog.tip(), &parsed.header.hash));
+            assert(self.fork == null);
         }
 
         fn advance(self: *Self, host: *const Host, when: Clock, out: *Buffer) Error!?Message {

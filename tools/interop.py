@@ -126,7 +126,7 @@ def zig(*args, expected=0, verbose=True):
         raise RuntimeError(cmd, result.returncode, result.stdout, result.stderr)
     if verbose:
         print(result.stdout.strip() or result.stderr.strip(), flush=True)
-    return result.stdout.strip()
+    return (result.stdout or result.stderr).strip()
 
 
 def match(text, hashes):
@@ -168,12 +168,61 @@ def follow_and_serve(ref, hashes):
     print("MATCH  Zakura -> Zig -> Zig after restart", len(hashes), hashes[-1], flush=True)
 
 
+def fork_test(ref, known, depth):
+    assert 1 <= depth <= min(100, len(known) - 1)
+    log = ref.home / "fork.journal"
+    zig("init", "regtest", log, verbose=False)
+    match(zig("sync", "regtest", log, ref.tcp, len(known)), known)
+    ref.call("invalidateblock", known[-depth])
+    assert ref.call("getbestblockhash") == known[-depth - 1]
+    alternate = known[:-depth] + ref.generate(depth)
+    assert known[-depth] != alternate[-depth]
+    failure = zig("sync", "regtest", log, ref.tcp, len(known) + 1, expected=1)
+    if "InsufficientWork" not in failure:
+        raise RuntimeError("Unexpected equal-work result", failure)
+    match(zig("status", "regtest", log), known)
+    alternate.extend(ref.generate(1))
+    result = zig("sync", "regtest", log, ref.tcp, len(alternate))
+    match(result, alternate)
+    assert f"removed {depth} " in result
+    match(zig("status", "regtest", log), alternate)
+    print("MATCH  equal work retained, heavier branch survived restart", depth, flush=True)
+    return alternate
+
+
+def zig_to_reference(ref, hashes, extra):
+    """Submit Zig-generated, deterministic coinbases to an independent node."""
+    assert 0 < extra <= 512
+    log = ref.home / "reverse.journal"
+    zig("init", "regtest", log, verbose=False)
+    match(zig("sync", "regtest", log, ref.tcp, len(hashes)), hashes)
+    result = zig("mine", "regtest", log, extra, "0x66", verbose=False)
+    for row in result.splitlines()[:-1]:
+        tag, height, block_hash, raw = row.split()
+        assert tag == "mined" and int(height) == len(hashes) + 1
+        status = ref.call("submitblock", raw)
+        if status is not None:
+            raise RuntimeError("Reference rejected Zig block", height, status)
+        hashes.append(block_hash)
+        for _ in range(50):
+            if ref.call("getbestblockhash") == block_hash:
+                break
+            time.sleep(.02)
+        else:
+            raise RuntimeError("Reference did not publish", height, block_hash)
+    match(result, hashes)
+    match(zig("status", "regtest", log, verbose=False), hashes)
+    print("MATCH  stock Zakura accepted Zig blocks", extra, hashes[-1], flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--zakurad", type=Path, required=True)
     parser.add_argument("--mine", type=int, default=6)
     parser.add_argument("--export", action="store_true")
     parser.add_argument("--sync", action="store_true")
+    parser.add_argument("--fork", type=int, default=0)
+    parser.add_argument("--return-trip", type=int, default=0)
     args = parser.parse_args()
     LAB.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=LAB, prefix="private-") as work:
@@ -186,6 +235,10 @@ def main():
                 ref.export(hashes)
             if args.sync:
                 follow_and_serve(ref, hashes)
+            if args.fork:
+                hashes = fork_test(ref, hashes, args.fork)
+            if args.return_trip:
+                zig_to_reference(ref, hashes, args.return_trip)
         except BaseException:
             print(ref.log.read_text(errors="replace")[-2000:])
             raise

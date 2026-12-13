@@ -10,6 +10,8 @@ const node = @import("node.zig");
 const audit = @import("audit.zig");
 const sim = @import("simulator.zig");
 const model = @import("model.zig");
+const cuts = @import("powercut.zig");
+const regtest = @import("regtest.zig");
 const journal = @import("journal.zig");
 const transport = @import("transport.zig");
 
@@ -21,11 +23,13 @@ const help =
     \\  inspect NETWORK HEIGHT PATH      inspect a raw block and proof of work
     \\
     \\  simulate SEED [CASES]            replay selected network and crash cases
+    \\  powercut SEED [STEPS]            test reordered, short and failed disk operations
     \\  init NETWORK LOG                 create a new chain at genesis
     \\  status NETWORK LOG               reopen and verify the selected chain
     \\  import NETWORK LOG BLOCK...      verify and commit from raw block files
     \\  sync NETWORK LOG PORT [HEIGHT]   follow a loopback peer
     \\  serve NETWORK LOG PORT           serve one loopback peer (0 selects a port)
+    \\  mine regtest LOG COUNT SEED      append reproducible private blocks and print hex
     \\
     \\NETWORK is mainnet, testnet or regtest. Use an isolated log per chain.
     \\This experimental build may reject valid blocks. Do not use for funds.
@@ -70,6 +74,7 @@ fn dispatch() !void {
         return inspect(network, height, path);
     }
     if (std.mem.eql(u8, operation, "simulate")) return simulation(&args);
+    if (std.mem.eql(u8, operation, "powercut")) return powercut(&args);
     const mode = std.meta.stringToEnum(Operation, operation) orelse return error.InvalidArguments;
     return run_node(mode, &args);
 }
@@ -129,11 +134,11 @@ fn inspect(network: rules.Network, height: u32, path: []const u8) !void {
     );
 }
 
-const Operation = enum { init, status, import, sync, serve };
+const Operation = enum { init, status, import, sync, serve, mine };
 const Params = struct { port: u16 = 0, target: ?u32 = null };
 
 fn options(op: Operation, args: *std.process.ArgIterator) !Params {
-    if (op == .import) return .{};
+    if (op == .import or op == .mine) return .{};
     var params = Params{};
     if (op == .serve or op == .sync) {
         const port = args.next() orelse return error.MissingPort;
@@ -189,6 +194,7 @@ fn run_node(op: Operation, args: *std.process.ArgIterator) !void {
         .init => try std.posix.fsync(dir.fd),
         .status => {},
         .import => try import_files(&host, args),
+        .mine => try mine(&host, args),
         .sync => try progress(try transport.follow(&host, buffers, params.port, params.target)),
         .serve => try progress(try transport.serve(&host, buffers, params.port)),
     }
@@ -217,9 +223,11 @@ fn import_files(host: *node.Production, args: *std.process.ArgIterator) !void {
 
 fn progress(result: transport.Stats) !void {
     try print(
-        "accepted {d} served {d} advertised {d} frames {d} read {d} wrote {d} ms {d}\n",
+        "accepted {d} removed {d} served {d} advertised {d} " ++
+            "frames {d} read {d} wrote {d} ms {d}\n",
         .{
             result.accepted,
+            result.removed,
             result.served,
             result.remote,
             result.frames,
@@ -299,6 +307,57 @@ fn simulation(args: *std.process.ArgIterator) !void {
             changes.rejected,
             changes.reversed,
             &c.display(changes.digest),
+        },
+    );
+}
+
+fn mine(host: *node.Production, args: *std.process.ArgIterator) !void {
+    if (host.network != .regtest) return error.PrivateNetworkOnly;
+    const blocks = args.next() orelse return error.MissingCount;
+    const start = args.next() orelse return error.MissingSeed;
+    if (args.next() != null) return error.InvalidArguments;
+    const count = try std.fmt.parseUnsigned(u32, blocks, 10);
+    if (count < 1 or count > 4096) return error.BadStepCount;
+    if (count >= host.catalog.entries.len - host.catalog.height) return error.CatalogFull;
+    const seed = try std.fmt.parseUnsigned(u64, start, 0);
+    var random = @import("seed.zig").Random{ .state = seed };
+    const before = host.catalog.height;
+    const now = try transport.seconds();
+    var buffer: [512]u8 = undefined;
+    for (0..count) |_| {
+        const params = regtest.Params{ .tag = random.next(), .nonce = random.next() };
+        const bytes = try regtest.candidate(&host.head, params, &buffer);
+        _ = try host.accept(bytes, now);
+        assert(bytes.len < buffer.len);
+        try print("mined {d} {s} {x}\n", .{
+            host.catalog.height, &c.display(host.catalog.tip()), bytes,
+        });
+    }
+    assert(host.catalog.height == before + count);
+}
+
+fn powercut(args: *std.process.ArgIterator) !void {
+    const start = args.next() orelse return error.MissingSeed;
+    const seed = try std.fmt.parseUnsigned(u64, start, 0);
+    const count = try std.fmt.parseUnsigned(u32, args.next() orelse "256", 10);
+    if (args.next() != null) return error.InvalidArguments;
+    const stats = try cuts.run(seed, count);
+    assert(stats.steps == count);
+    assert(stats.final_height <= 6);
+    try print(
+        "Seed {d} steps {d} faults {d} restarts {d} rollbacks {d} short I/O steps {d}\n" ++
+            "Reordered crashes {d}, dropped writes {d}, recovered tails {d}. Digest {s}\n",
+        .{
+            seed,
+            stats.steps,
+            stats.faults_injected,
+            stats.restarts,
+            stats.rollbacks,
+            stats.short_io_steps,
+            stats.reordered_crashes,
+            stats.drop_crashes,
+            stats.recovered_tail_events,
+            &c.display(stats.digest),
         },
     );
 }

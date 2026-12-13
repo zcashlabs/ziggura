@@ -10,6 +10,10 @@
 //!   2. Write the alternating Superblock slot (`generation + 1`) committing the new tail, then
 //!      `sync()`.
 //!
+//! For a branch switch, first sync the rollback record with the length and count of
+//! the entire replacement. Write and sync the candidate suffix, then publish ONE
+//! superblock generation. An interruption can expose only a complete branch.
+//!
 //! Guarantees:
 //!   - Confirmed interior and tail records are verified end-to-end on `open()`. Any checksum,
 //!     seal, padding, sequence, offset, network, journal-id, or parent/ancestor mismatch stops
@@ -39,6 +43,52 @@ pub const record_seal_bytes: u32 = 64;
 pub const max_body_bytes: u32 = c.max_block;
 pub const max_record_bytes: u32 = record_total_bytes(max_body_bytes);
 pub const max_records: u64 = 16_000_000;
+pub const replacement_max: u32 = 160;
+pub const Replacement = struct { hash: Hash, body: []const u8 };
+const intent_bytes: u32 = 24;
+const Intent = struct {
+    count: u32,
+    end: u64,
+
+    fn from_blocks(start: u64, blocks: []const Replacement) Error!Intent {
+        if (blocks.len == 0 or blocks.len > replacement_max) return error.InvalidRollback;
+        var end = std.math.add(u64, start, record_total_bytes(intent_bytes)) catch
+            return error.OffsetOverflow;
+        for (blocks) |item| {
+            if (item.body.len == 0 or item.body.len > max_body_bytes) return error.BodyTooLarge;
+            const size = record_total_bytes(@intCast(item.body.len));
+            end = std.math.add(u64, end, size) catch return error.OffsetOverflow;
+        }
+        assert(end % sector_bytes == 0);
+        assert(end > start);
+        return .{ .count = @intCast(blocks.len), .end = end };
+    }
+
+    fn encode(self: Intent) [intent_bytes]u8 {
+        assert(self.count >= 1 and self.count <= replacement_max);
+        assert(self.end % sector_bytes == 0);
+        var bytes: [intent_bytes]u8 = @splat(0);
+        @memcpy(bytes[0..8], "ZIGFORK1");
+        std.mem.writeInt(u32, bytes[8..12], self.count, .little);
+        std.mem.writeInt(u64, bytes[16..24], self.end, .little);
+        return bytes;
+    }
+
+    fn decode(start: u64, bytes: *const [intent_bytes]u8) Error!Intent {
+        if (!std.mem.eql(u8, bytes[0..8], "ZIGFORK1")) return error.CorruptRecord;
+        if (std.mem.readInt(u32, bytes[12..16], .little) != 0) return error.CorruptRecord;
+        const count = std.mem.readInt(u32, bytes[8..12], .little);
+        const end = std.mem.readInt(u64, bytes[16..24], .little);
+        if (count < 1 or count > replacement_max or end <= start) return error.CorruptRecord;
+        if (end % sector_bytes != 0) return error.CorruptRecord;
+        const prefix = record_total_bytes(intent_bytes);
+        if (end - start < prefix + @as(u64, count) * sector_bytes) return error.CorruptRecord;
+        if (end - start > prefix + @as(u64, count) * max_record_bytes) return error.CorruptRecord;
+        assert(end > start);
+        assert(end >= records_start_offset);
+        return .{ .count = count, .end = end };
+    }
+};
 
 pub const Hash = c.Hash;
 pub const zero_hash: Hash = c.zero;
@@ -203,6 +253,7 @@ pub fn Journal(comptime Store: type) type {
         last_seal: Hash,
         recovered_bytes: u64,
         poisoned: bool,
+        staging: bool = false,
 
         const Self = @This();
 
@@ -325,6 +376,17 @@ pub fn Journal(comptime Store: type) type {
         /// Rolls back the active chain tip to an existing strict ancestor by appending an
         /// immutable rollback record (never edits earlier records in place) and syncing.
         pub fn rollback(self: *Self, target_height: u32, target_hash: Hash) Error!RecordMeta {
+            assert(!self.staging);
+            assert(self.gen <= self.count + 1);
+            return self.rewind(target_height, target_hash, &.{});
+        }
+
+        fn rewind(
+            self: *Self,
+            target_height: u32,
+            target_hash: Hash,
+            intent: []const u8,
+        ) Error!RecordMeta {
             if (self.poisoned) return error.Poisoned;
             self.assert_invariants();
             if (!self.active_tip.has_genesis) return error.EmptyJournal;
@@ -350,9 +412,61 @@ pub fn Journal(comptime Store: type) type {
                 self.active_tip.hash,
                 self.active_tip.block_offset,
                 ancestor_offset,
-                &.{},
+                intent,
                 new_tip,
             );
+        }
+
+        /// Write a verified replacement branch as one durable decision. During staging
+        /// the original handle and both committed slots remain untouched.
+        pub fn replace(
+            self: *Self,
+            height: u32,
+            ancestor: Hash,
+            blocks: []const Replacement,
+        ) Error!void {
+            if (self.poisoned) return error.Poisoned;
+            const intent = try Intent.from_blocks(self.tail_offset, blocks);
+            if (self.count + 1 + blocks.len > max_records) return error.JournalFull;
+            if (height >= self.active_tip.height) return error.InvalidRollback;
+            if (height > std.math.maxInt(u32) - intent.count) return error.HeightOverflow;
+            var draft = self.*;
+            draft.staging = true;
+            const bytes = intent.encode();
+            _ = draft.rewind(height, ancestor, &bytes) catch |err| {
+                self.poisoned = draft.poisoned;
+                return err;
+            };
+            errdefer self.poisoned = true;
+            try draft.store.sync();
+            for (blocks) |item| {
+                const tip_before = draft.active_tip;
+                _ = try draft.append(tip_before.height + 1, item.hash, tip_before.hash, item.body);
+            }
+            assert(draft.active_tip.height == height + intent.count);
+            assert(draft.tail_offset == intent.end);
+            assert(draft.gen == self.gen);
+            try draft.store.sync();
+            draft.gen += 1;
+            draft.staging = false;
+            const next = draft.current_superblock();
+            var out: [superblock_bytes]u8 = undefined;
+            encode_superblock(&next, &out);
+            try draft.write_all(superblock_slot_offset(next.slot_index), &out);
+            try draft.store.sync();
+            draft.assert_invariants();
+            self.* = draft;
+        }
+
+        fn read_intent(self: *Self, start: u64, digest: Hash) Error!Intent {
+            assert(start >= records_start_offset);
+            assert(start % sector_bytes == 0);
+            var bytes: [intent_bytes]u8 = undefined;
+            try self.read_exact(start + record_header_bytes, &bytes);
+            if (!std.mem.eql(u8, &digest, &compute_body_digest(&bytes))) {
+                return error.ChecksumMismatch;
+            }
+            return Intent.decode(start, &bytes);
         }
 
         /// Reads and fully verifies the committed record at `offset` into caller `scratch`.
@@ -457,7 +571,7 @@ pub fn Journal(comptime Store: type) type {
         }
 
         pub fn record_count(self: *const Self) u64 {
-            assert(self.gen == self.count + 1);
+            assert(self.gen <= self.count + 1);
             assert(self.count <= max_records);
             return self.count;
         }
@@ -470,7 +584,7 @@ pub fn Journal(comptime Store: type) type {
 
         pub fn generation(self: *const Self) u64 {
             assert(self.gen >= 1);
-            assert(self.gen == self.count + 1);
+            assert(self.gen <= self.count + 1);
             return self.gen;
         }
 
@@ -495,7 +609,7 @@ pub fn Journal(comptime Store: type) type {
         fn assert_invariants(self: *const Self) void {
             assert(self.gen >= 1);
             assert(self.count <= max_records);
-            assert(self.gen == self.count + 1);
+            assert(self.gen <= self.count + 1);
             assert(self.tail_offset >= records_start_offset);
             assert(self.tail_offset % sector_bytes == 0);
             assert(self.active_tip.has_genesis == (self.count > 0));
@@ -512,7 +626,7 @@ pub fn Journal(comptime Store: type) type {
 
         fn current_superblock(self: *const Self) Superblock {
             assert(self.gen >= 1);
-            assert(self.gen == self.count + 1);
+            assert(self.gen <= self.count + 1);
             return .{
                 .network = self.net,
                 .slot_index = superblock_slot_for_generation(self.gen),
@@ -563,7 +677,7 @@ pub fn Journal(comptime Store: type) type {
         ) Error!RecordMeta {
             assert(!self.poisoned);
             assert(body.len <= max_body_bytes);
-            if (kind == .rollback) assert(body.len == 0);
+            if (kind == .rollback) assert(body.len == 0 or body.len == intent_bytes);
 
             const body_len: u32 = @intCast(body.len);
             const next_tail = std.math.add(
@@ -588,22 +702,17 @@ pub fn Journal(comptime Store: type) type {
             });
             var seal_buf: [record_seal_bytes]u8 = undefined;
             const seal_digest = encode_record_seal(&header, &seal_buf);
-            var super_buf: [superblock_bytes]u8 = undefined;
-            const next_slot = self.encode_next_superblock(
-                next_tail,
-                new_tip,
-                seal_digest,
-                &super_buf,
-            );
-
-            // Any write or sync failure leaves media state unverified and poisons this handle.
+            // Poison on uncertainty. A staged branch syncs once at the group boundary.
             errdefer self.poisoned = true;
             try self.write_record_bytes(&header, body, &seal_buf);
-            try self.store.sync();
-            try self.write_all(superblock_slot_offset(next_slot), &super_buf);
-            try self.store.sync();
-
-            self.gen += 1;
+            if (!self.staging) {
+                var out: [superblock_bytes]u8 = undefined;
+                const slot = self.encode_next_superblock(next_tail, new_tip, seal_digest, &out);
+                try self.store.sync();
+                try self.write_all(superblock_slot_offset(slot), &out);
+                try self.store.sync();
+                self.gen += 1;
+            }
             self.count += 1;
             self.tail_offset = next_tail;
             self.active_tip = new_tip;
@@ -662,6 +771,8 @@ pub fn Journal(comptime Store: type) type {
             var seq: u64 = 0;
             var prev_seal: Hash = zero_hash;
             var replay_tip: Tip = .{};
+            var generations: u64 = 1;
+            var group = Intent{ .count = 0, .end = 0 };
 
             for (0..max_records) |_| {
                 if (offset == self.tail_offset) break;
@@ -671,11 +782,24 @@ pub fn Journal(comptime Store: type) type {
                     prev_seal,
                     &replay_tip,
                 );
+                if (group.count != 0) {
+                    if (meta.kind != .block) return error.CorruptRecord;
+                    group.count -= 1;
+                    if (group.count == 0 and offset + meta.total_bytes != group.end) {
+                        return error.CorruptRecord;
+                    }
+                } else {
+                    generations += 1;
+                    if (meta.kind == .rollback and meta.body_bytes == intent_bytes) {
+                        group = try self.read_intent(offset, meta.body_digest);
+                    }
+                }
                 offset += meta.total_bytes;
                 seq += 1;
                 prev_seal = meta.seal_digest;
             }
             if (offset != self.tail_offset) return error.CorruptRecord;
+            if (group.count != 0 or generations != self.gen) return error.SuperblockMismatch;
             if (seq != self.count) return error.SuperblockMismatch;
             if (replay_tip.has_genesis != self.active_tip.has_genesis) {
                 return error.SuperblockMismatch;
@@ -794,7 +918,13 @@ pub fn Journal(comptime Store: type) type {
                             self.tail_offset,
                             record_total_bytes(hdr.body_bytes),
                         ) catch return error.StaleGeneration;
-                        if (file_size > rec_end) return error.StaleGeneration;
+                        if (file_size > rec_end) {
+                            if (hdr.kind != .rollback or hdr.body_bytes != intent_bytes) {
+                                return error.StaleGeneration;
+                            }
+                            const intent = try self.read_intent(self.tail_offset, hdr.body_digest);
+                            if (file_size > intent.end) return error.StaleGeneration;
+                        }
                     } else if (tail_len > max_record_bytes) {
                         return error.CorruptTail;
                     }
@@ -1030,7 +1160,7 @@ fn superblock_slot_for_generation(gen: u64) u32 {
 
 fn encode_superblock(sb: *const Superblock, out: *[superblock_bytes]u8) void {
     assert(sb.generation >= 1);
-    assert(sb.generation == sb.record_count + 1);
+    assert(sb.generation <= sb.record_count + 1);
     assert(sb.slot_index == superblock_slot_for_generation(sb.generation));
     assert(sb.committed_tail >= records_start_offset);
     assert(sb.committed_tail % sector_bytes == 0);
@@ -1094,7 +1224,7 @@ fn decode_superblock(raw: *const [superblock_bytes]u8, expected_slot: u32) SlotP
         .last_seal_digest = raw[112..144].*,
     };
     if (!validate_superblock_fields(&sb, has_genesis_raw)) return .corrupt;
-    assert(sb.generation == sb.record_count + 1);
+    assert(sb.generation <= sb.record_count + 1);
     return .{ .valid = sb };
 }
 
@@ -1102,7 +1232,8 @@ fn validate_superblock_fields(sb: *const Superblock, has_genesis_raw: u32) bool 
     assert(sb.slot_index <= 1);
     if (sb.generation == 0) return false;
     if (sb.record_count > max_records) return false;
-    if (sb.generation != sb.record_count + 1) return false;
+    if (sb.generation > sb.record_count + 1) return false;
+    if ((sb.generation == 1) != (sb.record_count == 0)) return false;
     if (superblock_slot_for_generation(sb.generation) != sb.slot_index) return false;
     if (sb.committed_tail < records_start_offset) return false;
     if (sb.committed_tail % sector_bytes != 0) return false;
@@ -1138,7 +1269,7 @@ fn select_superblock(slot0: SlotParse, slot1: SlotParse) Error!Superblock {
                 const low = if (s0.generation > s1.generation) s1 else s0;
                 if (high.generation != low.generation + 1) return error.StaleGeneration;
                 if (high.committed_tail <= low.committed_tail) return error.CorruptSuperblock;
-                assert(high.record_count == low.record_count + 1);
+                if (high.record_count <= low.record_count) return error.CorruptSuperblock;
                 return high;
             },
             else => {
@@ -1195,7 +1326,9 @@ fn encode_record_header_body(header: *const RecordHeader, out: *[record_header_b
     assert(header.body_bytes <= max_body_bytes);
     assert(header.record_offset >= records_start_offset);
     assert(header.record_offset % sector_bytes == 0);
-    if (header.kind == .rollback) assert(header.body_bytes == 0);
+    if (header.kind == .rollback) {
+        assert(header.body_bytes == 0 or header.body_bytes == intent_bytes);
+    }
 
     @memset(out, 0);
     @memcpy(out[0..8], &record_magic);
@@ -1274,7 +1407,9 @@ fn validate_record_header_fields(header: *const RecordHeader) Error!void {
         },
         .rollback => {
             if (header.seq == 0) return error.InvalidGenesis;
-            if (header.body_bytes != 0) return error.CorruptRecord;
+            if (header.body_bytes != 0 and header.body_bytes != intent_bytes) {
+                return error.CorruptRecord;
+            }
             if (header.parent_offset < records_start_offset) return error.CorruptRecord;
             if (header.parent_offset >= header.record_offset) return error.CorruptRecord;
             if (header.parent_offset % sector_bytes != 0) return error.CorruptRecord;
@@ -2448,4 +2583,79 @@ test "seeded property tests: random appends, rollbacks, torn/reordered crashes a
     for ([_]u64{ 0x5a61_6b75_7261_2026, 0x1337_c0de_cafe_beef, 0x9e37_79b9_7f4a_7c15 }) |seed| {
         try run_seeded_property_sim(seed, staged, durable);
     }
+}
+
+fn replacement_history(disk: *FaultStore) Error!FaultJournal {
+    var log = try FaultJournal.init(disk, .{ .network = .regtest, .journal_id = @splat(22) });
+    _ = try log.append(0, @splat(1), zero_hash, "one");
+    _ = try log.append(1, @splat(2), @splat(1), "two");
+    _ = try log.append(2, @splat(3), @splat(2), "three");
+    assert(log.record_count() == 3);
+    assert(log.tip().height == 2);
+    return log;
+}
+
+const replacement_blocks = [_]Replacement{
+    .{ .hash = @splat(4), .body = "new two" },
+    .{ .hash = @splat(5), .body = "new three" },
+    .{ .hash = @splat(6), .body = "new four" },
+};
+
+test "replacement exposes one generation across rollback and all new blocks" {
+    var staged: [16384]u8 = undefined;
+    var stable: [16384]u8 = undefined;
+    var disk = FaultStore.init(&staged, &stable);
+    var log = try replacement_history(&disk);
+    const before = log.generation();
+    const wrong = log.replace(0, @splat(9), &replacement_blocks);
+    try std.testing.expectError(error.UnknownAncestor, wrong);
+    try std.testing.expect(!log.is_poisoned());
+    try log.replace(0, @splat(1), &replacement_blocks);
+    try std.testing.expectEqual(before + 1, log.generation());
+    try std.testing.expectEqual(7, log.record_count());
+    disk.crash_drop_unflushed();
+    var next = try FaultJournal.open(&disk, .{ .network = .regtest });
+    try std.testing.expectEqual(log.tip(), next.tip());
+    try std.testing.expectEqual(3, next.tip().height);
+    try std.testing.expectEqual(@as(Hash, @splat(6)), next.tip().hash);
+    _ = try next.append(4, @splat(7), @splat(6), "next");
+    _ = try next.rollback(2, @splat(5));
+    const last = try FaultJournal.open(&disk, .{ .network = .regtest });
+    try std.testing.expectEqual(before + 3, last.generation());
+    try std.testing.expectEqual(9, last.record_count());
+    try std.testing.expectEqual(2, last.tip().height);
+}
+
+test "replacement all byte cuts and all three sync failures expose only complete tips" {
+    var staged: [16384]u8 = undefined;
+    var stable: [16384]u8 = undefined;
+    // The intent, three short blocks and superblock occupy exactly five sectors.
+    const writes = 5 * sector_bytes;
+    var updated: u32 = 0;
+    for (0..writes + 4) |cut| {
+        var disk = FaultStore.init(&staged, &stable);
+        var log = try replacement_history(&disk);
+        if (cut <= writes) {
+            disk.fail_write_after_bytes = cut;
+        } else {
+            disk.fail_sync_countdown = @intCast(cut - writes - 1);
+        }
+        try std.testing.expectError(error.IoError, log.replace(0, @splat(1), &replacement_blocks));
+        try std.testing.expect(log.is_poisoned());
+        try std.testing.expectEqual(2, log.tip().height);
+        var random = std.Random.DefaultPrng.init(0x7000 + cut);
+        disk.crash_reordered(random.random());
+        disk.clear_faults();
+        const recovered = try FaultJournal.open(&disk, .{ .network = .regtest });
+        if (recovered.tip().height == 3) {
+            updated += 1;
+            try std.testing.expectEqual(@as(Hash, @splat(6)), recovered.tip().hash);
+            try std.testing.expectEqual(7, recovered.record_count());
+        } else {
+            try std.testing.expectEqual(2, recovered.tip().height);
+            try std.testing.expectEqual(@as(Hash, @splat(3)), recovered.tip().hash);
+            try std.testing.expectEqual(3, recovered.record_count());
+        }
+    }
+    try std.testing.expect(updated < writes);
 }

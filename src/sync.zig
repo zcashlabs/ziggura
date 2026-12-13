@@ -34,6 +34,45 @@ comptime {
     assert(block_inventory_limit * 36 + 3 <= response_bytes);
 }
 
+pub const Start = struct { parent: u32, payload: []const u8 };
+
+// A sparse block locator may match before the true fork point. Skip only a
+// connected sequence of already verified headers. Never skip new work.
+pub fn start_at(
+    catalog: *const Catalog,
+    payload: []const u8,
+    out: *[response_bytes]u8,
+) Error!Start {
+    if (payload.len > out.len) return error.HeaderLimit;
+    var reader = try c.Reader.init(payload);
+    const length = try reader.compact();
+    if (length > header_limit) return error.HeaderLimit;
+    var height = catalog.height;
+    for (0..@intCast(length)) |i| {
+        const offset = reader.pos;
+        const header = try block.Header.read(&reader, catalog.network);
+        if (try reader.compact() != 0) return error.NonzeroCount;
+        if (i == 0) height = catalog.height_of(header.parent) orelse return error.WrongParent;
+        if (!std.mem.eql(u8, &header.parent, &catalog.entries[height].hash)) {
+            return error.WrongParent;
+        }
+        const extending = height == catalog.height;
+        if (extending or !std.mem.eql(u8, &header.hash, &catalog.entries[height + 1].hash)) {
+            const remaining = payload[offset..];
+            assert(remaining.len < out.len);
+            assert(length - i >= 1);
+            out[0] = @intCast(length - i);
+            @memcpy(out[1..][0..remaining.len], remaining);
+            return .{ .parent = height, .payload = out[0 .. remaining.len + 1] };
+        }
+        height += 1;
+    }
+    if (reader.left() != 0) return error.TrailingData;
+    // The entire response is a known prefix, including the empty response.
+    out[0] = 0;
+    return .{ .parent = catalog.height, .payload = out[0..1] };
+}
+
 pub const Download = struct {
     phase: enum { idle, headers, body, complete } = .idle,
     expected: [header_limit]c.Hash = undefined,

@@ -10,8 +10,9 @@ const idx = @import("index.zig");
 const book = @import("catalog.zig");
 const block = @import("block.zig");
 const journal = @import("journal.zig");
+const branch = @import("branch.zig");
 
-pub const Error = ledger.Error || journal.Error || book.Error || error{
+pub const Error = branch.Error || error{
     InconsistentLog,
     RecoveryRequired,
 };
@@ -38,11 +39,15 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
     const Journal = journal.Journal(Store);
     return struct {
         const Self = @This();
-        pub const Memory = struct {
+        const Bank = struct {
             index: idx.Memory(limits.index),
             entries: [limits.blocks]book.Entry,
-            offsets: [limits.blocks]u64,
             bytes: [limits.bytes]u8,
+        };
+        pub const Memory = struct {
+            banks: [2]Bank,
+            candidate: branch.Candidate,
+            offsets: [limits.blocks]u64,
             scratch: [c.max_block]u8,
             work: ledger.Workspace,
         };
@@ -54,6 +59,9 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
         index: idx.Index,
         head: ledger.State,
         stopped: bool,
+        side: u1,
+        lease: u64,
+        competing: bool,
 
         pub fn open(
             self: *Self,
@@ -65,6 +73,7 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
         ) Error!void {
             self.stopped = true;
             self.memory = memory;
+            self.lease = 0;
             memory.work.verification.init();
             self.network = network;
             const net: journal.Network = switch (network) {
@@ -89,8 +98,11 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
         fn recover(self: *Self, now: u64, generation: u64) Error!void {
             self.stopped = true;
             const mem = self.memory;
-            self.catalog = try book.Catalog.init(self.network, &mem.entries, &mem.bytes);
-            self.index = mem.index.init(self.catalog.tip());
+            self.side = 0;
+            self.competing = false;
+            const bank = &mem.banks[self.side];
+            self.catalog = try book.Catalog.init(self.network, &bank.entries, &bank.bytes);
+            self.index = bank.index.init(self.catalog.tip());
             self.index.stamp.generation = generation;
             self.head = try ledger.State.init(self.network, &self.index);
             const tip = self.log.tip();
@@ -179,6 +191,73 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             assert(self.head.chain.height == height);
             const work = &self.memory.work;
             return work.stats;
+        }
+
+        pub fn open_fork(self: *Self, height: u32, now: u64) Error!branch.Lease {
+            if (self.stopped) return error.RecoveryRequired;
+            self.check();
+            if (self.lease == std.math.maxInt(u64)) return error.GenerationExhausted;
+            self.lease += 1;
+            self.competing = false;
+            const bank = &self.memory.banks[self.side ^ 1];
+            const fork = &self.memory.candidate;
+            fork.catalog = try book.Catalog.init(self.network, &bank.entries, &bank.bytes);
+            fork.coins = bank.index.init(fork.catalog.tip());
+            try fork.derive(&self.memory.work, &self.catalog, height, now);
+            self.competing = true;
+            assert(fork.base == height);
+            assert(self.index.table.ptr != fork.coins.table.ptr);
+            return .{ .parent = self.index.stamp, .sequence = self.lease };
+        }
+
+        pub fn candidate(self: *Self, lease: branch.Lease) Error!*branch.Candidate {
+            if (self.stopped) return error.RecoveryRequired;
+            if (!self.competing or self.lease != lease.sequence) return error.StaleLease;
+            if (!self.index.stamp.same(lease.parent)) return error.StaleParent;
+            assert(self.memory.candidate.base < self.catalog.height);
+            assert(self.memory.candidate.catalog.network == self.network);
+            return &self.memory.candidate;
+        }
+
+        pub fn extend_fork(
+            self: *Self,
+            lease: branch.Lease,
+            bytes: []const u8,
+            now: u64,
+        ) Error!void {
+            const fork = try self.candidate(lease);
+            const height = fork.catalog.height;
+            try fork.extend(&self.memory.work, &self.catalog, bytes, now);
+            assert(fork.catalog.height == height + 1);
+            assert(self.index.stamp.same(lease.parent));
+        }
+
+        pub fn select_fork(self: *Self, lease: branch.Lease) Error!u32 {
+            const fork = try self.candidate(lease);
+            const removed = self.catalog.height - fork.base;
+            if (self.index.stamp.generation == std.math.maxInt(u64)) {
+                return error.GenerationExhausted;
+            }
+            var records: [journal.replacement_max]journal.Replacement = undefined;
+            const blocks = try fork.replacement(self.head.chain.work, &records);
+            const ancestor = self.catalog.entries[fork.base].hash;
+            self.check();
+            self.log.replace(fork.base, ancestor, blocks) catch |err| {
+                self.stopped = self.log.is_poisoned();
+                return err;
+            };
+            self.side ^= 1;
+            self.competing = false;
+            self.catalog = fork.catalog;
+            self.head = fork.head;
+            self.index = fork.coins;
+            self.index.stamp.generation = lease.parent.generation + 1;
+            self.index.state = .idle;
+            self.index.changed = 0;
+            self.check();
+            assert(removed >= 1);
+            assert(!self.index.stamp.same(lease.parent));
+            return removed;
         }
 
         pub fn rollback(self: *Self, height: u32, now: u64) Error!void {
@@ -282,4 +361,86 @@ test "node rejection during late commitment verification leaves no change" {
     try testing.expectEqual(count, node.index.live);
     _ = try node.accept(reg2, never);
     try testing.expectEqual(2, node.catalog.height);
+}
+
+fn divergent(node: *Trial, lease: branch.Lease, tag: u64) !void {
+    const fork = try node.candidate(lease);
+    const old = node.index.stamp;
+    var buffer: [512]u8 = undefined;
+    const bytes = try @import("regtest.zig").candidate(
+        &fork.head,
+        .{ .tag = tag, .nonce = 123 },
+        &buffer,
+    );
+    try node.extend_fork(lease, bytes, never);
+    assert(old.same(node.index.stamp));
+    assert(node.catalog.height == node.head.chain.height);
+}
+
+test "competing branches cannot steal another lease or publish an equal-work replacement" {
+    const mem = try testing.allocator.create(Trial.Memory);
+    defer testing.allocator.destroy(mem);
+    var volatile_bytes: [32768]u8 = undefined;
+    var stable: [32768]u8 = undefined;
+    var disk = journal.FaultStore.init(&volatile_bytes, &stable);
+    var node: Trial = undefined;
+    try node.open(mem, &disk, .regtest, known_id, never);
+    _ = try node.accept(reg1, never);
+    _ = try node.accept(reg2, never);
+    const stale = try node.open_fork(1, never);
+    try divergent(&node, stale, 1);
+    _ = try node.accept(reg3, never);
+    try testing.expectError(error.StaleParent, node.select_fork(stale));
+    const first = try node.open_fork(1, never);
+    try testing.expectError(error.SameChain, node.extend_fork(first, reg2, never));
+    const second = try node.open_fork(1, never);
+    try testing.expectError(error.StaleLease, node.select_fork(first));
+    const count = node.log.record_count();
+    const old_stamp = node.index.stamp;
+    try divergent(&node, second, 2);
+    try testing.expectError(error.InsufficientWork, node.select_fork(second));
+    try divergent(&node, second, 3);
+    try testing.expectError(error.InsufficientWork, node.select_fork(second));
+    try testing.expectEqual(count, node.log.record_count());
+    try divergent(&node, second, 4);
+    try testing.expect(node.index.stamp.same(old_stamp));
+    try testing.expectEqual(2, try node.select_fork(second));
+    try testing.expectError(error.StaleLease, node.select_fork(second));
+    try testing.expectEqual(count + 4, node.log.record_count());
+    const changed = node.catalog.tip();
+    const balances = node.head.balances;
+    disk.crash_drop_unflushed();
+    try node.open(mem, &disk, .regtest, known_id, never);
+    try testing.expectEqual(4, node.catalog.height);
+    try testing.expectEqual(changed, node.catalog.tip());
+    try testing.expectEqual(balances, node.head.balances);
+}
+
+test "branch switch sync failure leaves selected memory and durable parent unchanged" {
+    const mem = try testing.allocator.create(Trial.Memory);
+    defer testing.allocator.destroy(mem);
+    var volatile_bytes: [32768]u8 = undefined;
+    var stable: [32768]u8 = undefined;
+    var disk = journal.FaultStore.init(&volatile_bytes, &stable);
+    var node: Trial = undefined;
+    try node.open(mem, &disk, .regtest, known_id, never);
+    _ = try node.accept(reg1, never);
+    _ = try node.accept(reg2, never);
+    const old = node.catalog.tip();
+    const coins = node.index.live;
+    for (0..3) |failed| {
+        const lease = try node.open_fork(1, never);
+        try divergent(&node, lease, 77);
+        try divergent(&node, lease, 88);
+        disk.fail_sync_countdown = @intCast(failed);
+        try testing.expectError(error.IoError, node.select_fork(lease));
+        try testing.expect(node.stopped);
+        try testing.expectEqual(old, node.catalog.tip());
+        try testing.expectEqual(coins, node.index.live);
+        disk.crash_drop_unflushed();
+        disk.clear_faults();
+        try node.open(mem, &disk, .regtest, known_id, never);
+        try testing.expectEqual(old, node.catalog.tip());
+        try testing.expectEqual(coins, node.index.live);
+    }
 }
