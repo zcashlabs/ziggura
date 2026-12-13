@@ -47,19 +47,17 @@ comptime {
 pub const Error = bridge.Error || sapling_auth.Error || orchard_auth.Error ||
     orchard_recovery.Error || groth16.Error || halo_keys.Error || halo.Error;
 
-/// Reusable caller-owned shielded cryptographic verification state (~3 MiB, zero heap).
+/// Reusable caller-owned shielded cryptographic verification state (zero heap).
 pub const ShieldedWorkspace = struct {
     groth_keys: groth16.Keys,
-    halo_keys: halo.Keys,
-    halo_loaded: bool,
+    proofs: halo.Verifier,
     prover_inputs: [max_actions]halo.Statement,
-    halo_scratch: halo.Workspace,
 
     pub fn init(self: *ShieldedWorkspace) void {
         comptime assert(@sizeOf(halo.Statement) == 320);
         comptime assert(max_actions == 330);
         self.groth_keys.initialized = false;
-        self.halo_loaded = false;
+        self.proofs.init();
     }
 
     pub fn ensure_groth_keys(self: *ShieldedWorkspace) Error!void {
@@ -68,15 +66,6 @@ pub const ShieldedWorkspace = struct {
         }
         assert(self.groth_keys.initialized);
         assert(!self.groth_keys.sapling_spend.neg_gamma_g2.infinity);
-    }
-
-    pub fn ensure_halo_keys(self: *ShieldedWorkspace) Error!void {
-        if (!self.halo_loaded) {
-            try self.halo_keys.init(.post_nu6_3);
-            self.halo_loaded = true;
-        }
-        assert(self.halo_loaded);
-        assert(self.halo_keys.version == .post_nu6_3);
     }
 };
 
@@ -350,14 +339,13 @@ pub fn verify_action_proof(
         .ironwood => .ironwood,
         .sapling => return error.InvalidPoolVersion,
     };
-    try work.ensure_halo_keys();
     const statements = work.prover_inputs[0..bundle.count];
     for (statements, 0..) |*slot, pos| {
         slot.* = try orchard_auth.statement(bundle, @intCast(pos), auth_pool, true);
     }
     assert(statements.len == bundle.count);
-    assert(work.halo_keys.version == .post_nu6_3);
-    try halo.verify(&work.halo_scratch, &work.halo_keys, .post_nu6_3, statements, bundle.proof);
+    try work.proofs.check(.post_nu6_3, statements, bundle.proof);
+    assert(work.proofs.loaded == .post_nu6_3);
 }
 
 /// Full v7 Orchard or Ironwood verification: RedPallas Variant 0 signatures + Halo 2 proof.

@@ -134,7 +134,7 @@ test "template topological parent-child chain, filtering, fee claim, and real le
     defer testing.allocator.destroy(lwork);
     const rwork = try testing.allocator.create(regtest.Workspace);
     defer testing.allocator.destroy(rwork);
-    lwork.verification.init();
+    lwork.init();
 
     const chain = try headers.Chain.init(.regtest);
     var index = idx_mem.init(chain.tip);

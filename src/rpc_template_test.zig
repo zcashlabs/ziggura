@@ -310,7 +310,7 @@ test "known local Canopy regtest-1..6 blocks verify every getblocktemplate & get
     defer testing.allocator.destroy(pool_mem);
     const lwork = try testing.allocator.create(ledger.Workspace);
     defer testing.allocator.destroy(lwork);
-    lwork.verification.init();
+    lwork.init();
 
     const chain = try headers.Chain.init(.regtest);
     var index = idx_mem.init(chain.tip);
@@ -413,7 +413,7 @@ test "generated Canopy template with parent-child mempool chain reports depends,
     defer testing.allocator.destroy(lwork);
     const rwork = try testing.allocator.create(regtest.Workspace);
     defer testing.allocator.destroy(rwork);
-    lwork.verification.init();
+    lwork.init();
 
     const chain = try headers.Chain.init(.regtest);
     var index = idx_mem.init(chain.tip);
@@ -517,7 +517,7 @@ test "generated Modern Regtest chain heights 1..26 crosses NU7 v6 to NU8 v7 clea
     defer testing.allocator.destroy(lwork);
     const rwork = try testing.allocator.create(regtest.Workspace);
     defer testing.allocator.destroy(rwork);
-    lwork.verification.init();
+    lwork.init();
 
     const chain = try headers.Chain.init(.regtest);
     var index = idx_mem.init(chain.tip);
@@ -616,7 +616,7 @@ test "real Mainnet NU7 transactions from fixtures/nu7.zref encode in Modern Regt
     defer testing.allocator.destroy(pool_mem);
     const lwork = try testing.allocator.create(ledger.Workspace);
     defer testing.allocator.destroy(lwork);
-    lwork.verification.init();
+    lwork.init();
 
     const chain = try headers.Chain.init(.regtest);
     var index = idx_mem.init(chain.tip);
@@ -693,7 +693,7 @@ test "NU8 v7 multi-tx block with shielded, legacy, and PQ+NSM-burn txs validates
     defer testing.allocator.destroy(lwork);
     const rwork = try testing.allocator.create(regtest.Workspace);
     defer testing.allocator.destroy(rwork);
-    lwork.verification.init();
+    lwork.init();
 
     const chain = try headers.Chain.init(.regtest);
     var index = idx_mem.init(chain.tip);
@@ -777,7 +777,7 @@ test "known modern-shielded-1..2 and contiguous .lab/modern/1..26 blocks validat
     defer testing.allocator.destroy(pool_mem);
     const lwork = try testing.allocator.create(ledger.Workspace);
     defer testing.allocator.destroy(lwork);
-    lwork.verification.init();
+    lwork.init();
 
     const pool = pool_mem.init();
     const out_buf = try testing.allocator.alloc(u8, 65_536);
@@ -1105,7 +1105,7 @@ test "negative consensus cases: epoch mismatch, missing parent tx, bad coinbase,
     // 8) TimeExceedsMaxSinceMedian at height 2 and non-zero networksolps on 1s interval.
     const lwork = try testing.allocator.create(ledger.Workspace);
     defer testing.allocator.destroy(lwork);
-    lwork.verification.init();
+    lwork.init();
     var fast_cand_buf: [512]u8 = undefined;
     const fast_t1 = reg_parent.chain.samples[0].time + 1;
     const fast_b1 = try regtest.candidate(
@@ -1148,7 +1148,7 @@ test "v7 mempool fee mismatch fails closed with MempoolMismatch" {
     defer testing.allocator.destroy(lwork);
     const rwork = try testing.allocator.create(regtest.Workspace);
     defer testing.allocator.destroy(rwork);
-    lwork.verification.init();
+    lwork.init();
 
     const chain = try headers.Chain.init(.regtest);
     var index = idx_mem.init(chain.tip);

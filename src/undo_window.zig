@@ -621,7 +621,7 @@ fn make_regtest_block(
 test "undo_window: exact reference crosscheck across regtest-1..6 and height 0" {
     const arena = try testing.allocator.create(RegtestArena);
     defer testing.allocator.destroy(arena);
-    arena.work.verification.init();
+    arena.work.init();
 
     try init_bank(&arena.mem[0], &arena.indices[0], &arena.heads[0], &arena.win[0]);
     for (reg_blocks, 1..) |blk, h| {
@@ -683,7 +683,7 @@ test "undo_window: exact reference crosscheck across regtest-1..6 and height 0" 
 test "undo_window: consecutive fork-after-fork with select_fork generation re-tagging" {
     const arena = try testing.allocator.create(RegtestArena);
     defer testing.allocator.destroy(arena);
-    arena.work.verification.init();
+    arena.work.init();
 
     var side: u1 = 0;
     try init_bank(&arena.mem[0], &arena.indices[0], &arena.heads[0], &arena.win[0]);
@@ -815,7 +815,7 @@ test "undo_window: consecutive fork-after-fork with select_fork generation re-ta
 test "undo_window: exact 100-block depth boundary and ring eviction at height 105" {
     const arena = try testing.allocator.create(RegtestArena);
     defer testing.allocator.destroy(arena);
-    arena.work.verification.init();
+    arena.work.init();
 
     try init_bank(&arena.mem[0], &arena.indices[0], &arena.heads[0], &arena.win[0]);
 

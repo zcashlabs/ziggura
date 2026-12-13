@@ -113,6 +113,14 @@ pub const Workspace = struct {
     sprout_mem: sprout_ledger.WorkspaceMemory,
     typed_mem: typed.Workspace,
 
+    /// Initialize both authorization paths before any block or mempool transaction.
+    pub fn init(self: *Workspace) void {
+        self.verification.init();
+        self.typed_mem.init();
+        assert(self.verification.proofs.loaded == null);
+        assert(self.typed_mem.shielded.proofs.loaded == null);
+    }
+
     pub fn prepare(
         self: *Workspace,
         index: *idx.Index,
@@ -210,7 +218,6 @@ pub const Workspace = struct {
         );
         if (!context.active.at_least(.nu8)) return error.Version;
         const work = &self.typed_mem;
-        work.init();
         const result = try typed.apply(
             index,
             &self.next.notes,
@@ -447,7 +454,7 @@ test "published state follows known blocks on two networks" {
     });
     const work = try std.testing.allocator.create(Workspace);
     defer std.testing.allocator.destroy(work);
-    work.verification.init();
+    work.init();
     inline for (.{ rules.Network.mainnet, rules.Network.regtest }) |network| {
         const chain = try headers.Chain.init(network);
         var storage: Memory = undefined;
@@ -652,7 +659,7 @@ test "ledger prepare rolls back UTXOs and Sprout tag-7 writes on bad proof and Z
     });
     const work = try std.testing.allocator.create(Workspace);
     defer std.testing.allocator.destroy(work);
-    work.verification.init();
+    work.init();
 
     const chain = try headers.Chain.init(.regtest);
     var storage: Memory = undefined;
@@ -767,7 +774,7 @@ test "ledger apply_transaction verifies real Mainnet V2 BCTV14 tx, persists tag 
     });
     const work = try std.testing.allocator.create(Workspace);
     defer std.testing.allocator.destroy(work);
-    work.verification.init();
+    work.init();
 
     const chain = try headers.Chain.init(.mainnet);
     var storage: Memory = undefined;

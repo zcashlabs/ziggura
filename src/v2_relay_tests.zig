@@ -319,7 +319,7 @@ const AdmissionHost = struct {
 
     fn create() !*AdmissionHost {
         const a = try testing.allocator.create(AdmissionHost);
-        a.work.verification.init();
+        a.work.init();
         a.coins = a.backing.init((try headers.Chain.init(.regtest)).tip);
         a.parent = try ledger.State.init(.regtest, &a.coins);
         a.parent.chain.height = 3;

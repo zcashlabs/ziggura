@@ -154,7 +154,7 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             self.lease = 0;
             self.fork_cache_hits = 0;
             self.fork_replays = 0;
-            memory.work.verification.init();
+            memory.work.init();
             self.network = network;
             const net: journal.Network = switch (network) {
                 .mainnet => .mainnet,

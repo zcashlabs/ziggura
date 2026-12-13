@@ -727,7 +727,7 @@ fn seed_nu7_host(
     recording: []const u8,
 ) !reference.Reader {
     var reader = try reference.Reader.init(recording);
-    mem.work.verification.init();
+    mem.work.init();
     host.memory = mem;
     host.network = .mainnet;
     host.stopped = false;
@@ -1447,7 +1447,7 @@ test "legacy v1, v2, v3 MSG_TX relay and pre-NU5 ZIP 239 MSG_WTX gating" {
 
     for (epochs) |tc| {
         for ([_]*SeededNode{ a, b }, 0..) |peer_node, side| {
-            peer_node.host_mem.work.verification.init();
+            peer_node.host_mem.work.init();
             peer_node.host.memory = &peer_node.host_mem;
             peer_node.host.network = .mainnet;
             peer_node.host.stopped = false;

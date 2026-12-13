@@ -146,6 +146,47 @@ pub const Workspace = struct {
     }
 };
 
+const Table = @import("vesta_fixed.zig").SrsTable;
+
+/// Own the proof scratch and its verification key. Populate the fixed-base table the
+/// first time a proof needs it. Never reuse proof-dependent scalars or transcript data.
+pub const Verifier = struct {
+    workspace: Workspace,
+    keys: Keys,
+    tables: Table,
+    loaded: ?Version,
+
+    pub fn init(self: *Verifier) void {
+        comptime assert(Table.total_bytes < 7 * 1024 * 1024);
+        self.loaded = null;
+        assert(self.loaded == null);
+    }
+
+    pub fn check(
+        self: *Verifier,
+        version: Version,
+        statements: []const Statement,
+        proof: []const u8,
+    ) (Error || halo_keys.Error)!void {
+        if (self.loaded != version) {
+            self.loaded = null;
+            try self.keys.init(version);
+            self.tables.init(&self.keys);
+            self.loaded = version;
+        }
+        assert(self.tables.initialized);
+        assert(self.keys.version == version);
+        try verify_equation(
+            &self.workspace,
+            &self.keys,
+            version,
+            statements,
+            proof,
+            &self.tables,
+        );
+    }
+};
+
 /// Verifies a single Halo 2 proof against `statements` (1..=330 Actions) for `version`.
 pub fn verify(
     workspace: *Workspace,
@@ -153,6 +194,20 @@ pub fn verify(
     version: Version,
     statements: []const Statement,
     proof: []const u8,
+) Error!void {
+    // Keep an independent variable-base oracle for verification vectors and tests.
+    comptime assert(fixed_offset == 2048);
+    comptime assert(coeff_offset == 0);
+    return verify_equation(workspace, keys, version, statements, proof, null);
+}
+
+fn verify_equation(
+    workspace: *Workspace,
+    keys: *const Keys,
+    version: Version,
+    statements: []const Statement,
+    proof: []const u8,
+    table: ?*const Table,
 ) Error!void {
     const shape = try validate_inputs(keys, version, statements, proof);
     assert(shape.action_count == statements.len);
@@ -165,7 +220,7 @@ pub fn verify(
     };
 
     reader.common_scalar(keys.representative);
-    try absorb_instances(&reader, keys, statements, shape.instance_len);
+    try absorb_instances(&reader, keys, statements, shape.instance_len, table);
 
     const commitments = try read_proof_commitments(workspace, &reader, shape.action_count);
     const evals = try read_proof_evaluations(workspace, &reader, shape.action_count);
@@ -192,10 +247,16 @@ pub fn verify(
     reader.finish() catch return error.InvalidProof;
     assert(workspace.msm_len == dynamic_offset + queries.proof_point_count(shape.action_count));
 
-    const acc = vesta.msm(
-        workspace.msm_points[0..workspace.msm_len],
-        workspace.msm_scalars[0..workspace.msm_len],
-    ) catch return error.InvalidProof;
+    const points = workspace.msm_points[0..workspace.msm_len];
+    const scalars = workspace.msm_scalars[0..workspace.msm_len];
+    const acc = if (table) |bases|
+        bases.msm_halo(
+            scalars[0..fixed_offset],
+            points[fixed_offset..],
+            scalars[fixed_offset..],
+        ) catch return error.InvalidProof
+    else
+        vesta.msm(points, scalars) catch return error.InvalidProof;
     if (!acc.is_identity()) {
         return error.InvalidProof;
     }
@@ -256,9 +317,18 @@ fn absorb_instances(
     keys: *const Keys,
     statements: []const Statement,
     instance_len: u32,
+    table: ?*const Table,
 ) Error!void {
     assert(statements.len >= 1);
     assert(instance_len <= queries.instance_value_count);
+    if (table) |bases| {
+        for (statements) |*statement| {
+            const result = bases.msm_instances(statement[0..instance_len]) catch
+                return error.InvalidProof;
+            reader.common_point(keys.blind.add(result)) catch return error.InvalidProof;
+        }
+        return;
+    }
 
     // Every Action in an Orchard/Ironwood bundle shares slot 0 (anchor); compute it once
     // when identical across statements.

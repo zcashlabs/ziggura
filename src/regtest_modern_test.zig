@@ -238,7 +238,7 @@ test "modern_template NU7 (h=2) v5->v6->v6 chain, ZIP 235 fee split, filtering, 
     defer testing.allocator.destroy(lwork);
     const rwork = try testing.allocator.create(regtest.Workspace);
     defer testing.allocator.destroy(rwork);
-    lwork.verification.init();
+    lwork.init();
 
     const chain = try headers.Chain.init(.regtest);
     var index = idx_mem.init(chain.tip);
@@ -380,7 +380,7 @@ test "modern_template NU8 (h=25..26) v7->v6->v7 chain, PQ out, NSM burns, negati
     defer testing.allocator.destroy(lwork);
     const rwork = try testing.allocator.create(regtest.Workspace);
     defer testing.allocator.destroy(rwork);
-    lwork.verification.init();
+    lwork.init();
 
     const chain = try headers.Chain.init(.regtest);
     var index = idx_mem.init(chain.tip);
@@ -554,7 +554,7 @@ test "modern_template ZIP 317 Rev 3 priority, unpaid cap, size/reserve guards, e
     defer testing.allocator.destroy(lwork);
     const rwork = try testing.allocator.create(regtest.Workspace);
     defer testing.allocator.destroy(rwork);
-    lwork.verification.init();
+    lwork.init();
 
     const chain = try headers.Chain.init(.regtest);
     var index = idx_mem.init(chain.tip);
@@ -708,7 +708,7 @@ test "modern_template with real fixtures/nu7.zref txs respects branch/budget and
     defer testing.allocator.destroy(lwork);
     const rwork = try testing.allocator.create(regtest.Workspace);
     defer testing.allocator.destroy(rwork);
-    lwork.verification.init();
+    lwork.init();
 
     var pool = pool_mem.init();
     var ref_reader = try reference.Reader.init(data);

@@ -219,7 +219,7 @@ const Check = struct {
     pool: txpool.Pool,
 
     fn open(self: *Check) !void {
-        self.work.verification.init();
+        self.work.init();
         self.pool = self.pending.init();
         self.coins = self.backing.init((try @import("headers.zig").Chain.init(.regtest)).tip);
         self.parent = try ledger.State.init(.regtest, &self.coins);

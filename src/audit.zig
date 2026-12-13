@@ -86,7 +86,7 @@ pub const Memory = struct {
         self.height = reference.first;
         self.stats = .{};
         self.pool = self.storage.init();
-        self.work.verification.init();
+        self.work.init();
         self.index = self.backing.init(c.zero);
         try self.index.begin(self.index.stamp);
         var coins = try c.Reader.init(reader.coins);

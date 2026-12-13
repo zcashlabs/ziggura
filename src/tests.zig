@@ -16,7 +16,8 @@ test {
     _ = @import("v2_relay_link.zig");
     _ = @import("quic_lab.zig");
     _ = @import("state_digest.zig");
-    _ = @import("state_invariants.zig");
+    _ = @import("state_invariants_test.zig");
+    _ = @import("vesta_fixed.zig");
     _ = @import("state_compare.zig");
     _ = @import("property.zig");
     _ = @import("header_model.zig");

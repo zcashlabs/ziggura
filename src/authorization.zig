@@ -29,17 +29,15 @@ pub const Coin = sighash.Coin;
 pub const Workspace = struct {
     machine: script.Workspace,
     coins: [c.max_block / 41]Coin,
-    halo_keys: halo.Keys,
     groth_keys: groth.Keys,
     bctv_keys: bctv.Keys,
-    loaded: ?halo.Version,
     prover_inputs: [max_actions]halo.Statement,
-    scratch: halo.Workspace,
+    proofs: halo.Verifier,
 
     pub fn init(self: *Workspace) void {
         comptime assert(max_actions == 330);
         comptime assert(@sizeOf(halo.Statement) == 320);
-        self.loaded = null;
+        self.proofs.init();
         self.groth_keys.initialized = false;
         self.bctv_keys.initialized = false;
     }
@@ -57,19 +55,14 @@ pub const Workspace = struct {
             .post_nu6_3
         else if (active == .nu6_2) .fixed else .insecure;
         try actions.verify(bundle, hash);
-        if (self.loaded != version) {
-            self.loaded = null;
-            try self.halo_keys.init(version);
-            self.loaded = version;
-        }
         const inputs = self.prover_inputs[0..bundle.count];
         for (inputs, 0..) |*item, position| {
             const post = version == .post_nu6_3;
             item.* = try actions.statement(bundle, @intCast(position), pool, post);
         }
         assert(inputs.len > 0);
-        assert(self.halo_keys.version == version);
-        try halo.verify(&self.scratch, &self.halo_keys, version, inputs, bundle.proof);
+        try self.proofs.check(version, inputs, bundle.proof);
+        assert(self.proofs.loaded == version);
     }
 };
 
