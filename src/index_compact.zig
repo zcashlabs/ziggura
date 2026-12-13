@@ -167,7 +167,7 @@ pub fn compact(active: *index.Index, spare: *index.Index) index.Error!void {
 
     // Phase 1: Rebuild completely inside `spare`. `active` is read-only until Phase 2.
     errdefer reset_empty(spare);
-    const rebuilt = try rebuild_into_spare(active, spare);
+    const rebuilt = try rebuild_into_target(active, spare);
 
     // Phase 2: Infallible commit back into `active` and clean reset of `spare`.
     commit_compacted(active, spare, rebuilt.live, rebuilt.used);
@@ -178,7 +178,7 @@ pub fn compact(active: *index.Index, spare: *index.Index) index.Error!void {
     assert(active.scripts.ptr != spare.scripts.ptr);
 }
 
-const RebuiltCounts = struct {
+pub const RebuiltCounts = struct {
     live: u32,
     used: u32,
 };
@@ -206,7 +206,7 @@ fn validate_preconditions(active: *const index.Index, spare: *const index.Index)
     assert(active.scripts.ptr != spare.scripts.ptr);
 }
 
-fn has_storage_overlap(a: *const index.Index, b: *const index.Index) bool {
+pub fn has_storage_overlap(a: *const index.Index, b: *const index.Index) bool {
     const a_ranges = [5]ByteSpan{
         slice_span(a.table),
         slice_span(a.scripts),
@@ -231,12 +231,12 @@ fn has_storage_overlap(a: *const index.Index, b: *const index.Index) bool {
     return false;
 }
 
-const ByteSpan = struct {
+pub const ByteSpan = struct {
     start: usize,
     end: usize,
 };
 
-fn slice_span(slice: anytype) ByteSpan {
+pub fn slice_span(slice: anytype) ByteSpan {
     const Elem = std.meta.Elem(@TypeOf(slice));
     const byte_len = slice.len * @sizeOf(Elem);
     const start = @intFromPtr(slice.ptr);
@@ -246,7 +246,7 @@ fn slice_span(slice: anytype) ByteSpan {
     return .{ .start = start, .end = end };
 }
 
-fn spans_overlap(a: ByteSpan, b: ByteSpan) bool {
+pub fn spans_overlap(a: ByteSpan, b: ByteSpan) bool {
     assert(a.start <= a.end);
     assert(b.start <= b.end);
     if (a.start == a.end or b.start == b.end) return false;
@@ -266,12 +266,19 @@ fn first_scan_slot(table: []const Cell) u32 {
     return 0;
 }
 
-fn rebuild_into_spare(active: *const index.Index, spare: *index.Index) index.Error!RebuiltCounts {
-    assert(active.table.len == spare.table.len);
-    assert(active.scripts.len == spare.scripts.len);
+/// Rebuilds all `.present` entries from `active` into freshly cleared `target`
+/// (`target.table.len >= active.table.len`, both powers of two, strictly disjoint).
+/// Keeps `active` read-only and never touches memory beyond `target`'s active slices.
+pub fn rebuild_into_target(
+    active: *const index.Index,
+    target: *index.Index,
+) index.Error!RebuiltCounts {
+    assert(active.table.len >= 4 and std.math.isPowerOfTwo(active.table.len));
+    assert(target.table.len >= active.table.len and std.math.isPowerOfTwo(target.table.len));
+    assert(target.mapping.len == target.table.len);
 
-    @memset(spare.table, .{});
-    @memset(spare.mapping, 0);
+    @memset(target.table, .{});
+    @memset(target.mapping, 0);
 
     const mask: u32 = @intCast(active.table.len - 1);
     const start_slot = first_scan_slot(active.table);
@@ -282,15 +289,15 @@ fn rebuild_into_spare(active: *const index.Index, spare: *index.Index) index.Err
         const cell = active.table[src_slot];
         if (cell.tag != .present) continue;
 
-        const dst_slot = try find_empty_slot(spare.table, &cell.key);
+        const dst_slot = try find_empty_slot(target.table, &cell.key);
         var next_val = cell.value;
         if (cell.value.size > 0) {
             if (cell.value.start > active.used) return error.ScriptCapacity;
             if (cell.value.size > active.used - cell.value.start) return error.ScriptCapacity;
-            if (cell.value.size > spare.scripts.len - rebuilt_used) return error.ScriptCapacity;
+            if (cell.value.size > target.scripts.len - rebuilt_used) return error.ScriptCapacity;
             const src_end = cell.value.start + cell.value.size;
             @memcpy(
-                spare.scripts[rebuilt_used..][0..cell.value.size],
+                target.scripts[rebuilt_used..][0..cell.value.size],
                 active.scripts[cell.value.start..src_end],
             );
             next_val.start = rebuilt_used;
@@ -299,7 +306,7 @@ fn rebuild_into_spare(active: *const index.Index, spare: *index.Index) index.Err
             next_val.start = 0;
             next_val.size = 0;
         }
-        spare.table[dst_slot] = .{
+        target.table[dst_slot] = .{
             .key = cell.key,
             .tag = .present,
             .value = next_val,
@@ -364,7 +371,7 @@ fn commit_compacted(
     reset_empty(spare);
 }
 
-fn reset_empty(target: *index.Index) void {
+pub fn reset_empty(target: *index.Index) void {
     assert(target.table.len >= 4);
     assert(target.mapping.len == target.table.len);
     @memset(target.table, .{});

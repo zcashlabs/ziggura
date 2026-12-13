@@ -42,6 +42,7 @@ const help =
     \\  quic NETWORK LOG PORT ID [HEIGHT]  follow an authenticated loopback peer
     \\  listen NETWORK LOG PORT [COUNT]  serve sequential authenticated QUIC peers
     \\  serve NETWORK LOG PORT           serve one loopback peer (0 selects a port)
+    \\  fill regtest LOG COUNT SEED      build a private scale test, up to 1,048,576
     \\  mine regtest LOG COUNT SEED      append reproducible private blocks and print hex
     \\
     \\NETWORK is mainnet, testnet, regtest or modern (Regtest NU7 at 1, NU8 at 25).
@@ -185,6 +186,7 @@ const Operation = enum {
     sync,
     serve,
     mine,
+    fill,
     quic,
     listen,
     daemon,
@@ -201,7 +203,7 @@ const Params = struct {
 };
 
 fn options(op: Operation, args: *std.process.ArgIterator) !Params {
-    if (op == .import or op == .mine or op == .load or op == .dump) return .{};
+    if (op == .import or op == .mine or op == .load or op == .dump or op == .fill) return .{};
     if (op == .daemon) return .{ .listener = try daemon.Config.parse(args) };
     var params = Params{};
     if (op == .compare) params.other = args.next() orelse return error.MissingPath;
@@ -315,7 +317,7 @@ fn run_node(op: Operation, args: *std.process.ArgIterator) !void {
         .daemon => try daemon.run(&host, dir, params.listener),
         .import => try import_files(&host, args),
         .load, .dump => try handle_archive(&host, op, args),
-        .mine => try mine(&host, args),
+        .mine, .fill => try mine(&host, args, op == .fill),
         .sync => try progress(try transport.follow(&host, buffers, params.port, params.target)),
         .serve => try progress(try transport.serve(&host, buffers, params.port)),
         .listen => {
@@ -468,13 +470,14 @@ fn simulation(args: *std.process.ArgIterator) !void {
     );
 }
 
-fn mine(host: *node.Production, args: *std.process.ArgIterator) !void {
+fn mine(host: *node.Production, args: *std.process.ArgIterator, quiet: bool) !void {
     if (host.network != .regtest) return error.PrivateNetworkOnly;
     const blocks = args.next() orelse return error.MissingCount;
     const start = args.next() orelse return error.MissingSeed;
     if (args.next() != null) return error.InvalidArguments;
     const count = try std.fmt.parseUnsigned(u32, blocks, 10);
-    if (count < 1 or count > 4096) return error.BadStepCount;
+    const max: u32 = if (quiet) 1 << 20 else 4096;
+    if (count < 1 or count > max) return error.BadStepCount;
     if (count >= host.catalog.entries.len - host.catalog.height) return error.CatalogFull;
     const seed = try std.fmt.parseUnsigned(u64, start, 0);
     var random = @import("seed.zig").Random{ .state = seed };
@@ -492,6 +495,14 @@ fn mine(host: *node.Production, args: *std.process.ArgIterator) !void {
             try regtest.candidate(&host.head, params, &buffer);
         _ = try host.accept(bytes, now);
         assert(bytes.len < buffer.len);
+        if (quiet) {
+            if (host.catalog.height % 32768 == 0) {
+                try print("height {d} occupied {d} slots {d}\n", .{
+                    host.catalog.height, host.index.live, host.index.table.len,
+                });
+            }
+            continue;
+        }
         try print("mined {d} {s} {x}\n", .{
             host.catalog.height, &c.display(host.catalog.tip()), bytes,
         });

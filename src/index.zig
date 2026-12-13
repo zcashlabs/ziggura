@@ -106,6 +106,57 @@ pub const Limits = struct {
     added_scripts: u32 = c.max_block,
 };
 
+/// Slices over a fixed startup reservation. A large bank can exceed the compiler's
+/// 32-bit struct-size limit. The layout is process-local and never serialized.
+pub const Reservation = struct {
+    table: []Cell,
+    mapping: []u32,
+    scripts: []u8,
+    writes: []Write,
+    added_scripts: []u8,
+
+    pub const alignment = @max(@alignOf(Cell), @alignOf(Write), @alignOf(u32));
+
+    pub fn size(comptime limits: Limits) usize {
+        comptime {
+            assert(@bitSizeOf(usize) >= 64);
+            assert(limits.cells >= 4 and std.math.isPowerOfTwo(limits.cells));
+            assert(limits.changes >= 1 and limits.changes <= limits.cells);
+            assert(limits.scripts >= limits.added_scripts);
+            assert(limits.scripts <= std.math.maxInt(u32) - limits.added_scripts);
+            assert(@sizeOf(Cell) % alignment == 0);
+            assert(@sizeOf(Write) % alignment == 0);
+        }
+        const values = @as(usize, limits.cells) * (@sizeOf(Cell) + @sizeOf(u32));
+        const edits = @as(usize, limits.changes) * @sizeOf(Write);
+        return std.mem.alignForward(
+            usize,
+            values + edits + limits.scripts + limits.added_scripts,
+            alignment,
+        );
+    }
+
+    pub fn bind(comptime limits: Limits, bytes: []align(alignment) u8) Reservation {
+        assert(bytes.len == size(limits));
+        const table_end = @as(usize, limits.cells) * @sizeOf(Cell);
+        const write_end = table_end + @as(usize, limits.changes) * @sizeOf(Write);
+        const map_end = write_end + @as(usize, limits.cells) * @sizeOf(u32);
+        const script_end = map_end + limits.scripts;
+        const added_end = script_end + limits.added_scripts;
+        assert(added_end <= bytes.len and bytes.len - added_end < alignment);
+        const layout = Reservation{
+            .table = @alignCast(std.mem.bytesAsSlice(Cell, bytes[0..table_end])),
+            .writes = @alignCast(std.mem.bytesAsSlice(Write, bytes[table_end..write_end])),
+            .mapping = @alignCast(std.mem.bytesAsSlice(u32, bytes[write_end..map_end])),
+            .scripts = bytes[map_end..script_end],
+            .added_scripts = bytes[script_end..added_end],
+        };
+        assert(layout.table.len == limits.cells and layout.mapping.len == limits.cells);
+        assert(layout.writes.len == limits.changes);
+        return layout;
+    }
+};
+
 // A deployment chooses the bounds at compile time. All tests below use the very
 // same operations on a deliberately smaller store, including the full-table case.
 pub fn Memory(comptime limits: Limits) type {

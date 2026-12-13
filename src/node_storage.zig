@@ -12,6 +12,10 @@ const c = @import("codec.zig");
 const journal = @import("journal.zig");
 const page_size_min = std.heap.page_size_min;
 const Memory = node.Production.Memory;
+const Reservation = @import("index.zig").Reservation;
+const start = std.mem.alignForward(usize, @sizeOf(Memory), Reservation.alignment);
+const stride = Reservation.size(node.production.index);
+const arena_bytes = start + 3 * stride;
 
 pub const address_limit: u64 = 512 * 1024 * 1024 * 1024;
 
@@ -19,6 +23,9 @@ comptime {
     assert(@bitSizeOf(usize) >= 64);
     assert(@alignOf(Memory) <= page_size_min);
     assert(address_limit % page_size_min == 0);
+    assert(node.production.reserved);
+    assert(Reservation.alignment <= page_size_min);
+    assert(@sizeOf(Memory) <= start and arena_bytes > start);
     assert(node.production.bytes >= journal.replacement_max * c.max_block);
 }
 
@@ -30,7 +37,7 @@ pub const Storage = struct {
     pub fn open(file: std.fs.File) !Storage {
         const arena = try p.mmap(
             null,
-            @sizeOf(Memory),
+            arena_bytes,
             p.PROT.READ | p.PROT.WRITE,
             .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
             -1,
@@ -46,12 +53,25 @@ pub const Storage = struct {
             0,
         );
         assert(mapping.len == address_limit);
-        assert(arena.len == @sizeOf(Memory));
-        return .{ .memory = @ptrCast(arena.ptr), .arena = arena, .mapping = mapping };
+        assert(arena.len == arena_bytes);
+        const memory: *Memory = @ptrCast(arena.ptr);
+        const banks = &memory.banks;
+        for (banks, 0..) |*bank, i| {
+            const offset = start + stride * i;
+            bank.index = Reservation.bind(
+                node.production.index,
+                @alignCast(arena[offset..][0..stride]),
+            );
+        }
+        memory.compaction = Reservation.bind(
+            node.production.index,
+            @alignCast(arena[start + stride * banks.len ..]),
+        );
+        return .{ .memory = memory, .arena = arena, .mapping = mapping };
     }
 
     pub fn close(self: *const Storage) void {
-        assert(self.arena.len == @sizeOf(Memory));
+        assert(self.arena.len == arena_bytes);
         assert(self.mapping.len == address_limit);
         p.munmap(self.mapping);
         p.munmap(self.arena);

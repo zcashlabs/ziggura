@@ -12,6 +12,7 @@ const block = @import("block.zig");
 const journal = @import("journal.zig");
 const branch = @import("branch.zig");
 const window = @import("undo_window.zig");
+const resize = @import("index_resize.zig");
 
 pub const Error = branch.Error || error{
     InconsistentLog,
@@ -20,6 +21,8 @@ pub const Error = branch.Error || error{
 
 pub const Limits = struct {
     index: idx.Limits = .{},
+    start_cells: u32 = resize.default_initial_cells,
+    reserved: bool = false,
     undo_writes: u32 = window.production_limit,
     blocks: u32 = 16_384,
     bytes: u32 = 64 * 1024 * 1024,
@@ -33,6 +36,12 @@ pub const small: Limits = .{
 // Address space is reserved at startup. The canonical chain uses mapped bodies.
 // Only provisional fork blocks consume anonymous body storage.
 pub const production: Limits = .{
+    .reserved = true,
+    .index = .{
+        .cells = resize.max_reserved_cells,
+        .changes = 1 << 18,
+        .scripts = resize.default_scripts_bytes,
+    },
     .blocks = 1 << 23,
     .bytes = journal.replacement_max * c.max_block,
 };
@@ -40,24 +49,39 @@ pub const Production = Node(journal.FileStore, production);
 pub const Trial = Node(*journal.FaultStore, small);
 
 pub fn Node(comptime Store: type, comptime limits: Limits) type {
+    const start_cells = @min(limits.index.cells, limits.start_cells);
     comptime {
+        assert(resize.is_valid_cells(start_cells, limits.index.cells));
         assert(limits.blocks > 1);
         assert(limits.blocks <= journal.max_records);
         assert(limits.bytes >= 2048);
     }
+    const Backing = if (limits.reserved) idx.Reservation else idx.Memory(limits.index);
     const Journal = journal.Journal(Store);
     return struct {
         const Self = @This();
         const Bank = struct {
-            index: idx.Memory(limits.index),
+            index: Backing,
             undo: window.Window(limits.undo_writes),
             entries: [limits.blocks]book.Entry,
             bytes: [limits.bytes]u8,
         };
+        const Buffers = struct {
+            undo: *window.Window(limits.undo_writes),
+            active: *Backing,
+            spare: *Backing,
+        };
+
+        fn buffers(self: *Self, bank: *Bank) Buffers {
+            assert(bank == &self.memory.banks[0] or bank == &self.memory.banks[1]);
+            assert(&bank.index != &self.memory.compaction);
+            return .{ .undo = &bank.undo, .active = &bank.index, .spare = &self.memory.compaction };
+        }
+
         pub const Memory = struct {
             banks: [2]Bank,
             candidate: branch.Candidate,
-            compaction: idx.Memory(limits.index),
+            compaction: Backing,
             offsets: [limits.blocks]u64,
             scratch: [c.max_block]u8,
             work: ledger.Workspace,
@@ -177,7 +201,7 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             self.catalog = try self.start_catalog(bank);
             if (!std.mem.eql(u8, &first.meta.hash, &self.catalog.tip())) return error.WrongGenesis;
             bank.undo.reset();
-            self.index = bank.index.init(self.catalog.tip());
+            self.index = try resize.init_prefix(&bank.index, self.catalog.tip(), start_cells);
             self.index.stamp.generation = generation;
             self.head = try ledger.State.init_profile(self.network, &self.index, self.modern);
             for (mem.offsets[1 .. tip.height + 1]) |position| {
@@ -244,7 +268,15 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             }
             assert(self.head.chain.height == self.catalog.height);
             assert(self.index.state != .preparing);
-            try self.memory.work.prepare(&self.index, &self.head, parsed, now);
+            const bank = &self.memory.banks[self.side];
+            try branch.prepare(
+                &self.memory.work,
+                &self.index,
+                &self.head,
+                parsed,
+                now,
+                self.buffers(bank),
+            );
             assert(self.index.state == .preparing);
         }
 
@@ -262,7 +294,7 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             }
             self.index.publish(parsed.header.hash);
             const bank = &self.memory.banks[self.side];
-            branch.after_publish(&self.head, &self.index, &bank.undo, &self.memory.compaction);
+            branch.after_publish(&self.head, &self.index, self.buffers(bank));
             self.head = work.next;
             assert(self.index.state != .preparing);
         }
@@ -303,7 +335,11 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             const bank = &self.memory.banks[self.side ^ 1];
             const fork = &self.memory.candidate;
             fork.catalog = try self.start_catalog(bank);
-            fork.coins = bank.index.init(fork.catalog.tip());
+            fork.coins = try resize.init_prefix(
+                &bank.index,
+                fork.catalog.tip(),
+                @intCast(self.index.table.len),
+            );
             if (source.undo.rewind_into(
                 &self.index,
                 &self.head,
@@ -324,8 +360,7 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
                     height,
                     now,
                     self.modern,
-                    &bank.undo,
-                    &self.memory.compaction,
+                    self.buffers(bank),
                 );
                 self.fork_replays +|= 1;
             }
@@ -366,8 +401,7 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
                 &self.catalog,
                 bytes,
                 now,
-                &bank.undo,
-                &self.memory.compaction,
+                self.buffers(bank),
             );
             assert(fork.catalog.height == height + 1);
             assert(self.index.stamp.same(lease.parent));
@@ -513,7 +547,7 @@ test "node rejection during late commitment verification leaves no change" {
     try testing.expectEqual(2, node.catalog.height);
 }
 
-fn divergent(node: *Trial, lease: branch.Lease, tag: u64) !void {
+fn divergent(node: anytype, lease: branch.Lease, tag: u64) !void {
     const fork = try node.candidate(lease);
     const old = node.index.stamp;
     var buffer: [512]u8 = undefined;
@@ -824,4 +858,58 @@ test "candidate from retained undo and full replay match across two branch switc
     try host.open_mapped(mem, &disk, .regtest, @splat(2), never, false, &volatile_bytes);
     try testing.expectEqual(before, try fingerprint(&host, &storage));
     try expect_mapped(&host, &disk);
+}
+
+test "reserved index grows on ordinary append, branch replacement and full recovery" {
+    const limits = Limits{
+        .index = .{ .cells = 128, .changes = 16, .scripts = 8192, .added_scripts = 2048 },
+        .reserved = true,
+        .start_cells = 8,
+        .blocks = 128,
+        .bytes = 65536,
+        .undo_writes = 128,
+    };
+    const Host = Node(*journal.FaultStore, limits);
+    const mem = try testing.allocator.create(Host.Memory);
+    defer testing.allocator.destroy(mem);
+    const reserve = idx.Reservation;
+    const stride = comptime reserve.size(limits.index);
+    var banks: [3][stride]u8 align(reserve.alignment) = undefined;
+    for (&banks) |*bank| @memset(bank, 0x5a);
+    for (&mem.banks, 0..) |*bank, i| bank.index = reserve.bind(limits.index, &banks[i]);
+    mem.compaction = reserve.bind(limits.index, &banks[2]);
+    var volatile_bytes: [32768]u8 = undefined;
+    var stable: [32768]u8 = undefined;
+    var disk = journal.FaultStore.init(&volatile_bytes, &stable);
+    var host: Host = undefined;
+    try host.open(mem, &disk, .regtest, known_id, never);
+    try testing.expectEqual(8, host.index.table.len);
+    _ = try host.accept(reg1, never);
+    try testing.expectEqual(16, host.index.table.len);
+    _ = try host.accept(reg2, never);
+    _ = try host.accept(reg3, never);
+    const old = host.index.stamp;
+    const lease = try host.open_fork(1, never);
+    for (1..5) |i| try divergent(&host, lease, i + 1127);
+    try testing.expectEqual(16, host.index.table.len);
+    try testing.expect(old.same(host.index.stamp));
+    const fork = try host.candidate(lease);
+    try testing.expectEqual(32, fork.coins.table.len);
+    try testing.expectEqual(2, try host.select_fork(lease));
+    try testing.expectEqual(32, host.index.table.len);
+    const hash = host.catalog.tip();
+    var slots: [128]u32 = undefined;
+    const digest = @import("state_digest.zig");
+    const id = try digest.compute(&host, &slots);
+    disk.crash_drop_unflushed();
+    try host.open(mem, &disk, .regtest, @splat(22), never);
+    try testing.expectEqual(5, host.catalog.height);
+    try testing.expectEqual(hash, host.catalog.tip());
+    try testing.expectEqual(32, host.index.table.len);
+    try testing.expectEqual(id, try digest.compute(&host, &slots));
+    for (&banks) |*bank| {
+        // The unexposed prefix tail of each reserved table must stay untouched.
+        const last = @sizeOf(@TypeOf(host.index.table[0])) * limits.index.cells - 1;
+        try testing.expectEqual(0x5a, bank[last]);
+    }
 }

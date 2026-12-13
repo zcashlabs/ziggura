@@ -25,6 +25,7 @@ test {
     _ = @import("v7_ledger.zig");
     _ = @import("tx_relay.zig");
     _ = @import("node.zig");
+    _ = @import("index_resize.zig");
     _ = @import("simulator.zig");
     _ = @import("bls12.zig");
     _ = @import("crypto_vectors.zig");
