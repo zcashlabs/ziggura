@@ -27,7 +27,13 @@ pub const small: Limits = .{
     .blocks = 512,
     .bytes = 256 * 1024,
 };
-pub const Production = Node(journal.FileStore, .{});
+// Address space is reserved at startup. The canonical chain uses mapped bodies.
+// Only provisional fork blocks consume anonymous body storage.
+pub const production: Limits = .{
+    .blocks = 1 << 23,
+    .bytes = journal.replacement_max * c.max_block,
+};
+pub const Production = Node(journal.FileStore, production);
 pub const Trial = Node(*journal.FaultStore, small);
 
 pub fn Node(comptime Store: type, comptime limits: Limits) type {
@@ -53,6 +59,7 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
         };
 
         memory: *Memory,
+        mapping: ?[]const u8,
         log: Journal,
         network: rules.Network,
         modern: bool,
@@ -86,7 +93,25 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             now: u64,
             modern: bool,
         ) Error!void {
+            try self.open_mapped(memory, store, network, id, now, modern, null);
+            assert(self.mapping == null);
+            assert(!self.stopped);
+        }
+
+        // If provided, mapping must be a coherent mirror of the same exclusively
+        // locked store for the entire lifetime of this owner, including appends.
+        pub fn open_mapped(
+            self: *Self,
+            memory: *Memory,
+            store: Store,
+            network: rules.Network,
+            id: journal.JournalId,
+            now: u64,
+            modern: bool,
+            mapping: ?[]const u8,
+        ) Error!void {
             if (modern and network != .regtest) return error.NetworkMismatch;
+            self.mapping = mapping;
             self.modern = modern;
             self.stopped = true;
             self.memory = memory;
@@ -118,10 +143,6 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             self.side = 0;
             self.competing = false;
             const bank = &mem.banks[self.side];
-            self.catalog = try book.Catalog.init(self.network, &bank.entries, &bank.bytes);
-            self.index = bank.index.init(self.catalog.tip());
-            self.index.stamp.generation = generation;
-            self.head = try ledger.State.init_profile(self.network, &self.index, self.modern);
             const tip = self.log.tip();
             if (tip.height >= mem.offsets.len) return error.CatalogFull;
             var offset = tip.block_offset;
@@ -135,18 +156,22 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
                 offset = meta.parent_offset;
             }
             if (offset != 0) return error.InconsistentLog;
-            const first = try self.log.read_at(mem.offsets[0], &mem.scratch);
+            const first = try self.log.read_at(self.record_offset(0), &mem.scratch);
             if (!std.mem.eql(u8, first.body, block.genesis(self.network))) {
                 return error.WrongGenesis;
             }
+            self.catalog = try self.start_catalog(bank);
             if (!std.mem.eql(u8, &first.meta.hash, &self.catalog.tip())) return error.WrongGenesis;
+            self.index = bank.index.init(self.catalog.tip());
+            self.index.stamp.generation = generation;
+            self.head = try ledger.State.init_profile(self.network, &self.index, self.modern);
             for (mem.offsets[1 .. tip.height + 1]) |position| {
                 const record = try self.log.read_at(position, &mem.scratch);
                 const parsed = try block.Parsed.parse(record.body, self.network);
                 if (!std.mem.eql(u8, &parsed.header.hash, &record.meta.hash)) {
                     return error.InconsistentLog;
                 }
-                try self.prepare(&parsed, record.body.len, now);
+                try self.prepare(&parsed, record.body.len, position, now);
                 self.publish(&parsed, record.body);
             }
             if (!std.mem.eql(u8, &self.catalog.tip(), &tip.hash)) return error.InconsistentLog;
@@ -155,12 +180,33 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             assert(self.catalog.height == tip.height);
         }
 
+        fn record_offset(self: *const Self, height: u32) u64 {
+            const positions = &self.memory.offsets;
+            assert(height < positions.len);
+            const position = positions[height];
+            assert(position >= journal.records_start_offset);
+            return position;
+        }
+
+        fn start_catalog(self: *const Self, bank: *Bank) Error!book.Catalog {
+            if (self.mapping) |mapping| {
+                const first = self.record_offset(0);
+                assert(first == journal.records_start_offset);
+                const offset = first + journal.record_header_bytes;
+                assert(offset + block.genesis(self.network).len <= self.log.committed_tail());
+                return book.Catalog.init_mapped(self.network, &bank.entries, mapping, offset);
+            }
+            return book.Catalog.init(self.network, &bank.entries, &bank.bytes);
+        }
+
         fn check(self: *const Self) void {
             assert(!self.stopped);
             assert(!self.log.is_poisoned());
             const tip = self.log.tip();
             assert(tip.has_genesis);
             assert(tip.height == self.catalog.height);
+            assert(self.record_offset(tip.height) == tip.block_offset);
+            assert(self.catalog.is_mapped() == (self.mapping != null));
             assert(tip.height == self.head.chain.height);
             assert(std.mem.eql(u8, &tip.hash, &self.catalog.tip()));
             assert(std.mem.eql(u8, &tip.hash, &self.index.stamp.tip));
@@ -168,8 +214,19 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             assert(self.index.state != .preparing);
         }
 
-        fn prepare(self: *Self, parsed: *const block.Parsed, size: usize, now: u64) Error!void {
-            try self.catalog.reserve(parsed, size);
+        fn prepare(
+            self: *Self,
+            parsed: *const block.Parsed,
+            size: usize,
+            position: u64,
+            now: u64,
+        ) Error!void {
+            if (self.mapping != null) {
+                const offset = position + journal.record_header_bytes;
+                try self.catalog.reserve_mapped(parsed, size, offset);
+            } else {
+                try self.catalog.reserve(parsed, size);
+            }
             assert(self.head.chain.height == self.catalog.height);
             assert(self.index.state != .preparing);
             try self.memory.work.prepare(&self.index, &self.head, parsed, now);
@@ -180,7 +237,14 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             const work = &self.memory.work;
             assert(work.next.chain.height == self.head.chain.height + 1);
             assert(std.mem.eql(u8, &work.next.chain.tip, &parsed.header.hash));
-            self.catalog.publish(parsed, bytes);
+            if (self.mapping != null) {
+                const position = self.record_offset(work.next.chain.height);
+                const start = position + journal.record_header_bytes;
+                assert(start + bytes.len <= self.log.committed_tail());
+                self.catalog.publish_mapped(parsed, start, bytes.len);
+            } else {
+                self.catalog.publish(parsed, bytes);
+            }
             self.index.publish(parsed.header.hash);
             self.head = work.next;
             assert(self.index.state == .published);
@@ -191,7 +255,7 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             self.check();
             const parsed = try block.Parsed.parse(bytes, self.network);
             const stamp = self.index.stamp;
-            try self.prepare(&parsed, bytes.len, now);
+            try self.prepare(&parsed, bytes.len, self.log.committed_tail(), now);
             assert(stamp.same(self.index.stamp));
             const height = self.head.chain.height + 1;
             const hash = parsed.header.hash;
@@ -218,9 +282,10 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             self.competing = false;
             const bank = &self.memory.banks[self.side ^ 1];
             const fork = &self.memory.candidate;
-            fork.catalog = try book.Catalog.init(self.network, &bank.entries, &bank.bytes);
+            fork.catalog = try self.start_catalog(bank);
             fork.coins = bank.index.init(fork.catalog.tip());
             try fork.derive(&self.memory.work, &self.catalog, height, now, self.modern);
+            if (self.mapping != null) try fork.catalog.begin_staging(&bank.bytes);
             self.competing = true;
             assert(fork.base == height);
             assert(self.index.table.ptr != fork.coins.table.ptr);
@@ -257,12 +322,21 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             }
             var records: [journal.replacement_max]journal.Replacement = undefined;
             const blocks = try fork.replacement(self.head.chain.work, &records);
+            var offsets: [journal.replacement_max]u64 = undefined;
+            const bodies = try self.log.replacement_offsets(blocks, &offsets);
+            if (self.mapping != null) try fork.catalog.check_staging(bodies);
             const ancestor = self.catalog.entries[fork.base].hash;
             self.check();
             self.log.replace(fork.base, ancestor, blocks) catch |err| {
                 self.stopped = self.log.is_poisoned();
                 return err;
             };
+            assert(bodies[bodies.len - 1] + blocks[blocks.len - 1].body.len <=
+                self.log.committed_tail());
+            for (bodies, fork.base + 1..) |start, height| {
+                self.memory.offsets[height] = start - journal.record_header_bytes;
+            }
+            if (self.mapping != null) fork.catalog.finish_staging(bodies);
             self.side ^= 1;
             self.competing = false;
             self.catalog = fork.catalog;
@@ -542,4 +616,80 @@ test "modern Regtest authenticates shielded miner payouts on recovery" {
     try testing.expectEqual(balances, chain.head.balances);
     try testing.expectEqual(notes, chain.head.notes.roots);
     try testing.expectEqual(2, chain.catalog.height);
+}
+
+fn expect_mapped(node: *const Trial, disk: *const journal.FaultStore) !void {
+    assert(!node.stopped);
+    assert(node.catalog.is_mapped());
+    for (0..node.catalog.height + 1) |height| {
+        const bytes = try node.catalog.at(@intCast(height));
+        const start = node.memory.offsets[height] + journal.record_header_bytes;
+        try testing.expect(bytes.ptr == disk.staged[start..].ptr);
+        try testing.expect(start + bytes.len <= disk.durable_size);
+        try testing.expectEqualSlices(u8, bytes, disk.durable[start..][0..bytes.len]);
+        const parsed = try block.Parsed.parse(bytes, node.network);
+        try testing.expectEqual(node.catalog.entries[height].hash, parsed.header.hash);
+        try testing.expectEqual(height, node.catalog.height_of(parsed.header.hash).?);
+    }
+}
+
+test "mapped bodies track only committed ancestry over selection, restart and rollback" {
+    const mem = try testing.allocator.create(Trial.Memory);
+    defer testing.allocator.destroy(mem);
+    var volatile_bytes: [32768]u8 = undefined;
+    var stable: [32768]u8 = undefined;
+    var disk = journal.FaultStore.init(&volatile_bytes, &stable);
+    var node: Trial = undefined;
+    try node.open_mapped(mem, &disk, .regtest, known_id, never, false, &volatile_bytes);
+    _ = try node.accept(reg1, never);
+    _ = try node.accept(reg2, never);
+    _ = try node.accept(reg3, never);
+    try expect_mapped(&node, &disk);
+    const old = node.catalog.tip();
+    const lease = try node.open_fork(1, never);
+    try divergent(&node, lease, 91);
+    try divergent(&node, lease, 92);
+    try testing.expectError(error.InsufficientWork, node.select_fork(lease));
+    try testing.expectEqual(old, node.catalog.tip());
+    try divergent(&node, lease, 93);
+    const fork = try node.candidate(lease);
+    try testing.expect(fork.catalog.is_staged());
+    try testing.expectEqual(3, fork.catalog.staged_count());
+    try testing.expectEqual(2, try node.select_fork(lease));
+    try testing.expect(node.catalog.height_of(old) == null);
+    try expect_mapped(&node, &disk);
+    const new = node.catalog.tip();
+    disk.crash_drop_unflushed();
+    try node.open_mapped(mem, &disk, .regtest, known_id, never, false, &volatile_bytes);
+    try testing.expectEqual(new, node.catalog.tip());
+    try expect_mapped(&node, &disk);
+    try node.rollback(1, never);
+    _ = try node.accept(reg2, never);
+    _ = try node.accept(reg3, never);
+    try testing.expectEqual(old, node.catalog.tip());
+    try testing.expect(node.catalog.height_of(new) == null);
+    try expect_mapped(&node, &disk);
+}
+
+test "insufficient mapping fails before block or branch acknowledgement" {
+    const mem = try testing.allocator.create(Trial.Memory);
+    defer testing.allocator.destroy(mem);
+    var volatile_bytes: [32768]u8 = undefined;
+    var stable: [32768]u8 = undefined;
+    var disk = journal.FaultStore.init(&volatile_bytes, &stable);
+    var node: Trial = undefined;
+    try node.open_mapped(mem, &disk, .regtest, known_id, never, false, &volatile_bytes);
+    _ = try node.accept(reg1, never);
+    const stop = node.log.committed_tail();
+    try node.open_mapped(mem, &disk, .regtest, known_id, never, false, volatile_bytes[0..stop]);
+    const tip = node.catalog.tip();
+    const calls = disk.write_calls;
+    try testing.expectError(error.BodyCapacity, node.accept(reg2, never));
+    const lease = try node.open_fork(0, never);
+    try divergent(&node, lease, 94);
+    try divergent(&node, lease, 95);
+    try testing.expectError(error.BodyCapacity, node.select_fork(lease));
+    try testing.expectEqual(tip, node.catalog.tip());
+    try testing.expectEqual(calls, disk.write_calls);
+    try expect_mapped(&node, &disk);
 }

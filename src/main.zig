@@ -245,8 +245,6 @@ fn run_node(op: Operation, args: *std.process.ArgIterator) !void {
     const path = args.next() orelse return error.MissingPath;
     const params = try options(op, args);
     const allocator = std.heap.page_allocator;
-    const mem = try allocator.create(node.Production.Memory);
-    defer allocator.destroy(mem);
     const buffers = try allocator.create(transport.Memory);
     defer allocator.destroy(buffers);
     var dir = try std.fs.cwd().openDir(std.fs.path.dirname(path) orelse ".", .{ .iterate = true });
@@ -254,16 +252,19 @@ fn run_node(op: Operation, args: *std.process.ArgIterator) !void {
     const base = std.fs.path.basename(path);
     const file = try open_log(op, dir, base);
     defer file.close();
+    const storage = try @import("node_storage.zig").Storage.open(file);
+    defer storage.close();
     var id: journal.JournalId = undefined;
     std.crypto.random.bytes(&id);
     var host: node.Production = undefined;
-    try host.open_profile(
-        mem,
+    try host.open_mapped(
+        storage.memory,
         journal.FileStore.init(file),
         network,
         id,
         try transport.seconds(),
         modern,
+        storage.mapping,
     );
     assert(!host.stopped);
     switch (op) {

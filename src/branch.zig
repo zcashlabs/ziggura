@@ -45,7 +45,8 @@ pub const Candidate = struct {
         self.head = try ledger.State.init_profile(selected.network, &self.coins, modern);
         for (1..height + 1) |h| {
             const bytes = try selected.at(@intCast(h));
-            try self.apply(work, bytes, now);
+            const start = if (self.catalog.is_mapped()) selected.entries[h].start else null;
+            try self.apply(work, bytes, now, start);
         }
         assert(self.head.chain.height == height);
         assert(std.mem.eql(u8, &self.head.chain.tip, &selected.entries[height].hash));
@@ -68,7 +69,7 @@ pub const Candidate = struct {
             const old = &selected.entries[self.base + 1].hash;
             if (std.mem.eql(u8, old, &parsed.header.hash)) return error.SameChain;
         }
-        try self.apply(work, bytes, now);
+        try self.apply(work, bytes, now, null);
         assert(self.catalog.height - self.base <= journal.replacement_max);
     }
 
@@ -77,12 +78,19 @@ pub const Candidate = struct {
         work: *ledger.Workspace,
         bytes: []const u8,
         now: u64,
+        mapped_prefix: ?u64,
     ) Error!void {
         const parsed = try block.Parsed.parse(bytes, self.catalog.network);
-        try self.catalog.reserve(&parsed, bytes.len);
+        if (mapped_prefix) |offset|
+            try self.catalog.reserve_mapped(&parsed, bytes.len, offset)
+        else
+            try self.catalog.reserve(&parsed, bytes.len);
         try work.prepare(&self.coins, &self.head, &parsed, now);
         assert(work.next.chain.height == self.head.chain.height + 1);
-        self.catalog.publish(&parsed, bytes);
+        if (mapped_prefix) |offset|
+            self.catalog.publish_mapped(&parsed, offset, bytes.len)
+        else
+            self.catalog.publish(&parsed, bytes);
         self.coins.publish(parsed.header.hash);
         self.head = work.next;
         assert(std.mem.eql(u8, &self.head.chain.tip, &self.coins.stamp.tip));

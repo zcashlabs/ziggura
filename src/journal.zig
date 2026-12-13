@@ -584,6 +584,25 @@ pub fn Journal(comptime Store: type) type {
             return self.tail_offset;
         }
 
+        /// Derive the same record positions as replace() before making any
+        /// durable change. Includes the preceding aligned rollback intent.
+        pub fn replacement_offsets(
+            self: *const Self,
+            blocks: []const Replacement,
+            out: *[replacement_max]u64,
+        ) Error![]const u64 {
+            const intent = try Intent.from_blocks(self.tail_offset, blocks);
+            var position = self.tail_offset + record_total_bytes(intent_bytes);
+            const offsets = out[0..blocks.len];
+            for (blocks, offsets) |item, *offset| {
+                offset.* = position + record_header_bytes;
+                position += record_total_bytes(@intCast(item.body.len));
+            }
+            assert(position == intent.end);
+            assert(offsets.len == intent.count);
+            return offsets;
+        }
+
         pub fn generation(self: *const Self) u64 {
             assert(self.gen >= 1);
             assert(self.gen <= self.count + 1);
