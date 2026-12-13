@@ -341,6 +341,8 @@ const ActiveProbe = struct {
     ancestor_seed_work: u256 = 0,
     local_suffix_work: u256 = 0,
     peer_suffix_work: u256 = 0,
+    reached_target: bool = false,
+    paused_for_batch: bool = false,
     fork_chain: headers.Chain = undefined,
 };
 
@@ -349,8 +351,25 @@ const DrainingSub = struct {
     target_hash: [32]u8,
     next_seq: u32,
     cursor: v2.header_sync.Cursor,
+    pages_received: u32 = 0,
+    reached_target: bool = false,
     close_sent: bool,
 };
+
+/// Stream 5 v9 legal outcome window (stock Zakura `header_sync/v9/publisher/state.rs` `is_legal`).
+fn outcome_in_window(
+    pages_received: u32,
+    reached_target: bool,
+    close_sent: bool,
+    code: v2.header_sync.OutcomeCode,
+) bool {
+    return switch (code) {
+        .no_locator_intersection, .target_not_retained, .target_not_selected => pages_received == 0,
+        .history_pruned => !reached_target,
+        .subscription_superseded => true,
+        .subscription_closed => close_sent,
+    };
+}
 
 /// Bounded deterministic fork-probing and chain-selection state machine.
 pub const Planner = struct {
@@ -427,27 +446,121 @@ pub const Planner = struct {
         return false;
     }
 
-    /// Clears any outstanding draining subscription when Stream 5 itself is reset.
+    /// Clears any outstanding draining or paused subscription when Stream 5 itself is reset.
     pub fn clear_draining(self: *Planner) void {
         assert(self.retained_len <= max_retained_headers);
         self.draining = null;
+        if (self.active.paused_for_batch) {
+            self.active.paused_for_batch = false;
+            self.active.sub_id = 0;
+        }
         assert(self.draining == null);
     }
 
-    /// Strictly consumes one expected `HeadersOutcome` for a draining closed subscription.
-    /// Verifies both `subscription_id` and `initial_target_tip_hash`; rejects extras/mismatches.
+    /// Returns true if a straight-line subscription is paused at zero credit between batches.
+    pub fn has_paused_subscription(self: *const Planner) bool {
+        assert(self.retained_len <= max_retained_headers);
+        assert(!self.active.paused_for_batch or self.active.sub_id != 0);
+        return self.active.paused_for_batch;
+    }
+
+    /// Moves a paused straight-line subscription into `draining` so `poll_action` emits `Close`.
+    pub fn close_paused_subscription(self: *Planner) void {
+        assert(self.retained_len <= max_retained_headers);
+        if (!self.active.paused_for_batch or self.active.sub_id == 0) return;
+        assert(self.draining == null);
+        self.draining = .{
+            .sub_id = self.active.sub_id,
+            .target_hash = self.active.target_hash,
+            .next_seq = self.active.next_seq,
+            .cursor = self.active.cursor,
+            .pages_received = self.active.pages_received,
+            .reached_target = self.active.reached_target,
+            .close_sent = false,
+        };
+        self.active.paused_for_batch = false;
+        self.active.sub_id = 0;
+        assert(self.draining != null);
+    }
+
+    /// Resumes a paused straight-line subscription via `Grant` after `cat` commits its batch,
+    /// avoiding stock Zakura's `OPEN_WALKS` rate limit; falls back to `reset_for_tip` otherwise.
+    pub fn resume_after_batch(self: *Planner, cat: *const catalog.Catalog) bool {
+        assert(self.network == cat.network);
+        assert(cat.height < cat.entries.len);
+        const a = &self.active;
+        const can_resume = a.paused_for_batch and a.sub_id != 0 and self.draining == null and
+            cat.height == a.cursor.height and
+            std.mem.eql(u8, &cat.tip(), &a.cursor.hash) and
+            a.target_height > cat.height;
+        if (!can_resume) {
+            self.reset_for_tip(cat);
+            return false;
+        }
+        self.snapshot_height = cat.height;
+        self.snapshot_tip = cat.tip();
+        a.paused_for_batch = false;
+        a.total_headers = 0;
+        a.ancestor_height = cat.height;
+        a.ancestor_hash = cat.tip();
+        a.diverged = false;
+        a.ancestor_seed_work = 0;
+        a.local_suffix_work = 0;
+        a.peer_suffix_work = 0;
+        a.grant_pending = false;
+        self.retained_len = 0;
+        self.decision = null;
+        self.phase = .probing;
+        self.maybe_prepare_grant();
+        assert(a.grant_pending);
+        assert(self.phase == .probing);
+        return true;
+    }
+
+    /// Strictly consumes one expected `HeadersOutcome` for a draining or paused subscription.
+    /// Verifies `subscription_id`, `initial_target_tip_hash`, and Stream 5 v9 outcome window.
     pub fn consume_draining_outcome(
         self: *Planner,
         outcome: *const v2.header_sync.HeadersOutcome,
     ) Error!void {
-        const d = self.draining orelse return error.UnexpectedOutcome;
-        assert(d.sub_id != 0);
-        if (outcome.subscription_id != d.sub_id) return error.UnexpectedOutcome;
-        if (!std.mem.eql(u8, &outcome.initial_target_tip_hash, &d.target_hash)) {
-            return error.TargetMismatch;
+        if (self.draining) |d| {
+            assert(d.sub_id != 0);
+            if (outcome.subscription_id != d.sub_id) return error.UnexpectedOutcome;
+            if (!std.mem.eql(u8, &outcome.initial_target_tip_hash, &d.target_hash)) {
+                return error.TargetMismatch;
+            }
+            if (!outcome_in_window(
+                d.pages_received,
+                d.reached_target,
+                d.close_sent,
+                outcome.outcome,
+            )) {
+                return error.UnexpectedOutcome;
+            }
+            self.draining = null;
+            assert(self.draining == null);
+            return;
         }
-        self.draining = null;
-        assert(self.draining == null);
+        if (self.active.paused_for_batch) {
+            assert(self.active.sub_id != 0);
+            if (outcome.subscription_id != self.active.sub_id) return error.UnexpectedOutcome;
+            if (!std.mem.eql(u8, &outcome.initial_target_tip_hash, &self.active.target_hash)) {
+                return error.TargetMismatch;
+            }
+            if (!outcome_in_window(
+                self.active.pages_received,
+                self.active.reached_target,
+                false,
+                outcome.outcome,
+            )) {
+                return error.UnexpectedOutcome;
+            }
+            self.active.paused_for_batch = false;
+            self.active.sub_id = 0;
+            assert(!self.active.paused_for_batch);
+            return;
+        }
+        return error.UnexpectedOutcome;
     }
 
     /// Resets the planner against a freshly moved local tip, preserving any outstanding
@@ -456,7 +569,8 @@ pub const Planner = struct {
         assert(self.network == cat.network);
         assert(cat.height < cat.entries.len);
         const had_live_sub = self.phase == .probing or self.phase == .need_narrow_close or
-            self.phase == .await_narrow_close or self.phase == .need_final_close;
+            self.phase == .await_narrow_close or self.phase == .need_final_close or
+            self.active.paused_for_batch;
         if (had_live_sub and self.active.sub_id != 0) {
             assert(self.draining == null);
             self.draining = .{
@@ -464,6 +578,8 @@ pub const Planner = struct {
                 .target_hash = self.active.target_hash,
                 .next_seq = self.active.next_seq,
                 .cursor = self.active.cursor,
+                .pages_received = self.active.pages_received,
+                .reached_target = self.active.reached_target,
                 .close_sent = self.phase == .await_narrow_close,
             };
         }
@@ -557,6 +673,8 @@ pub const Planner = struct {
                     .target_hash = req.target_hash,
                     .next_seq = self.active.next_seq,
                     .cursor = req.acknowledged,
+                    .pages_received = self.active.pages_received,
+                    .reached_target = self.active.reached_target,
                     .close_sent = true,
                 };
                 self.phase = .decided;
@@ -586,6 +704,8 @@ pub const Planner = struct {
                 }
                 if (page.header_bytes != self.header_bytes) return error.WrongHeaderSize;
                 if (page.count == 0) return error.InvalidMarker;
+                d.pages_received += 1;
+                if (page.reaches_initial_target) d.reached_target = true;
                 d.cursor = .{
                     .height = page.common_ancestor_height + page.count,
                     .hash = codec_chain.sha256d(page.header_at(page.count - 1)),
@@ -643,7 +763,7 @@ pub const Planner = struct {
         outcome: *const v2.header_sync.HeadersOutcome,
     ) Error!void {
         try self.check_fresh(cat);
-        if (self.draining != null) {
+        if (self.draining != null or self.active.paused_for_batch) {
             return self.consume_draining_outcome(outcome);
         }
         if (self.phase != .probing and self.phase != .await_narrow_close and
@@ -696,18 +816,14 @@ pub const Planner = struct {
             self.phase = .decided;
             return;
         }
-        if (st.oldest_retained_height > cat.height) {
-            self.decision = .{ .rejected = .history_pruned };
-            self.phase = .decided;
-            return;
-        }
-        self.probe_lo = @max(floor, st.oldest_retained_height);
+        // Stock Zakura Stream 5 v9 `Status.oldest_retained_height` reports the peer's
+        // non-finalized header DAG retention floor (often equal to its finalized anchor
+        // after restart), NOT its canonical finalized history floor. Publishers resolve
+        // finalized locators down to genesis (`CanonicalHeaderPathPosition::Finalized`)
+        // and answer with `HeadersOutcome(HistoryPruned)` only if history is truly absent.
+        self.probe_lo = floor;
         self.probe_hi = @min(cat.height, st.selected_tip_height);
-        if (self.probe_lo > self.probe_hi) {
-            self.decision = .{ .rejected = .history_pruned };
-            self.phase = .decided;
-            return;
-        }
+        assert(self.probe_lo <= self.probe_hi);
         self.active = .{
             .target_hash = st.selected_tip_hash,
             .target_height = st.selected_tip_height,
@@ -717,7 +833,7 @@ pub const Planner = struct {
         self.retained_len = 0;
         self.rounds_used = 0;
         self.phase = .need_open;
-        assert(self.probe_lo <= self.probe_hi);
+        assert(self.probe_hi <= cat.height);
     }
 
     fn build_open_request(self: *Planner, cat: *const catalog.Catalog) OpenRequest {
@@ -743,6 +859,8 @@ pub const Planner = struct {
         self.active.cursor = start_cursor;
         self.active.grant_pending = false;
         self.active.diverged = false;
+        self.active.reached_target = false;
+        self.active.paused_for_batch = false;
         self.retained_len = 0;
         self.rounds_used += 1;
         assert(self.rounds_used <= self.config.max_rounds);
@@ -915,10 +1033,12 @@ pub const Planner = struct {
         ends_at_target: bool,
     ) Error!void {
         const a = &self.active;
+        if (ends_at_target) a.reached_target = true;
         const fork_window_full = a.diverged and self.retained_len >= max_retained_headers;
         const budget_done = a.total_headers >= self.config.max_probe_headers or fork_window_full;
         if (ends_at_target or budget_done) {
             if (ends_at_target and !a.diverged) return error.InvalidTargetClaim;
+            const is_reorg = a.ancestor_height < cat.height;
             if (a.diverged and a.peer_suffix_work > a.local_suffix_work) {
                 self.decision = .{ .select_candidate = .{
                     .ancestor_height = a.ancestor_height,
@@ -929,13 +1049,20 @@ pub const Planner = struct {
                     .peer_target_height = a.target_height,
                     .peer_target_hash = a.target_hash,
                     .reaches_peer_tip = ends_at_target,
-                    .is_reorg = a.ancestor_height < cat.height,
+                    .is_reorg = is_reorg,
                     .local_height_at_decision = cat.height,
                     .local_tip_at_decision = cat.tip(),
                     .local_suffix_work = a.local_suffix_work,
                     .peer_suffix_work = a.peer_suffix_work,
                     .retained_count = self.retained_len,
                 } };
+                // Pause straight-line partial batches at zero credit so the next batch
+                // resumes via `Grant` without consuming stock Zakura's `OPEN_WALKS` budget.
+                if (!ends_at_target and !is_reorg and a.credit_headers == 0) {
+                    a.paused_for_batch = true;
+                    self.phase = .decided;
+                    return;
+                }
             } else {
                 self.decision = .{ .rejected = .insufficient_work };
             }
@@ -991,13 +1118,23 @@ pub const Planner = struct {
         cat: *const catalog.Catalog,
         code: v2.header_sync.OutcomeCode,
     ) Error!void {
+        // Enforce Stream 5 v9 legal outcome windows (permit premature `subscription_closed`
+        // to fail closed as `.premature_close` for standalone Planner callers).
+        if ((code == .no_locator_intersection or code == .target_not_retained or
+            code == .target_not_selected) and self.active.pages_received > 0)
+        {
+            return error.UnexpectedOutcome;
+        }
+        if (code == .history_pruned and self.active.reached_target) {
+            return error.UnexpectedOutcome;
+        }
         if (self.phase == .await_narrow_close or self.phase == .need_narrow_close) {
             if (code == .subscription_closed) {
                 self.phase = .need_open;
                 return;
             }
         }
-        if (self.phase == .need_final_close and code == .subscription_closed) {
+        if (self.phase == .need_final_close) {
             self.phase = .decided;
             assert(self.decision != null);
             return;
@@ -1011,28 +1148,31 @@ pub const Planner = struct {
                 self.decision = .{ .rejected = .history_pruned };
                 self.phase = .decided;
             },
-            .target_not_retained, .target_not_selected => {
-                if (self.latest_peer_status) |latest| {
-                    const changed = !std.mem.eql(
-                        u8,
-                        &latest.selected_tip_hash,
-                        &self.active.target_hash,
-                    );
-                    if (changed and self.tip_restarts < self.config.max_tip_restarts) {
-                        self.tip_restarts += 1;
-                        try self.begin_from_status(cat, &latest);
-                        return;
-                    }
-                }
-                self.decision = .{ .rejected = .peer_tip_moved };
+            .target_not_retained, .target_not_selected, .subscription_superseded => {
+                if (try self.try_restart_moved_tip(cat)) return;
+                self.decision = .{ .rejected = if (code == .subscription_superseded)
+                    .premature_close
+                else
+                    .peer_tip_moved };
                 self.phase = .decided;
             },
-            .subscription_closed, .subscription_superseded => {
+            .subscription_closed => {
                 self.decision = .{ .rejected = .premature_close };
                 self.phase = .decided;
             },
         }
         assert(self.phase == .decided);
+    }
+
+    fn try_restart_moved_tip(self: *Planner, cat: *const catalog.Catalog) Error!bool {
+        assert(self.tip_restarts <= self.config.max_tip_restarts);
+        const latest = self.latest_peer_status orelse return false;
+        const changed = !std.mem.eql(u8, &latest.selected_tip_hash, &self.active.target_hash);
+        if (!changed or self.tip_restarts >= self.config.max_tip_restarts) return false;
+        self.tip_restarts += 1;
+        try self.begin_from_status(cat, &latest);
+        assert(self.tip_restarts <= self.config.max_tip_restarts);
+        return true;
     }
 };
 

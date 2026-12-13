@@ -58,7 +58,13 @@ def check_template(writer, parent, child, pid, cid):
           flush=True)
 
 
-def legacy(binary, root):
+def follow(binary, chain, writer, quic, network="regtest"):
+    if quic:
+        return serve(binary, chain, 0, network, (f"{writer.node_id}@{writer.udp}",))
+    return serve(binary, chain, writer.peer, network)
+
+
+def legacy(binary, root, quic):
     a, b = root / "writer", root / "peer"
     for path in [a, b]:
         run(binary, "init", path)
@@ -78,7 +84,7 @@ def legacy(binary, root):
         assert writer.post("sendrawtransaction", [parent])["error"]
         assert writer.call("getrawmempool") == []
         tip = writer.call("generate", 1)[0]
-        with serve(binary, b, writer.peer) as peer:
+        with follow(binary, b, writer, quic) as peer:
             peer.wait_tip(tip)
             assert writer.post("sendrawtransaction", [child])["error"]
             assert writer.call("sendrawtransaction", parent) == pid
@@ -118,7 +124,7 @@ def v7_spend(txid, value, fee, expiry=180):
     return (header + deltas + bundle(effects) + bundle(auth)).hex()
 
 
-def modern(binary, root, local_only):
+def modern(binary, root, local_only, quic):
     a, b = root / "writer", root / "peer"
     for path in [a, b]:
         run(binary, "init", path, network="modern")
@@ -133,7 +139,7 @@ def modern(binary, root, local_only):
         early = writer.post("sendrawtransaction", [parent])["error"]
         assert "ImmatureCoinbase" in str(early), early
         tip = writer.call("generate", 1)[0]
-        with serve(binary, b, writer.peer, "modern") as peer:
+        with follow(binary, b, writer, quic, "modern") as peer:
             peer.wait_tip(tip)
             pid = writer.call("sendrawtransaction", parent)
             assert writer.post("sendrawtransaction", [conflict])["error"]
@@ -168,13 +174,14 @@ def main():
     parser.add_argument("--bin", type=Path, default=Path("zig-out/bin/zakura-zig"))
     parser.add_argument("--modern", action="store_true")
     parser.add_argument("--local-only", action="store_true")
+    parser.add_argument("--quic", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="zig-relay-") as work:
         binary = args.bin.resolve(strict=True)
         if args.modern:
-            modern(binary, Path(work), args.local_only)
+            modern(binary, Path(work), args.local_only, args.quic)
         else:
-            legacy(binary, Path(work))
+            legacy(binary, Path(work), args.quic)
 
 
 if __name__ == "__main__":

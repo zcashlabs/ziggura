@@ -1,7 +1,7 @@
 //! Deterministic tests for `relay_driver.zig`:
 //! - Comptime API & bounds verification for `Relay(node.Production)` and `Relay(node.Trial)`
 //! - Two-peer regtest end-to-end sync, one-shot post-sync `mempool`, v4 parent-child admission,
-//!   `owner.announcement` fanout & deduplication, `tick()`/`more()` flushing, and continuous
+//!   announcement fanout and deduplication, `tick()`/`more()` flushing, and continuous
 //!   block-`inv` re-query + mempool confirmation without duplicate `mempool` requests
 //! - Bounded `.{ .follow = target }` completion semantics and `ShortChain` failure
 //! - Mixed `getdata` (blocks + unconfirmed tx + confirmed tx + missing items) and mixed `inv`
@@ -128,11 +128,11 @@ fn fanout_announcement(
     owner: *service.Service(Host),
     peers: []const *relay_driver.Relay(Host),
 ) void {
-    const ids = owner.announcement orelse return;
-    owner.announcement = null;
-    const entry = owner.raw_transaction(ids.txid) orelse return;
-    const tx_id = tx_relay.TxId.from_pool_entry(&entry);
-    for (peers) |p| p.announce(tx_id);
+    for (owner.drain_announcements()) |ids| {
+        const entry = owner.raw_transaction(ids.txid) orelse unreachable;
+        const tx_id = tx_relay.TxId.from_pool_entry(&entry);
+        for (peers) |p| p.announce(tx_id);
+    }
 }
 
 fn deliver_one(
@@ -285,7 +285,7 @@ test "continuous regtest sync, one-shot mempool, bidirectional relay, and block 
         0,
     );
     const rec_child = try a.svc.submit(raw_child, now_sec);
-    a.svc.announcement = null;
+    _ = a.svc.drain_announcements();
     try testing.expectEqual(@as(u32, 2), a.svc.pending.pool.count);
 
     // Full handshake + 5-block sync + automatic one-shot mempool download.
@@ -318,9 +318,9 @@ test "continuous regtest sync, one-shot mempool, bidirectional relay, and block 
         0,
     );
     const rec_grand = try b.svc.submit(raw_grand, now_sec);
-    try testing.expect(b.svc.announcement != null);
+    try testing.expect(b.svc.event_count != 0);
     fanout_announcement(node.Trial, &b.svc, &.{&b.proto});
-    try testing.expect(b.svc.announcement == null);
+    try testing.expect(b.svc.event_count == 0);
 
     bus.clock.ms += 10;
     const inv_from_tick = (try b.proto.tick(bus.clock, 99, &b.out)).?;
@@ -393,7 +393,7 @@ test "bounded follower completes only after target height and mempool finish, re
     var tx_buf: [256]u8 = undefined;
     const raw_tx = try build_v4_spend(&tx_buf, seed_utxo_txid, 0, 99_900_000, &.{0x51}, 0);
     const rec = try a.svc.submit(raw_tx, now_sec);
-    a.svc.announcement = null;
+    _ = a.svc.drain_announcements();
 
     try start_handshake(bus, a, b);
     var saw_post_blocks_incomplete = false;
@@ -459,7 +459,7 @@ test "mixed getdata serves blocks and txs exactly once, and mixed inv triggers b
     try a.svc.accept(blk5, now_sec);
     const raw_tx2 = try build_v4_spend(&tx2_buf, seed_utxo_txid, 1, 99_900_000, &.{0x51}, 0);
     const rec2 = try a.svc.submit(raw_tx2, now_sec);
-    a.svc.announcement = null;
+    _ = a.svc.drain_announcements();
 
     try start_handshake(bus, a, b);
     try run_bus(bus, a, b, true);
@@ -553,7 +553,7 @@ test "mixed getdata serves blocks and txs exactly once, and mixed inv triggers b
     var tx3_buf: [256]u8 = undefined;
     const raw_tx3 = try build_v4_spend(&tx3_buf, seed_utxo_txid, 2, 99_900_000, &.{0x51}, 0);
     const rec3 = try a.svc.submit(raw_tx3, now_sec);
-    a.svc.announcement = null;
+    _ = a.svc.drain_announcements();
 
     const mixed_inv_items = [_]wire.InventoryItem{
         .{ .block = a.host.catalog.tip() },
@@ -867,7 +867,7 @@ test "real Mainnet v5 and v6 transactions from fixtures/nu7.zref over ZIP 239 MS
     try testing.expect(v5_raw != null);
     try testing.expect(v6_raw != null);
     try testing.expectEqual(@as(u32, 2), a.svc.pending.pool.count);
-    a.svc.announcement = null;
+    _ = a.svc.drain_announcements();
     bus.clock = .{ .ms = 100, .seconds = block_time };
 
     // Bounded follower already at activation height requests mempool immediately on .ready!
@@ -882,7 +882,7 @@ test "real Mainnet v5 and v6 transactions from fixtures/nu7.zref over ZIP 239 MS
     try testing.expectEqual(@as(u32, 1), b.proto.stats.mempool_requests);
     try testing.expectEqual(@as(u32, 2), b.proto.stats.txs_admitted);
     try testing.expectEqual(@as(u32, 2), b.svc.pending.pool.count);
-    try testing.expect(b.svc.announcement != null);
+    try testing.expect(b.svc.event_count != 0);
 
     // ZIP 239 witness malleation test on a real v5/v6 transaction:
     // Locate a real witness byte (signature/proof/scriptSig) so txid is unchanged and
@@ -902,8 +902,12 @@ test "real Mainnet v5 and v6 transactions from fixtures/nu7.zref over ZIP 239 MS
     // Fresh follower B2 (empty pool): announce (txid, bad_auth), send matching tampered tx ->
     // real admission rejects the bad proof/signature and caches ONLY (txid, bad_auth);
     // then announce real (txid, good_auth) -> MUST still fetch and admit the valid tx!
+    const received = b.svc.drain_announcements();
+    try testing.expectEqual(2, received.len);
+    try testing.expect(!std.mem.eql(u8, &received[0].txid, &received[1].txid));
+    for (received) |ids| try testing.expect(b.svc.pending.pool.contains_wtxid(ids));
+    try testing.expectEqual(0, b.svc.drain_announcements().len);
     b.svc.pending.pool.clear();
-    b.svc.announcement = null;
     b.proto.init(&b.svc, .serve, 0x703, 0);
     a.proto.init(&a.svc, .serve, 0x704, 8233);
     bus.* = .{ .clock = .{ .ms = 100, .seconds = block_time } };
@@ -1149,7 +1153,7 @@ test "negative inputs, pre-ZIP-239/relay=false gating, notfound routing, timeout
         &b.out,
     ) == null);
     try testing.expectEqual(@as(u32, 1), b.proto.stats.txs_rejected);
-    try testing.expect(b.svc.announcement == null);
+    try testing.expect(b.svc.event_count == 0);
 
     // Tx-only notfound clears pending tx cleanly without raising UnavailableBlock.
     const missing_tx: c.Hash = @splat(0x77);
@@ -1483,7 +1487,7 @@ test "legacy v1, v2, v3 MSG_TX relay and pre-NU5 ZIP 239 MSG_WTX gating" {
             );
             _ = try a.svc.submit(raw, now_sec);
         }
-        a.svc.announcement = null;
+        _ = a.svc.drain_announcements();
 
         bus.* = .{};
         a.proto.init(&a.svc, .serve, 0xa01, 8233);
@@ -1566,7 +1570,7 @@ test "three-peer announcement fanout propagates A->B->C with zero echo back to A
     }
     try testing.expectEqual(@as(u32, 3), d.host.catalog.height);
 
-    // A submits a new tx and announces to B; B clears owner.announcement and fans out to BOTH
+    // A submits a new tx and announces it to B. B drains the announcements and sends to both
     // b.proto (back to A) and b_to_d (forward to D).
     var tx_buf: [256]u8 = undefined;
     const raw = try build_v4_spend(&tx_buf, seed_utxo_txid, 0, 99_900_000, &.{0x51}, 0);
@@ -1585,7 +1589,7 @@ test "three-peer announcement fanout propagates A->B->C with zero echo back to A
         if (try target.proto.receive(&target.svc, frame, bus.clock, &target.out)) |m| {
             try bus.push(.regtest, !item.to_b, m);
         }
-        if (item.to_b and b.svc.announcement != null) {
+        if (item.to_b and b.svc.event_count != 0) {
             fanout_announcement(node.Trial, &b.svc, &.{ &b.proto, b_to_d });
         }
         while (try target.proto.more(&target.svc, &target.out)) |m| {
@@ -1619,7 +1623,7 @@ test "three-peer announcement fanout propagates A->B->C with zero echo back to A
         }
     }
     try testing.expect(d.svc.pending.pool.contains_txid(rec.ids.txid));
-    try testing.expect(d.svc.announcement != null);
+    try testing.expect(d.svc.event_count != 0);
 }
 
 test "oversized mixed getdata fails atomically, duplicate tx race, and mempool timeout completion" {
@@ -1687,7 +1691,7 @@ test "oversized mixed getdata fails atomically, duplicate tx race, and mempool t
         &a.out,
     )).?;
     _ = try a.svc.submit(raw, now_sec);
-    a.svc.announcement = null;
+    _ = a.svc.drain_announcements();
     bus.clock.ms += 1;
     try testing.expect(try a.proto.receive(
         &a.svc,

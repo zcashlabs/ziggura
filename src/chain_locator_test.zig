@@ -661,8 +661,9 @@ test "real Mainnet blocks 0..10 extension and real NU7 recording rejection" {
         else => return error.TestUnexpectedResult,
     }
 
-    // Real Mainnet NU7 tip (height 3,543,291+) with no common ancestor within 100 blocks
-    // fails closed cleanly without false agreement.
+    // Real Mainnet NU7 tip (height 3,543,291+) with finalized `oldest_retained_height` far
+    // above local tip must NOT pre-reject: Stream 5 v9 publishers still serve finalized
+    // headers down to genesis unless they reply with `HistoryPruned` / `NoLocatorIntersection`.
     const zref = try std.fs.cwd().readFileAlloc(
         testing.allocator,
         "fixtures/nu7.zref",
@@ -671,8 +672,7 @@ test "real Mainnet blocks 0..10 extension and real NU7 recording rejection" {
     defer testing.allocator.free(zref);
     var ref_r = try reference.Reader.init(zref);
     const rec = try ref_r.next();
-    var p_nu7 = try locator.Planner.init(&local_cat, .{});
-    try p_nu7.on_peer_status(&local_cat, .{
+    const nu7_st = v2.header_sync.Status{
         .work_anchor_height = rec.height,
         .work_anchor_hash = rec.hash,
         .selected_tip_height = rec.height,
@@ -683,11 +683,225 @@ test "real Mainnet blocks 0..10 extension and real NU7 recording rejection" {
         .max_subscriptions = 1,
         .max_message_bytes = 65_536,
         .tree_aux_schema_mask = 0,
+    };
+    var p_nu7 = try locator.Planner.init(&local_cat, .{});
+    try p_nu7.on_peer_status(&local_cat, nu7_st);
+    const nu7_open = (try p_nu7.poll_action(&local_cat)).open_subscription;
+    try testing.expectEqual(rec.hash, nu7_open.target_hash);
+    try testing.expectEqual(@as(u32, 4), nu7_open.locators.heights[0]);
+    try testing.expectEqual(@as(u32, 0), nu7_open.locators.heights[nu7_open.locators.count - 1]);
+    try p_nu7.on_outcome(&local_cat, &.{
+        .subscription_id = nu7_open.subscription_id,
+        .initial_target_tip_hash = rec.hash,
+        .outcome = .history_pruned,
     });
     try testing.expectEqual(
         locator.Decision{ .rejected = .history_pruned },
         (try p_nu7.poll_action(&local_cat)).decided,
     );
+
+    var p_nu7_disjoint = try locator.Planner.init(&local_cat, .{});
+    try p_nu7_disjoint.on_peer_status(&local_cat, nu7_st);
+    const open_dis = (try p_nu7_disjoint.poll_action(&local_cat)).open_subscription;
+    try p_nu7_disjoint.on_outcome(&local_cat, &.{
+        .subscription_id = open_dis.subscription_id,
+        .initial_target_tip_hash = rec.hash,
+        .outcome = .no_locator_intersection,
+    });
+    try testing.expectEqual(
+        locator.Decision{ .rejected = .no_common_ancestor },
+        (try p_nu7_disjoint.poll_action(&local_cat)).decided,
+    );
+}
+
+test "restarted peer with finalized oldest_retained_height > 0 syncs from genesis via Grant" {
+    const peer_total: u32 = 340;
+    const finalized_anchor: u32 = 240;
+    const local_entries = try testing.allocator.alloc(catalog.Entry, peer_total + 4);
+    defer testing.allocator.free(local_entries);
+    const local_bodies = try testing.allocator.alloc(u8, (peer_total + 4) * regtest_cap);
+    defer testing.allocator.free(local_bodies);
+    const peer_entries = try testing.allocator.alloc(catalog.Entry, peer_total + 4);
+    defer testing.allocator.free(peer_entries);
+    const peer_bodies = try testing.allocator.alloc(u8, (peer_total + 4) * regtest_cap);
+    defer testing.allocator.free(peer_bodies);
+
+    var local_cat = try catalog.Catalog.init(.regtest, local_entries, local_bodies);
+    var peer_cat = try catalog.Catalog.init(.regtest, peer_entries, peer_bodies);
+    try extend_regtest_catalog(&peer_cat, peer_total, 77_000);
+
+    var pub_st = v2_hdr.HeaderSyncState.init(
+        .regtest,
+        v2.header_sync.frame_cap,
+        v2.header_sync.max_message_bytes,
+    );
+    pub_st.status_dirty = false;
+    const adapter = v2_src.CatalogSource.init(&peer_cat, peer_total);
+    const frame_buf = try testing.allocator.alloc(u8, v2.header_sync.frame_cap);
+    defer testing.allocator.free(frame_buf);
+
+    var planner = try locator.Planner.init(&local_cat, .{});
+    // Advertise restarted stock Zakura Status: work_anchor & oldest_retained_height == 240.
+    try planner.on_peer_status(&local_cat, .{
+        .work_anchor_height = finalized_anchor,
+        .work_anchor_hash = peer_cat.entries[finalized_anchor].hash,
+        .selected_tip_height = peer_total,
+        .selected_tip_hash = peer_cat.tip(),
+        .suffix_cumulative_work = @splat(0x55),
+        .oldest_retained_height = finalized_anchor,
+        .max_headers_per_response = 8,
+        .max_subscriptions = 1,
+        .max_message_bytes = 65_536,
+        .tree_aux_schema_mask = 0,
+    });
+
+    var res: RunResult = .{ .decision = .same_tip };
+    var batches: u32 = 0;
+    while (local_cat.height < peer_total) {
+        var harness = WireHarness{
+            .planner = &planner,
+            .pub_st = &pub_st,
+            .local_cat = &local_cat,
+            .adapter = &adapter,
+            .frame_buf = frame_buf,
+            .hdr_bytes = 177,
+            .now_seconds = test_now_seconds,
+            .res = &res,
+        };
+        var decided = false;
+        for (0..512) |_| {
+            if (try harness.step()) {
+                decided = true;
+                break;
+            }
+        }
+        try testing.expect(decided);
+        const plan = res.decision.select_candidate;
+        try testing.expect(!plan.is_reorg);
+        try testing.expectEqual(local_cat.height + 1, plan.start_height);
+        for (plan.start_height..plan.end_height + 1) |h_usize| {
+            const h: u32 = @intCast(h_usize);
+            const raw = try peer_cat.at(h);
+            const parsed = try block.Parsed.parse(raw, .regtest);
+            try testing.expectEqual(planner.retained_header(h).?.hash, parsed.header.hash);
+            try local_cat.reserve(&parsed, raw.len);
+            local_cat.publish(&parsed, raw);
+        }
+        batches += 1;
+        if (local_cat.height < peer_total) {
+            try testing.expect(planner.has_paused_subscription());
+            try testing.expect(planner.resume_after_batch(&local_cat));
+        } else {
+            try testing.expect(!planner.has_paused_subscription());
+        }
+    }
+    try testing.expectEqual(peer_total, local_cat.height);
+    try testing.expectEqual(peer_cat.tip(), local_cat.tip());
+    try testing.expectEqual(@as(u32, 3), batches);
+    // All 340 blocks synced over ONE Stream 5 Open using Grant continuation across batches.
+    try testing.expectEqual(@as(u32, 1), res.opens);
+    try testing.expect(res.grants >= 10);
+}
+
+test "negative outcomes and Stream 5 v9 outcome window enforcement" {
+    const pair = try build_forked_pair(testing.allocator, 0, 0, 200, 912);
+    defer testing.allocator.free(pair.local_entries);
+    defer testing.allocator.free(pair.local_bodies);
+    defer testing.allocator.free(pair.peer_entries);
+    defer testing.allocator.free(pair.peer_bodies);
+
+    var pub_st = v2_hdr.HeaderSyncState.init(
+        .regtest,
+        v2.header_sync.frame_cap,
+        v2.header_sync.max_message_bytes,
+    );
+    pub_st.status_dirty = false;
+    const adapter = v2_src.CatalogSource.init(&pair.peer_cat, 200);
+    const frame_buf = try testing.allocator.alloc(u8, v2.header_sync.frame_cap);
+    defer testing.allocator.free(frame_buf);
+
+    var planner = try locator.Planner.init(&pair.local_cat, .{});
+    try planner.on_peer_status(&pair.local_cat, .{
+        .work_anchor_height = 100,
+        .work_anchor_hash = pair.peer_cat.entries[100].hash,
+        .selected_tip_height = 200,
+        .selected_tip_hash = pair.peer_cat.tip(),
+        .suffix_cumulative_work = @splat(0x22),
+        .oldest_retained_height = 100,
+        .max_headers_per_response = 8,
+        .max_subscriptions = 1,
+        .max_message_bytes = 65_536,
+        .tree_aux_schema_mask = 0,
+    });
+    const open = (try planner.poll_action(&pair.local_cat)).open_subscription;
+    const f_open = try v2.header_sync.encode_subscribe_frame(frame_buf, &.{
+        .operation = .open,
+        .subscription_id = open.subscription_id,
+        .update_sequence = 0,
+        .initial_target_tip_hash = open.target_hash,
+        .acknowledged = open.acknowledged,
+        .locator_hashes = open.locators.slice(),
+        .added_credit_headers = open.added_credit_headers,
+        .added_credit_bytes = open.added_credit_bytes,
+        .tree_aux_schema = .none,
+    }, 177);
+    _ = try pub_st.on_frame(f_open, adapter.as_source(), v2.header_sync.frame_cap);
+    const p1 = (try pub_st.poll_outbound(adapter.as_source(), frame_buf)).?;
+    const dec1 = try v2.header_sync.decode_frame(p1, 177, v2.header_sync.frame_cap);
+    try planner.on_headers_page(
+        &pair.local_cat,
+        &dec1.message.headers,
+        @intCast(p1.len - v2.frame_header_bytes),
+        test_now_seconds,
+    );
+
+    // After page 1, NoLocatorIntersection / TargetNotRetained / TargetNotSelected are illegal.
+    for ([_]v2.header_sync.OutcomeCode{
+        .no_locator_intersection,
+        .target_not_retained,
+        .target_not_selected,
+    }) |bad_code| {
+        try testing.expectError(error.UnexpectedOutcome, planner.on_outcome(&pair.local_cat, &.{
+            .subscription_id = open.subscription_id,
+            .initial_target_tip_hash = open.target_hash,
+            .outcome = bad_code,
+        }));
+    }
+
+    // Legal mid-stream HistoryPruned (before reaching initial target) settles as history_pruned.
+    try planner.on_outcome(&pair.local_cat, &.{
+        .subscription_id = open.subscription_id,
+        .initial_target_tip_hash = open.target_hash,
+        .outcome = .history_pruned,
+    });
+    try testing.expectEqual(
+        locator.Decision{ .rejected = .history_pruned },
+        (try planner.poll_action(&pair.local_cat)).decided,
+    );
+
+    // SubscriptionSuperseded while paused between batches clears paused_for_batch cleanly;
+    // out-of-window SubscriptionClosed without Close sent is rejected.
+    var p2 = try locator.Planner.init(&pair.local_cat, .{});
+    const run2 = try run_planner_against_publisher(
+        &p2,
+        &pair.local_cat,
+        &pair.peer_cat,
+        200,
+        test_now_seconds,
+    );
+    try testing.expectEqual(@as(u32, 160), run2.decision.select_candidate.end_height);
+    try testing.expect(p2.has_paused_subscription());
+    try testing.expectError(error.UnexpectedOutcome, p2.on_outcome(&pair.local_cat, &.{
+        .subscription_id = p2.active.sub_id,
+        .initial_target_tip_hash = pair.peer_cat.tip(),
+        .outcome = .subscription_closed,
+    }));
+    try p2.on_outcome(&pair.local_cat, &.{
+        .subscription_id = p2.active.sub_id,
+        .initial_target_tip_hash = pair.peer_cat.tip(),
+        .outcome = .subscription_superseded,
+    });
+    try testing.expect(!p2.has_paused_subscription());
 }
 
 test "seeded deterministic property test across arbitrary forks and depths" {

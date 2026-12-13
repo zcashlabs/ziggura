@@ -104,18 +104,38 @@ pub const Controller = struct {
     ) Error!void {
         assert(self.initialized);
         self.latest_peer_status = status;
-        self.download_aborted = false;
         if (self.download.active) return;
 
         if (self.planner.is_settled()) {
-            const changed = self.settled_peer_hash == null or
-                self.settled_peer_height != status.selected_tip_height or
-                !std.mem.eql(u8, &self.settled_peer_hash.?, &status.selected_tip_hash);
-            if (!changed) return;
+            if (!self.status_changed_from_settled(&status)) return;
+            self.download_aborted = false;
             self.planner.reset_for_tip(cat);
             self.settled_peer_hash = null;
+        } else {
+            self.download_aborted = false;
         }
         try self.planner.on_peer_status(cat, status);
+    }
+
+    fn status_changed_from_settled(
+        self: *const Controller,
+        status: *const v2.header_sync.Status,
+    ) bool {
+        assert(self.planner.is_settled());
+        if (self.settled_peer_hash) |h| {
+            return self.settled_peer_height != status.selected_tip_height or
+                !std.mem.eql(u8, &h, &status.selected_tip_hash);
+        }
+        if (!self.download_aborted) {
+            if (self.planner.current_decision()) |dec| {
+                if (dec == .select_candidate) {
+                    const plan = dec.select_candidate;
+                    return plan.peer_target_height != status.selected_tip_height or
+                        !std.mem.eql(u8, &plan.peer_target_hash, &status.selected_tip_hash);
+                }
+            }
+        }
+        return true;
     }
 
     pub fn on_headers_page(
@@ -131,6 +151,8 @@ pub const Controller = struct {
                 if (!std.mem.eql(u8, &ev.page.initial_target_tip_hash, &d.target_hash)) {
                     return error.TargetMismatch;
                 }
+                d.pages_received += 1;
+                if (ev.reaches_initial_target) d.reached_target = true;
                 d.cursor = .{
                     .height = ev.last_height,
                     .hash = ev.last_hash,
@@ -169,6 +191,7 @@ pub const Controller = struct {
         if (self.download.active) {
             self.download = .{};
             self.download_aborted = true;
+            self.planner.close_paused_subscription();
             if (self.latest_peer_status) |st| {
                 self.settled_peer_hash = st.selected_tip_hash;
                 self.settled_peer_height = st.selected_tip_height;
@@ -248,8 +271,6 @@ pub const Controller = struct {
             try self.pump_download_requests(exchange);
             return;
         }
-        if (self.download_aborted) return;
-
         const hs = &(exchange.headers orelse {
             self.planner.clear_draining();
             return;
@@ -260,6 +281,7 @@ pub const Controller = struct {
             try self.dispatch_action(Host, host, exchange, hs, act, follow_target, now_seconds);
             return;
         }
+        if (self.download_aborted) return;
         if (follow_target) |target| {
             if (host.catalog.height >= target) return;
         }
@@ -382,9 +404,20 @@ pub const Controller = struct {
                     plan.end_height;
                 if (plan.start_height < bpeer.servable_low) {
                     self.download_aborted = true;
+                    self.planner.close_paused_subscription();
+                    if (self.latest_peer_status) |st| {
+                        self.settled_peer_hash = st.selected_tip_hash;
+                        self.settled_peer_height = st.selected_tip_height;
+                    }
                     return;
                 }
-                if (end_h > bpeer.servable_high) return;
+                const dl_end = if (plan.is_reorg) blk: {
+                    if (end_h > bpeer.servable_high) return;
+                    break :blk end_h;
+                } else blk: {
+                    if (bpeer.servable_high < plan.start_height) return;
+                    break :blk @min(end_h, bpeer.servable_high);
+                };
 
                 if (plan.is_reorg) {
                     const lease = try host.open_fork(plan.ancestor_height, now_seconds);
@@ -394,7 +427,7 @@ pub const Controller = struct {
                         .lease = lease,
                         .ancestor_height = plan.ancestor_height,
                         .next_height = plan.start_height,
-                        .end_height = end_h,
+                        .end_height = dl_end,
                         .expected_local_height = host.catalog.height,
                         .expected_local_tip = host.catalog.tip(),
                     };
@@ -404,7 +437,7 @@ pub const Controller = struct {
                         .is_reorg = false,
                         .ancestor_height = plan.ancestor_height,
                         .next_height = plan.start_height,
-                        .end_height = end_h,
+                        .end_height = dl_end,
                         .expected_local_height = host.catalog.height,
                         .expected_local_tip = host.catalog.tip(),
                     };
@@ -435,7 +468,9 @@ pub const Controller = struct {
 
     fn finish_download(self: *Controller, cat: *const catalog.Catalog) void {
         self.download = .{};
-        self.reset_and_reseed(cat);
+        if (!self.planner.resume_after_batch(cat)) {
+            self.settled_peer_hash = null;
+        }
         assert(!self.download.active);
         assert(!self.planner.is_stale(cat));
     }

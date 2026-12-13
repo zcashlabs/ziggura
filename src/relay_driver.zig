@@ -16,7 +16,7 @@
 //! - Bounded follower (`role == .{ .follow = height }`) syncs to `height`, requests remote
 //!   `mempool` once, and reports `complete() == true` once block and initial mempool sync finish.
 //! - Candidate transactions are never trusted or directly inserted into `txpool`; every candidate
-//!   must pass `owner.submit(...)`, leaving `owner.announcement` set for the caller to clear and
+//!   must pass `owner.submit(...)`, then wait for the caller to drain announcements and
 //!   fan out via `announce(...)` across peers.
 //!
 //! Provenance and licensing of protocol rules and constants:
@@ -316,8 +316,8 @@ pub fn Relay(comptime Host: type) type {
         }
 
         /// Processes one decoded inbound frame, ensuring each message is handled at most once.
-        /// Candidate transactions go through `owner.submit`, leaving `owner.announcement`
-        /// populated on admission so the caller can clear and fan out announcements across peers.
+        /// Candidate transactions go through `owner.submit`, which queues the announcement on
+        /// admission. The caller drains it and announces to each interested peer.
         pub fn receive(
             self: *Self,
             owner: *Owner,
@@ -674,7 +674,7 @@ pub fn Relay(comptime Host: type) type {
                 },
             };
             self.stats.txs_admitted +|= 1;
-            assert(owner.announcement != null);
+            assert(owner.event_count != 0);
             return null;
         }
 

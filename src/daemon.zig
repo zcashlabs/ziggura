@@ -16,11 +16,15 @@ const datagram = @import("daemon_udp.zig");
 const streams = stream.connections + stream.clients;
 const max_wait_ms = 25;
 
+const Seed = struct { id: [32]u8, port: u16 };
+
 pub const Config = struct {
     peer_port: u16 = 0,
     rpc_port: u16 = 0,
     duration_ms: u64 = 0,
     upstream: u16 = 0,
+    seeds: [8]Seed = undefined,
+    seed_count: u8 = 0,
 
     pub fn parse(args: *std.process.ArgIterator) !Config {
         const peer = args.next() orelse return error.MissingPort;
@@ -31,7 +35,15 @@ pub const Config = struct {
         };
         if (args.next()) |ms| config.duration_ms = try std.fmt.parseUnsigned(u64, ms, 10);
         if (args.next()) |port| config.upstream = try std.fmt.parseUnsigned(u16, port, 10);
-        if (args.next() != null) return error.InvalidArguments;
+        while (args.next()) |arg| {
+            if (config.seed_count == config.seeds.len) return error.SeedLimit;
+            const split = std.mem.indexOfScalar(u8, arg, '@') orelse return error.InvalidSeed;
+            const id = try @import("udp.zig").node_id(arg[0..split]);
+            const port = try std.fmt.parseUnsigned(u16, arg[split + 1 ..], 10);
+            if (port == 0) return error.InvalidSeed;
+            config.seeds[config.seed_count] = .{ .id = id, .port = port };
+            config.seed_count += 1;
+        }
         try config.validate(config.peer_port, config.rpc_port);
         assert(config.peer_port == 0 or config.peer_port != config.rpc_port);
         assert(config.upstream == 0 or config.upstream != config.rpc_port);
@@ -107,8 +119,8 @@ const Loop = struct {
         assert(now >= before);
         if (duration != 0 and now >= duration) return false;
         const when = @import("driver.zig").Clock{ .ms = now, .seconds = try clock.seconds() };
-        try udp.advance(self.owner.host, us, fds[streams + 2].revents);
-        try slots.advance(fds[0..streams], when, &self.auth, udp.info());
+        try udp.advance(self.owner.host, us, when.seconds, fds[streams + 2].revents);
+        try slots.advance(fds[0..streams], when, &self.auth, udp);
         // Accept last so that a newly occupied slot cannot see a stale poll result.
         for (fds[streams..][0..2], 0..) |listener, i| {
             if (listener.revents & (net.fatal | net.hup) != 0) return error.ListenerFailed;
@@ -127,8 +139,12 @@ const Loop = struct {
         self.rpc_server = try net.listen(config.rpc_port);
         defer self.rpc_server.deinit();
         const udp = &self.udp;
-        try udp.init(host, config.peer_port);
+        try udp.init(&self.owner, config.peer_port);
         defer udp.close();
+        for (config.seeds[0..config.seed_count]) |seed| {
+            if (seed.port == udp.port) return error.SelfConnection;
+            try udp.dial.add(seed.port, seed.id);
+        }
         const port = self.sync.listen_address.getPort();
         const api = self.rpc_server.listen_address.getPort();
         try config.validate(port, api);

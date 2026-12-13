@@ -27,10 +27,10 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const admission = @import("admission.zig");
+const bridge = @import("v7_bridge.zig");
 const digest = @import("digest.zig");
 const index = @import("index.zig");
 const ledger = @import("ledger.zig");
-const tx = @import("transaction.zig");
 const tx_lookup = @import("tx_lookup.zig");
 const txpool = @import("txpool.zig");
 const v2 = @import("v2.zig");
@@ -1243,12 +1243,12 @@ pub const Relay = struct {
             self.pending_close_event = false;
             return .{ .close_connection = self.close_info.? };
         }
-        const decoded = tx.Tx.decode(tx_view.body) catch {
+        const decoded = bridge.LedgerTx.decode(tx_view.body) catch {
             self.fail_close(close_bad_prelude, .undecodable, .relay_close_12);
             self.pending_close_event = false;
             return .{ .close_connection = self.close_info.? };
         };
-        const computed = TxId.from_digest_ids(digest.ids(&decoded));
+        const computed = TxId.from_digest_ids(decoded.ids());
         if (!computed.eql(tx_view.id)) {
             self.fail_close(close_bad_prelude, .wrong_id, .relay_close_11);
             self.pending_close_event = false;
@@ -1267,7 +1267,7 @@ pub const Relay = struct {
         return .{ .candidate_tx = .{
             .waiter = waiter,
             .id = tx_view.id,
-            .version = decoded.version,
+            .version = decoded.version(),
             .raw = tx_view.body,
         } };
     }

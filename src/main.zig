@@ -31,10 +31,12 @@ const help =
     \\  proptest SEED [CASES]            check models and shrink counterexamples
     \\  simulate SEED [CASES]            replay selected network and crash cases
     \\  powercut SEED [STEPS]            test reordered, short and failed disk operations
-    \\  daemon NETWORK LOG PORT RPC_PORT [DURATION_MS [UPSTREAM_PORT]]
+    \\  daemon NETWORK LOG PORT RPC_PORT [DURATION_MS [TCP_PORT [QUIC_ID@PORT ...]]]
     \\  init NETWORK LOG                 create a new chain at genesis
     \\  status NETWORK LOG               reopen and verify the selected chain
     \\  import NETWORK LOG BLOCK...      verify and commit from raw block files
+    \\  load NETWORK LOG STREAM [FIRST]  verify length-prefixed blocks starting at 1
+    \\  dump NETWORK LOG STREAM [FIRST]  save a new archive starting at 1
     \\  sync NETWORK LOG PORT [HEIGHT]   follow a loopback peer
     \\  quic NETWORK LOG PORT ID [HEIGHT]  follow an authenticated loopback peer
     \\  listen NETWORK LOG PORT [COUNT]  serve sequential authenticated QUIC peers
@@ -177,6 +179,8 @@ const Operation = enum {
     init,
     status,
     import,
+    load,
+    dump,
     sync,
     serve,
     mine,
@@ -194,7 +198,7 @@ const Params = struct {
 };
 
 fn options(op: Operation, args: *std.process.ArgIterator) !Params {
-    if (op == .import or op == .mine) return .{};
+    if (op == .import or op == .mine or op == .load or op == .dump) return .{};
     if (op == .daemon) return .{ .listener = try daemon.Config.parse(args) };
     var params = Params{};
     if (op == .serve or op == .sync or op == .quic or op == .listen) {
@@ -277,6 +281,7 @@ fn run_node(op: Operation, args: *std.process.ArgIterator) !void {
         .fingerprint => try fingerprint(&host),
         .daemon => try daemon.run(&host, dir, params.listener),
         .import => try import_files(&host, args),
+        .load, .dump => try handle_archive(&host, op, args),
         .mine => try mine(&host, args),
         .sync => try progress(try transport.follow(&host, buffers, params.port, params.target)),
         .serve => try progress(try transport.serve(&host, buffers, params.port)),
@@ -301,6 +306,25 @@ fn run_node(op: Operation, args: *std.process.ArgIterator) !void {
         host.log.record_count(),
         host.index.live,
         host.log.committed_tail(),
+    });
+}
+
+fn handle_archive(host: *node.Production, op: Operation, args: *std.process.ArgIterator) !void {
+    const archive = @import("archive.zig");
+    const path = args.next() orelse return error.MissingPath;
+    const first = if (args.next()) |arg| try std.fmt.parseUnsigned(u32, arg, 10) else 1;
+    if (args.next() != null) return error.InvalidArguments;
+    assert(op == .load or op == .dump);
+    const info = if (op == .load)
+        try archive.load(host, path, first, try transport.seconds())
+    else
+        try archive.dump(host, path, first);
+    const summary = &info.summary;
+    assert(info.last <= host.catalog.height);
+    assert(summary.records == info.last - info.first + 1);
+    try print("{s} heights {d}..{d} reused {d} records {d} bytes {d} sha256 {x}\n", .{
+        @tagName(op),    info.first,    info.last,       info.reused,
+        summary.records, summary.bytes, &summary.sha256,
     });
 }
 

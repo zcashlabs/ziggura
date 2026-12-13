@@ -13,6 +13,7 @@ const tx = @import("tx_relay.zig");
 const transport = @import("transport.zig");
 const driver = @import("driver.zig");
 const Service = @import("service.zig").Production;
+const Endpoint = @import("daemon_udp.zig").Endpoint;
 const PeerInfo = @import("rpc_wire.zig").PeerInfo;
 const Clock = driver.Clock;
 pub const connections = 6;
@@ -238,18 +239,19 @@ pub const Slots = struct {
         assert(fds[connections].fd == client_io.fd);
     }
 
-    fn announce(self: *Slots) !void {
+    fn announce(self: *Slots, udp: *Endpoint) !void {
         const owner = self.owner;
         try owner.refresh();
-        const ids = owner.announcement orelse return;
-        owner.announcement = null;
-        const entry = owner.raw_transaction(ids.txid) orelse return;
-        assert(std.mem.eql(u8, &entry.ids.txid, &ids.txid));
-        assert(entry.raw.len > 0);
-        const id = tx.TxId.from_pool_entry(&entry);
-        for (&self.peers) |*slot| {
-            if (slot.io.active() and slot.engine.session().phase == .ready) {
-                slot.engine.announce(id);
+        for (owner.drain_announcements()) |ids| {
+            const entry = owner.raw_transaction(ids.txid) orelse unreachable;
+            assert(std.mem.eql(u8, &entry.ids.txid, &ids.txid));
+            assert(entry.raw.len > 0);
+            udp.announce(ids);
+            const id = tx.TxId.from_pool_entry(&entry);
+            for (&self.peers) |*slot| {
+                if (slot.io.active() and slot.engine.session().phase == .ready) {
+                    slot.engine.announce(id);
+                }
             }
         }
     }
@@ -259,8 +261,10 @@ pub const Slots = struct {
         fds: *const [clients + connections]net.Poll,
         when: Clock,
         cookie: *const rpc.Cookie,
-        quic_peers: []const PeerInfo,
+        udp: *Endpoint,
     ) !void {
+        try self.announce(udp);
+        const quic_peers = udp.info();
         const extra = @import("daemon_udp.zig").capacity;
         assert(quic_peers.len <= extra);
         var info: [connections + extra]PeerInfo = undefined;
@@ -273,7 +277,7 @@ pub const Slots = struct {
                 slot.io.close();
                 if (err != error.PeerLost) self.errors +|= 1;
             };
-            try self.announce();
+            try self.announce(udp);
             if (slot.io.active()) {
                 info[count] = slot.info();
                 count += 1;
@@ -296,7 +300,7 @@ pub const Slots = struct {
                 http.close();
                 self.errors +|= 1;
             };
-            try self.announce();
+            try self.announce(udp);
         }
     }
 };

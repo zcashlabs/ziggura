@@ -88,8 +88,8 @@ class Rpc:
 
 
 @contextlib.contextmanager
-def serve(binary, chain, upstream=0, network="regtest"):
-    command = [binary, "daemon", network, chain, "0", "0", "0", str(upstream)]
+def serve(binary, chain, upstream=0, network="regtest", seeds=(), port=0):
+    command = [binary, "daemon", network, chain, str(port), "0", "0", str(upstream), *seeds]
     node = None
     with subprocess.Popen(command, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True) as process:

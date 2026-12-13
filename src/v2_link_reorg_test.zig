@@ -15,6 +15,7 @@ const quic_streams = @import("quic_streams.zig");
 const quic_wire_frame = @import("quic_wire_frame.zig");
 const rules = @import("rules.zig");
 const tx = @import("transaction.zig");
+const v2 = @import("v2.zig");
 const v2_link = @import("v2_link.zig");
 
 const test_journal_id = [_]u8{0x6b} ** 16;
@@ -305,4 +306,229 @@ test "Link(node.Trial) long reorg crosses both 64-header and 160-block replaceme
     try testing.expectEqual(r.srv_tip, r.cli_tip);
     try testing.expectEqual(@as(u32, 40), r.cli_stats.removed);
     try testing.expectEqual(@as(u32, 1), r.cli_stats.reorgs_committed);
+}
+
+fn inject_restarted_header_status(
+    srv_link: *v2_link.Link(node.Trial),
+    srv_host: *const node.Trial,
+    srv_mux: *quic_streams.StreamMux,
+    anchor_h: u32,
+) !bool {
+    const hs = &(srv_link.exchange.headers orelse return false);
+    const hstream = srv_link.exchange.header_stream orelse return false;
+    if (srv_link.pending_tx.active) return false;
+    hs.status_dirty = false;
+    var buf: [256]u8 = undefined;
+    const frame = try v2.header_sync.encode_status_frame(&buf, &.{
+        .work_anchor_height = anchor_h,
+        .work_anchor_hash = srv_host.catalog.entries[anchor_h].hash,
+        .selected_tip_height = srv_host.catalog.height,
+        .selected_tip_hash = srv_host.catalog.tip(),
+        .suffix_cumulative_work = @splat(0x42),
+        .oldest_retained_height = anchor_h,
+        .max_headers_per_response = 8,
+        .max_subscriptions = 1,
+        .max_message_bytes = 65_536,
+        .tree_aux_schema_mask = 0,
+    }, 177);
+    const wrote = try srv_mux.write_stream(hstream.stream_id, frame);
+    try testing.expectEqual(frame.len, wrote);
+    return true;
+}
+
+fn inject_pruned_block_status(
+    srv_link: *v2_link.Link(node.Trial),
+    srv_host: *const node.Trial,
+    srv_mux: *quic_streams.StreamMux,
+    servable_low: u32,
+) !bool {
+    const bs = &(srv_link.exchange.blocks orelse return false);
+    const bstream = srv_link.exchange.block_stream orelse return false;
+    if (srv_link.pending_tx.active) return false;
+    bs.status_dirty = false;
+    var buf: [128]u8 = undefined;
+    const msg = v2.block_sync.Message{ .status = .{
+        .servable_low = servable_low,
+        .servable_high = srv_host.catalog.height,
+        .tip_hash = srv_host.catalog.tip(),
+        .max_blocks_per_response = 16,
+        .max_inflight_requests = 8,
+        .max_response_bytes = 8 * 1024 * 1024,
+    } };
+    const frame = try v2.block_sync.encode_frame(&buf, &msg, bstream.outbound_frame_cap);
+    const wrote = try srv_mux.write_stream(bstream.stream_id, frame);
+    try testing.expectEqual(frame.len, wrote);
+    return true;
+}
+
+test "Link(node.Trial) syncs from genesis against restarted peer with oldest_retained_height > 0" {
+    const peer_total: u32 = 340;
+    const anchor_h: u32 = 240;
+    const mem_cli = try testing.allocator.create(node.Trial.Memory);
+    defer testing.allocator.destroy(mem_cli);
+    const mem_srv = try testing.allocator.create(node.Trial.Memory);
+    defer testing.allocator.destroy(mem_srv);
+    const disk_mem = try testing.allocator.alloc(u8, disk_bytes * 4);
+    defer testing.allocator.free(disk_mem);
+
+    var d_cli = journal.FaultStore.init(
+        disk_mem[0..disk_bytes],
+        disk_mem[disk_bytes .. 2 * disk_bytes],
+    );
+    var d_srv = journal.FaultStore.init(
+        disk_mem[2 * disk_bytes .. 3 * disk_bytes],
+        disk_mem[3 * disk_bytes .. 4 * disk_bytes],
+    );
+    var cli_host: node.Trial = undefined;
+    var srv_host: node.Trial = undefined;
+    try cli_host.open(mem_cli, &d_cli, .regtest, test_journal_id, test_wall_time);
+    try srv_host.open(mem_srv, &d_srv, .regtest, test_journal_id, test_wall_time);
+    try mine_blocks(&srv_host, peer_total, 700_000);
+
+    const LinkT = v2_link.Link(node.Trial);
+    const cli_link = try std.heap.page_allocator.create(LinkT);
+    defer std.heap.page_allocator.destroy(cli_link);
+    const srv_link = try std.heap.page_allocator.create(LinkT);
+    defer std.heap.page_allocator.destroy(srv_link);
+    try cli_link.init(&cli_host, .{
+        .role = .initiator,
+        .mode = .{ .follow = null },
+        .local_node_id = [_]u8{0x11} ** 32,
+        .remote_node_id = [_]u8{0x22} ** 32,
+        .local_nonce = [_]u8{0x51} ** 32,
+    }, 100);
+    try srv_link.init(&srv_host, .{
+        .role = .responder,
+        .mode = .serve,
+        .local_node_id = [_]u8{0x22} ** 32,
+        .remote_node_id = [_]u8{0x11} ** 32,
+        .local_nonce = [_]u8{0x62} ** 32,
+    }, 100);
+
+    const Peer = TestMux(8, 8192);
+    const cli_mux = try testing.allocator.create(Peer);
+    defer testing.allocator.destroy(cli_mux);
+    const srv_mux = try testing.allocator.create(Peer);
+    defer testing.allocator.destroy(srv_mux);
+    try cli_mux.init(.client);
+    try srv_mux.init(.server);
+
+    var injected = false;
+    for (0..6000) |step| {
+        const now_ms: u64 = 110 + step * 5;
+        if (!injected) {
+            injected = try inject_restarted_header_status(
+                srv_link,
+                &srv_host,
+                &srv_mux.mux,
+                anchor_h,
+            );
+        }
+        try cli_link.pump(&cli_host, &cli_mux.mux, now_ms, test_wall_time);
+        const p1 = try cli_mux.flush_to(srv_mux, 1200);
+        try srv_link.pump(&srv_host, &srv_mux.mux, now_ms, test_wall_time);
+        const p2 = try srv_mux.flush_to(cli_mux, 1200);
+        if (cli_link.complete() and p1 == 0 and p2 == 0) break;
+    }
+    try testing.expect(injected);
+    try testing.expect(cli_link.complete());
+    try testing.expect(!cli_link.is_closed());
+    try testing.expectEqual(peer_total, cli_host.catalog.height);
+    try testing.expectEqual(srv_host.catalog.tip(), cli_host.catalog.tip());
+    try testing.expectEqual(peer_total, cli_link.stats().blocks_accepted);
+    try testing.expectEqual(@as(u32, 0), cli_link.stats().removed);
+    // All 340 blocks synced on ONE Stream 5 Open via Grant resumption (next_sub_id == 2).
+    try testing.expectEqual(@as(u64, 2), cli_link.sync_ctl.planner.next_sub_id);
+}
+
+test "Link(node.Trial) aborts cleanly on pruned Stream 6 bodies and retains abort across refresh" {
+    const peer_total: u32 = 200;
+    const anchor_h: u32 = 100;
+    const mem_cli = try testing.allocator.create(node.Trial.Memory);
+    defer testing.allocator.destroy(mem_cli);
+    const mem_srv = try testing.allocator.create(node.Trial.Memory);
+    defer testing.allocator.destroy(mem_srv);
+    const disk_mem = try testing.allocator.alloc(u8, disk_bytes * 4);
+    defer testing.allocator.free(disk_mem);
+
+    var d_cli = journal.FaultStore.init(
+        disk_mem[0..disk_bytes],
+        disk_mem[disk_bytes .. 2 * disk_bytes],
+    );
+    var d_srv = journal.FaultStore.init(
+        disk_mem[2 * disk_bytes .. 3 * disk_bytes],
+        disk_mem[3 * disk_bytes .. 4 * disk_bytes],
+    );
+    var cli_host: node.Trial = undefined;
+    var srv_host: node.Trial = undefined;
+    try cli_host.open(mem_cli, &d_cli, .regtest, test_journal_id, test_wall_time);
+    try srv_host.open(mem_srv, &d_srv, .regtest, test_journal_id, test_wall_time);
+    try mine_blocks(&srv_host, peer_total, 800_000);
+
+    const LinkT = v2_link.Link(node.Trial);
+    const cli_link = try std.heap.page_allocator.create(LinkT);
+    defer std.heap.page_allocator.destroy(cli_link);
+    const srv_link = try std.heap.page_allocator.create(LinkT);
+    defer std.heap.page_allocator.destroy(srv_link);
+    try cli_link.init(&cli_host, .{
+        .role = .initiator,
+        .mode = .{ .follow = null },
+        .local_node_id = [_]u8{0x11} ** 32,
+        .remote_node_id = [_]u8{0x22} ** 32,
+        .local_nonce = [_]u8{0x71} ** 32,
+    }, 100);
+    try srv_link.init(&srv_host, .{
+        .role = .responder,
+        .mode = .serve,
+        .local_node_id = [_]u8{0x22} ** 32,
+        .remote_node_id = [_]u8{0x11} ** 32,
+        .local_nonce = [_]u8{0x82} ** 32,
+    }, 100);
+
+    const Peer = TestMux(8, 8192);
+    const cli_mux = try testing.allocator.create(Peer);
+    defer testing.allocator.destroy(cli_mux);
+    const srv_mux = try testing.allocator.create(Peer);
+    defer testing.allocator.destroy(srv_mux);
+    try cli_mux.init(.client);
+    try srv_mux.init(.server);
+
+    var hdr_injected = false;
+    var blk_injected = false;
+    var refresh_sent = false;
+    for (0..3000) |step| {
+        const now_ms: u64 = 110 + step * 5;
+        if (!hdr_injected) {
+            hdr_injected = try inject_restarted_header_status(
+                srv_link,
+                &srv_host,
+                &srv_mux.mux,
+                anchor_h,
+            );
+        }
+        if (!blk_injected) {
+            blk_injected = try inject_pruned_block_status(
+                srv_link,
+                &srv_host,
+                &srv_mux.mux,
+                anchor_h,
+            );
+        }
+        try cli_link.pump(&cli_host, &cli_mux.mux, now_ms, test_wall_time);
+        const p1 = try cli_mux.flush_to(srv_mux, 1200);
+        try srv_link.pump(&srv_host, &srv_mux.mux, now_ms, test_wall_time);
+        const p2 = try srv_mux.flush_to(cli_mux, 1200);
+        if (cli_link.complete() and !refresh_sent) {
+            // Send an identical periodic Stream 5 Status refresh; abort must persist.
+            _ = try inject_restarted_header_status(srv_link, &srv_host, &srv_mux.mux, anchor_h);
+            refresh_sent = true;
+            continue;
+        }
+        if (cli_link.complete() and refresh_sent and p1 == 0 and p2 == 0) break;
+    }
+    try testing.expect(hdr_injected and blk_injected and refresh_sent);
+    try testing.expect(cli_link.complete());
+    try testing.expect(!cli_link.is_closed());
+    try testing.expect(cli_link.sync_ctl.download_aborted);
+    try testing.expectEqual(@as(u32, 0), cli_host.catalog.height);
 }

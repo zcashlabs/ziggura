@@ -100,6 +100,8 @@ pub const Hub = Core(node.Production);
 /// Pure, zero-IO, pointer-initialized multi-peer QUIC `p2p-v2/5` server core over `Host`.
 pub fn Core(comptime Host: type) type {
     const Link = v2.Link(Host);
+    const Service = @import("service.zig").Service(Host);
+    const Relay = @import("v2_relay_link.zig").Adapter(Host);
     const Slot = struct {
         memory: quic.Memory,
         server: listener.Server,
@@ -133,6 +135,9 @@ pub fn Core(comptime Host: type) type {
         cursor: u8,
         initialized: bool,
         stats_val: Stats,
+        service: ?*Service,
+        relays: ?*[max_peers]Relay,
+        wall_seconds: ?u64,
 
         /// Initializes `self` in place without copying large per-slot buffers onto the stack.
         pub fn init(
@@ -141,6 +146,9 @@ pub fn Core(comptime Host: type) type {
             identity: *const quic_tls.ZakuraIdentity,
         ) void {
             self.identity = identity;
+            self.service = null;
+            self.relays = null;
+            self.wall_seconds = null;
             self.network = host.network;
             self.active_count = 0;
             self.cursor = 0;
@@ -159,7 +167,29 @@ pub fn Core(comptime Host: type) type {
             assert(self.cursor == 0);
         }
 
-        /// Returns the number of currently active peer slots (`0..=max_peers`).
+        /// Attaches one pure transaction relay to each serving slot.
+        pub fn enable_relay(
+            self: *Self,
+            owner: *Service,
+            relays: *[max_peers]Relay,
+        ) void {
+            assert(self.initialized and self.active_count == 0);
+            assert(self.network == owner.host.network);
+            self.service = owner;
+            self.relays = relays;
+            for (relays) |*relay| relay.disable();
+        }
+
+        pub fn announce(self: *Self, ids: @import("txpool.zig").Ids) void {
+            assert(self.initialized);
+            assert((self.service == null) == (self.relays == null));
+            if (self.service == null) return;
+            for (&self.slots) |*s| {
+                if (s.stage != .serving) continue;
+                _ = s.peer.announce_tx(ids);
+            }
+        }
+
         pub fn count(self: *const Self) u32 {
             assert(self.initialized);
             assert(self.active_count <= max_peers);
@@ -424,7 +454,8 @@ pub fn Core(comptime Host: type) type {
             const t = &srv.transport;
             assert(slot.stage == .serving);
             const now_ms = now_us / std.time.us_per_ms;
-            const now_sec = now_us / std.time.us_per_s;
+            const now_sec = self.wall_seconds orelse (now_us / std.time.us_per_s);
+            assert(self.service == null or self.wall_seconds != null);
             peer.pump(host, &t.mux, now_ms, now_sec) catch {
                 const code = peer_close_code(peer);
                 self.advance_cursor(idx);
@@ -477,6 +508,11 @@ pub fn Core(comptime Host: type) type {
                 self.close_slot(idx);
                 return;
             };
+            if (self.service) |owner| {
+                const relays = self.relays.?;
+                assert(owner.host == host);
+                peer.enable_relay(owner, &relays[idx]);
+            }
             slot.served_stamp = capture_tip_stamp(host);
             slot.stage = .serving;
         }

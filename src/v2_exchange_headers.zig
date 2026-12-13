@@ -844,6 +844,7 @@ pub const HeaderSyncState = struct {
         live.credit_headers -= page.count;
         live.credit_bytes -= payload_len;
         live.pages_received += 1;
+        if (page.reaches_initial_target) live.reached_target = true;
         live.cursor = .{
             .height = last_height,
             .hash = last_hash,
@@ -900,6 +901,7 @@ pub const HeaderSyncState = struct {
         live.credit_headers -= page.count;
         live.credit_bytes -= payload_len;
         live.pages_received += 1;
+        if (page.reaches_initial_target) live.reached_target = true;
         live.cursor = .{
             .height = last_height,
             .hash = last_hash,
@@ -1052,6 +1054,19 @@ pub const HeaderSyncState = struct {
         assert(self.tracked_len + live.credit_headers <= max_tracked_headers);
     }
 
+    fn outcome_in_window(live: *const LiveSub, code: v2.header_sync.OutcomeCode) bool {
+        assert(live.id != 0);
+        return switch (code) {
+            .no_locator_intersection,
+            .target_not_retained,
+            .target_not_selected,
+            => live.pages_received == 0,
+            .history_pruned => !live.reached_target,
+            .subscription_superseded => true,
+            .subscription_closed => live.close_sent,
+        };
+    }
+
     fn handle_outcome(
         self: *HeaderSyncState,
         outcome: *const v2.header_sync.HeadersOutcome,
@@ -1061,6 +1076,7 @@ pub const HeaderSyncState = struct {
         if (!std.mem.eql(u8, &outcome.initial_target_tip_hash, &live.target_hash)) {
             return error.TargetMismatch;
         }
+        if (!outcome_in_window(&live, outcome.outcome)) return error.UnexpectedOutcome;
         self.sub = null;
         assert(self.sub == null);
         assert(outcome.subscription_id == live.id);

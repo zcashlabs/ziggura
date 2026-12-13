@@ -1,10 +1,14 @@
 test {
     _ = @import("reference.zig");
+    _ = @import("chain_stream.zig");
     _ = @import("rpc_wire.zig");
     _ = @import("rpc.zig");
     _ = @import("relay_driver.zig");
     _ = @import("daemon.zig");
     _ = @import("udp_hub.zig");
+    _ = @import("peer_book.zig");
+    _ = @import("udp_dial.zig");
+    _ = @import("v2_relay_link.zig");
     _ = @import("quic_lab.zig");
     _ = @import("state_digest.zig");
     _ = @import("property.zig");

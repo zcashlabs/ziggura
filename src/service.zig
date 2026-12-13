@@ -29,6 +29,7 @@ pub const Memory = struct {
     assembly: regtest.Workspace,
     raw: [c.max_block]u8,
     generated: [max_generated]c.Hash,
+    announcements: [(txpool.Limits{}).max_txs]txpool.Ids,
 };
 
 pub fn Service(comptime Host: type) type {
@@ -40,7 +41,7 @@ pub fn Service(comptime Host: type) type {
         lookup: tx_lookup.Index,
         indexed: bool,
         salt: u64,
-        announcement: ?txpool.Ids,
+        event_count: u32,
         changes: u64,
 
         pub fn init(self: *Self, host: *Host, memory: *Memory, seed: u64) Error!void {
@@ -49,7 +50,7 @@ pub fn Service(comptime Host: type) type {
             self.memory = memory;
             self.salt = seed;
             self.changes = 0;
-            self.announcement = null;
+            self.event_count = 0;
             self.pending = admission.Pending.init(
                 memory.storage.init(),
                 &host.head,
@@ -80,8 +81,8 @@ pub fn Service(comptime Host: type) type {
             const parsed = try block.Parsed.parse(raw, h.network);
             const previous = self.pending.stamp.tip;
             const linear = std.mem.eql(u8, &previous, &parsed.header.parent);
-            self.announcement = null;
             self.pending.update(&h.head, h.index.stamp, &parsed);
+            self.retain_pending();
             self.changes +|= 1;
             if (!linear) {
                 self.rebuild();
@@ -92,6 +93,29 @@ pub fn Service(comptime Host: type) type {
             }
             assert(self.pending.stamp.same(h.index.stamp));
             assert(!self.indexed or self.lookup.tip_height().? == height);
+        }
+
+        /// One publish per admission. Borrow expires at the next submission or refresh.
+        pub fn drain_announcements(self: *Self) []const txpool.Ids {
+            const events = &self.memory.announcements;
+            assert(self.event_count <= events.len);
+            assert(self.event_count <= self.pending.pool.count);
+            const batch = events[0..self.event_count];
+            self.event_count = 0;
+            return batch;
+        }
+
+        fn retain_pending(self: *Self) void {
+            const events = &self.memory.announcements;
+            assert(self.event_count <= events.len);
+            var keep: u32 = 0;
+            for (events[0..self.event_count]) |ids| {
+                if (!self.pending.pool.contains_wtxid(ids)) continue;
+                events[keep] = ids;
+                keep += 1;
+            }
+            assert(keep <= self.pending.pool.count);
+            self.event_count = keep;
         }
 
         pub fn submit(self: *Self, bytes: []const u8, now: u32) Error!admission.Receipt {
@@ -120,7 +144,10 @@ pub fn Service(comptime Host: type) type {
                 );
                 break :typed .{ .ids = approved.ids, .pricing = approved.pricing };
             };
-            self.announcement = receipt.ids;
+            const events = &self.memory.announcements;
+            assert(self.event_count < events.len);
+            events[self.event_count] = receipt.ids;
+            self.event_count += 1;
             assert(self.pending.pool.contains_wtxid(receipt.ids));
             assert(self.pending.stamp.same(h.index.stamp));
             return receipt;

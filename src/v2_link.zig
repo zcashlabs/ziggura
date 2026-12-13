@@ -14,9 +14,14 @@ const std = @import("std");
 const assert = std.debug.assert;
 const quic_streams = @import("quic_streams.zig");
 const rules = @import("rules.zig");
+const service = @import("service.zig");
+const txpool = @import("txpool.zig");
 const v2 = @import("v2.zig");
 const v2_exchange = @import("v2_exchange.zig");
+const v2_relay = @import("v2_relay.zig");
+const v2_relay_link = @import("v2_relay_link.zig");
 const link_mux = @import("v2_link_mux.zig");
+const link_relay = @import("v2_link_relay.zig");
 const link_sync = @import("v2_link_sync.zig");
 
 pub const Role = v2_exchange.Role;
@@ -112,7 +117,12 @@ pub fn Link(comptime Host: type) type {
         @hasDecl(Host, "open_fork") and
         @hasDecl(Host, "extend_fork") and
         @hasDecl(Host, "select_fork");
+    const supports_relay = @hasField(Host, "catalog") and
+        @hasField(Host, "head") and
+        @hasField(Host, "index") and
+        @hasField(Host, "memory");
     const SyncField = if (supports_reorg) link_sync.Controller else void;
+    const RelayField = if (supports_relay) link_relay.Attachment(Host) else void;
 
     return struct {
         const Self = @This();
@@ -134,6 +144,7 @@ pub fn Link(comptime Host: type) type {
         progress: Stats = .{},
         exchange: v2_exchange.Exchange = undefined,
         sync_ctl: SyncField = if (supports_reorg) .{} else {},
+        relay_ctl: RelayField = if (supports_relay) .{} else {},
         discards: link_mux.DiscardSet = .{},
         pending_tx: link_mux.PendingTx = .{},
         tx_buf: [link_mux.max_tx_bytes]u8 = undefined,
@@ -160,6 +171,8 @@ pub fn Link(comptime Host: type) type {
                 config.remote_node_id,
             );
             if (config.handshake_override) |hs| ex_cfg.handshake = hs;
+            // Negotiate `cap_tx_relay` ONLY when the caller explicitly invokes `enable_relay`.
+            ex_cfg.handshake.supported_capabilities &= ~v2_relay.cap_tx_relay;
             ex_cfg.selected_protocol = proto;
             ex_cfg.limits = config.limits;
             ex_cfg.control_timeout_ms = config.control_timeout_ms;
@@ -186,10 +199,106 @@ pub fn Link(comptime Host: type) type {
             if (comptime supports_reorg) {
                 self.sync_ctl = try link_sync.Controller.init(&host.catalog);
             }
+            if (comptime supports_relay) {
+                self.relay_ctl.reset(
+                    config.alpn,
+                    config.local_node_id,
+                    config.remote_node_id,
+                    config.local_nonce,
+                );
+            }
             try self.exchange.start(now_ms, config.local_nonce);
             self.phase = .handshaking;
             assert(self.exchange.ctrl.rx_buf.ptr == (&self.control_rx).ptr);
             assert(self.phase == .handshaking);
+        }
+
+        /// Attaches caller-owned `service.Service(Host)` and `v2_relay_link.Adapter(Host)`
+        /// right after `init` (before the first `pump`) so the v2 handshake negotiates
+        /// `cap_tx_relay` (`1 << 11`) and relays transactions simultaneously over one `StreamMux`.
+        pub fn enable_relay(
+            self: *Self,
+            owner: *service.Service(Host),
+            relay: *v2_relay_link.Adapter(Host),
+        ) void {
+            comptime assert(supports_relay);
+            assert(self.phase == .handshaking);
+            assert(self.exchange.ctrl.phase == .sending_hello or
+                self.exchange.ctrl.phase == .awaiting_control_stream);
+            assert(owner.host.network == self.network);
+            self.exchange.ctrl.config.handshake.supported_capabilities |= v2_relay.cap_tx_relay;
+            self.exchange.ctrl.offered_capabilities |= v2_relay.cap_tx_relay;
+            self.relay_ctl.attach(owner, relay);
+            assert(self.relay_ctl.is_attached());
+        }
+
+        /// Queues one newly admitted mempool transaction for immediate `Have` announcement.
+        pub fn announce_tx(self: *Self, ids: txpool.Ids) bool {
+            assert(self.discards.len <= link_mux.max_discard_streams);
+            if (comptime !supports_relay) return false;
+            const queued = self.relay_ctl.announce_tx(ids);
+            assert(!queued or self.relay_ctl.is_active());
+            return queued;
+        }
+
+        /// Withdraws an advertised transaction when it leaves the local mempool.
+        pub fn forget_tx(self: *Self, ids: txpool.Ids) void {
+            assert(self.discards.len <= link_mux.max_discard_streams);
+            if (comptime !supports_relay) return;
+            self.relay_ctl.forget_tx(ids);
+            assert(self.discards.len <= link_mux.max_discard_streams);
+        }
+
+        /// Returns whether `enable_relay` was attached on this link.
+        pub fn relay_enabled(self: *const Self) bool {
+            assert(self.discards.len <= link_mux.max_discard_streams);
+            if (comptime !supports_relay) return false;
+            const attached = self.relay_ctl.is_attached();
+            assert(!attached or self.phase != .uninitialized);
+            return attached;
+        }
+
+        /// Returns whether `cap_tx_relay` was negotiated and the relay session is active.
+        pub fn relay_active(self: *const Self) bool {
+            assert(self.discards.len <= link_mux.max_discard_streams);
+            if (comptime !supports_relay) return false;
+            const active = self.relay_ctl.is_active();
+            assert(!active or self.is_established());
+            return active;
+        }
+
+        /// Returns a snapshot of relay counters when `enable_relay` is attached.
+        pub fn relay_stats(self: *const Self) ?v2_relay_link.Stats {
+            assert(self.discards.len <= link_mux.max_discard_streams);
+            if (comptime !supports_relay) return null;
+            const st = self.relay_ctl.stats();
+            assert((st != null) == self.relay_ctl.is_attached());
+            return st;
+        }
+
+        /// Earliest upcoming monotonic millisecond deadline for attached relay timers.
+        pub fn next_wake_ms(self: *const Self, now_ms: u64) ?u64 {
+            assert(self.discards.len <= link_mux.max_discard_streams);
+            if (comptime !supports_relay) return null;
+            if (self.is_closed() or !self.relay_ctl.is_attached()) return null;
+            const d = self.relay_ctl.next_wake_ms(
+                now_ms,
+                self.exchange.ctrl.config.prelude_timeout_ms,
+            );
+            assert(self.relay_ctl.is_attached());
+            return d;
+        }
+
+        /// Returns whether proactive sync streams have been opened so relay may open bidi streams.
+        pub fn can_open_relay_streams(self: *const Self) bool {
+            const ready = self.exchange.is_established() and
+                self.exchange.established_streams_queued and
+                !self.exchange.need_open_header and
+                !self.exchange.need_open_block and
+                !self.pending_tx.needs_open;
+            assert(!ready or self.exchange.is_established());
+            assert(self.discards.len <= link_mux.max_discard_streams);
+            return ready;
         }
 
         /// Returns whether a `.follow` link has reached its target (or caught up to peer tip).
@@ -279,6 +388,7 @@ pub fn Link(comptime Host: type) type {
                     .reason = .local_shutdown,
                 };
             }
+            if (comptime supports_relay) self.relay_ctl.close_local();
             self.pending_tx.clear();
             assert(self.is_closed());
         }
@@ -307,15 +417,21 @@ pub fn Link(comptime Host: type) type {
             if (self.exchange.ctrl.phase == .sending_ack) {
                 try self.drain_outbound(host, mux, now_ms);
             }
+            if (self.exchange.is_established()) {
+                self.phase = .established;
+                try self.init_relay_if_ready(now_ms);
+            }
 
-            // Step 2: admit any pipelined peer service/optional streams and read all active ones.
+            // Step 2: admit any pipelined peer service/relay streams and read all active ones.
             try self.admit_peer_bidi_streams(mux, now_ms);
+            try self.pump_relay_sniffer(host, mux, now_ms, now_seconds);
             try self.check_peer_resets(mux, now_ms);
             try self.pump_service_streams(host, mux, now_ms, now_seconds);
 
             // Step 3: plan follow requests (if applicable) and drain outbound actions.
             if (self.exchange.is_established()) {
                 self.phase = .established;
+                try self.init_relay_if_ready(now_ms);
                 if (self.mode == .follow) {
                     if (comptime supports_reorg) {
                         self.sync_ctl.plan_step(
@@ -336,6 +452,7 @@ pub fn Link(comptime Host: type) type {
                 }
             }
             try self.drain_outbound(host, mux, now_ms);
+            try self.pump_relay(mux, now_ms, now_seconds);
             _ = mux.reap_closed();
             self.refresh_progress(host);
             assert(self.exchange.ctrl.rx_buf.ptr == (&self.control_rx).ptr);
@@ -432,6 +549,18 @@ pub fn Link(comptime Host: type) type {
                     self.seen_peer_bidi_seq,
                 );
                 self.seen_peer_bidi_seq += 1;
+                if (comptime supports_relay) {
+                    if (self.relay_ctl.needs_sniffing()) {
+                        if (!self.relay_ctl.sniffer.add(sid, now_ms)) {
+                            self.discards.add(sid);
+                            link_mux.abort_mux_stream(mux, sid, v2_exchange.control.close_resource);
+                            self.progress.streams_rejected +|= 1;
+                        } else {
+                            self.progress.streams_opened_remote +|= 1;
+                        }
+                        continue;
+                    }
+                }
                 self.exchange.on_stream_opened(sid, now_ms) catch |err| switch (err) {
                     error.PendingStreamsFull => {
                         self.discards.add(sid);
@@ -844,6 +973,144 @@ pub fn Link(comptime Host: type) type {
             assert(self.discards.len <= link_mux.max_discard_streams);
         }
 
+        fn init_relay_if_ready(self: *Self, now_ms: u64) Error!void {
+            assert(self.exchange.is_established());
+            if (comptime !supports_relay) return;
+            if (!self.relay_ctl.is_attached() or self.relay_ctl.initialized) return;
+            const neg = self.exchange.negotiated() orelse return;
+            const relay_role: v2_relay.Role = if (self.role == .initiator)
+                .initiator
+            else
+                .responder;
+            self.relay_ctl.maybe_init_after_handshake(relay_role, neg, now_ms) catch {
+                self.close_from_relay();
+                return error.Closed;
+            };
+            assert(self.relay_ctl.initialized);
+        }
+
+        fn pump_relay_sniffer(
+            self: *Self,
+            host: *Host,
+            mux: *quic_streams.StreamMux,
+            now_ms: u64,
+            now_seconds: u64,
+        ) Error!void {
+            if (comptime !supports_relay) return;
+            if (!self.relay_ctl.is_attached() or self.is_closed()) return;
+            const timeout_ms = self.exchange.ctrl.config.prelude_timeout_ms;
+            for (0..link_relay.max_sniff_streams) |_| {
+                if (self.is_closed()) return;
+                const out = try self.relay_ctl.sniffer.poll_one(
+                    mux,
+                    now_ms,
+                    timeout_ms,
+                    &self.progress.bytes_read,
+                );
+                switch (out) {
+                    .none => break,
+                    .relay_handoff => |handoff| {
+                        const ad = self.relay_ctl.adapter.?;
+                        ad.accept_handoff(handoff, now_ms) catch {
+                            self.discards.add(handoff.stream_id);
+                            link_mux.abort_mux_stream(
+                                mux,
+                                handoff.stream_id,
+                                v2_exchange.control.close_resource,
+                            );
+                            self.progress.streams_rejected +|= 1;
+                        };
+                    },
+                    .exchange_stream => |es| {
+                        try self.forward_sniffed_exchange(host, mux, &es, now_ms, now_seconds);
+                    },
+                    .prelude_timeout => {
+                        self.close_info = .{
+                            .error_code = v2_exchange.control.close_bad_prelude,
+                            .reason = .prelude_timeout,
+                        };
+                        self.phase = .closed;
+                        self.pending_tx.clear();
+                        return error.PreludeTimeout;
+                    },
+                }
+            }
+            assert(self.relay_ctl.sniffer.active_count <= link_relay.max_sniff_streams);
+        }
+
+        fn forward_sniffed_exchange(
+            self: *Self,
+            host: *Host,
+            mux: *quic_streams.StreamMux,
+            es: *const link_relay.ExchangeStream,
+            now_ms: u64,
+            now_seconds: u64,
+        ) Error!void {
+            assert(es.len <= link_relay.sniff_bytes);
+            self.exchange.on_stream_opened(es.stream_id, now_ms) catch |err| switch (err) {
+                error.PendingStreamsFull => {
+                    self.discards.add(es.stream_id);
+                    link_mux.abort_mux_stream(
+                        mux,
+                        es.stream_id,
+                        v2_exchange.control.close_resource,
+                    );
+                    self.progress.streams_rejected +|= 1;
+                    return;
+                },
+                else => {
+                    self.sync_closed();
+                    return err;
+                },
+            };
+            try self.feed_chunk(
+                host,
+                mux,
+                es.stream_id,
+                es.bytes[0..es.len],
+                es.fin,
+                now_ms,
+                now_seconds,
+            );
+            assert(self.discards.len <= link_mux.max_discard_streams);
+        }
+
+        fn pump_relay(
+            self: *Self,
+            mux: *quic_streams.StreamMux,
+            now_ms: u64,
+            now_seconds: u64,
+        ) Error!void {
+            if (comptime !supports_relay) return;
+            if (!self.relay_ctl.negotiated or self.is_closed()) return;
+            const svc = self.relay_ctl.owner.?;
+            const ad = self.relay_ctl.adapter.?;
+            const can_open = self.can_open_relay_streams();
+            ad.pump(svc, mux, now_ms, now_seconds, can_open) catch |err| {
+                if (err == error.RecoveryRequired) return error.RecoveryRequired;
+                if (err == error.RoleMismatch) return error.RoleMismatch;
+                self.close_from_relay();
+                return error.Closed;
+            };
+            if (ad.is_closed()) {
+                self.close_from_relay();
+                return error.Closed;
+            }
+            assert(self.discards.len <= link_mux.max_discard_streams);
+            assert(!ad.is_closed());
+        }
+
+        fn close_from_relay(self: *Self) void {
+            if (comptime !supports_relay) return;
+            const ad = self.relay_ctl.adapter;
+            const ca = if (ad) |a| a.close_action() else null;
+            self.close_info = link_relay.map_relay_close(ca);
+            self.phase = .closed;
+            self.pending_tx.clear();
+            assert(self.close_info != null);
+            assert(self.is_closed());
+        }
+
         fn sync_closed(self: *Self) void {
             assert(self.discards.len <= link_mux.max_discard_streams);
             self.phase = .closed;
@@ -936,8 +1203,10 @@ const test_wall_time: u64 = 1_800_000_000;
 
 test {
     testing.refAllDecls(link_mux);
+    testing.refAllDecls(link_relay);
     testing.refAllDecls(link_sync);
     _ = @import("v2_link_reorg_test.zig");
+    _ = @import("v2_link_relay_tests.zig");
 }
 
 fn TestMuxPeer(comptime slots: u32, comptime buf_bytes: u32) type {
