@@ -381,6 +381,33 @@ pub const Catalog = struct {
         self.avl_insert(self.height);
     }
 
+    // The target bank is initialized with the same network and backing mode.
+    // Copy only initialized AVL nodes. Rewind removes the losing leaves.
+    // A mapped prefix borrows all bodies from the same verified journal.
+    pub fn clone_prefix(self: *Catalog, source: *const Catalog, height: u32) void {
+        assert(self.network == source.network);
+        assert(self.height == 0 and height < source.height);
+        assert(self.entries.len == source.entries.len);
+        assert(self.entries.ptr != source.entries.ptr);
+        assert(self.bodies.len == source.bodies.len);
+        assert(self.is_mapped() == source.is_mapped());
+        assert(!self.is_staged() and !source.is_staged());
+        const count = source.height + 1;
+        @memcpy(self.entries[0..count], source.entries[0..count]);
+        self.height = source.height;
+        self.used = source.used;
+        self.root = source.root;
+        self.rewind(height);
+        if (self.is_mapped()) {
+            assert(self.bodies.ptr == source.bodies.ptr);
+        } else {
+            assert(self.bodies.ptr != source.bodies.ptr);
+            @memcpy(self.storage.buffer[0..self.used], source.bodies[0..self.used]);
+        }
+        assert(self.height == height);
+        assert(std.mem.eql(u8, &self.tip(), &source.entries[height].hash));
+    }
+
     pub fn rewind(self: *Catalog, height: u32) void {
         assert(height <= self.height);
         if (height == self.height) return;

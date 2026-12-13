@@ -9,6 +9,7 @@ const book = @import("catalog.zig");
 const ledger = @import("ledger.zig");
 const block = @import("block.zig");
 const journal = @import("journal.zig");
+const compact = @import("index_compact.zig");
 pub const depth_max: u32 = 100;
 pub const Error = ledger.Error || book.Error || journal.Error || error{
     CandidateTooLong,
@@ -24,6 +25,32 @@ pub const Lease = struct {
     sequence: u64,
 };
 
+/// Keep maintenance deterministic across direct append, recovery and branch
+/// execution. Rehashing is optional and cannot fail the durable publication.
+/// A successful compaction invalidates all prior slot positions in this bank.
+pub fn after_publish(
+    prior: *const ledger.State,
+    coins: *index.Index,
+    undo: anytype,
+    scratch: anytype,
+) void {
+    assert(coins.state == .published);
+    assert(std.mem.eql(u8, &prior.chain.tip, &coins.prior.tip));
+    undo.capture(prior, coins);
+    const height = prior.chain.height + 1;
+    const free = coins.scripts.len - coins.used;
+    if (height % 4096 != 0 and free >= coins.added_scripts.len) return;
+    if (!compact.recommended(coins)) return;
+    var spare = scratch.init(coins.stamp.tip);
+    const stamp = coins.stamp;
+    compact.compact(coins, &spare) catch {
+        assert(coins.stamp.same(stamp));
+        return;
+    };
+    undo.reset();
+    assert(coins.stamp.same(stamp));
+}
+
 pub const Candidate = struct {
     base: u32,
     catalog: book.Catalog,
@@ -37,6 +64,8 @@ pub const Candidate = struct {
         height: u32,
         now: u64,
         modern: bool,
+        undo: anytype,
+        scratch: anytype,
     ) Error!void {
         if (height >= selected.height) return error.InvalidRollback;
         if (selected.height - height > depth_max) return error.ForkTooDeep;
@@ -47,7 +76,7 @@ pub const Candidate = struct {
         for (1..height + 1) |h| {
             const bytes = try selected.at(@intCast(h));
             const start = if (self.catalog.is_mapped()) selected.entries[h].start else null;
-            try self.apply(work, bytes, now, start);
+            try self.apply(work, bytes, now, start, undo, scratch);
         }
         assert(self.head.chain.height == height);
         assert(std.mem.eql(u8, &self.head.chain.tip, &selected.entries[height].hash));
@@ -59,6 +88,8 @@ pub const Candidate = struct {
         selected: *const book.Catalog,
         bytes: []const u8,
         now: u64,
+        undo: anytype,
+        scratch: anytype,
     ) Error!void {
         assert(self.base < selected.height);
         assert(self.catalog.height >= self.base);
@@ -70,7 +101,7 @@ pub const Candidate = struct {
             const old = &selected.entries[self.base + 1].hash;
             if (std.mem.eql(u8, old, &parsed.header.hash)) return error.SameChain;
         }
-        try self.apply(work, bytes, now, null);
+        try self.apply(work, bytes, now, null, undo, scratch);
         assert(self.catalog.height - self.base <= journal.replacement_max);
     }
 
@@ -80,6 +111,8 @@ pub const Candidate = struct {
         bytes: []const u8,
         now: u64,
         mapped_prefix: ?u64,
+        undo: anytype,
+        scratch: anytype,
     ) Error!void {
         const parsed = try block.Parsed.parse(bytes, self.catalog.network);
         if (mapped_prefix) |offset|
@@ -93,6 +126,7 @@ pub const Candidate = struct {
         else
             self.catalog.publish(&parsed, bytes);
         self.coins.publish(parsed.header.hash);
+        after_publish(&self.head, &self.coins, undo, scratch);
         self.head = work.next;
         assert(std.mem.eql(u8, &self.head.chain.tip, &self.coins.stamp.tip));
     }

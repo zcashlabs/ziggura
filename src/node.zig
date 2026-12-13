@@ -11,6 +11,7 @@ const book = @import("catalog.zig");
 const block = @import("block.zig");
 const journal = @import("journal.zig");
 const branch = @import("branch.zig");
+const window = @import("undo_window.zig");
 
 pub const Error = branch.Error || error{
     InconsistentLog,
@@ -19,12 +20,14 @@ pub const Error = branch.Error || error{
 
 pub const Limits = struct {
     index: idx.Limits = .{},
+    undo_writes: u32 = window.production_limit,
     blocks: u32 = 16_384,
     bytes: u32 = 64 * 1024 * 1024,
 };
 pub const small: Limits = .{
     .index = .{ .cells = 1024, .changes = 128, .scripts = 65536, .added_scripts = 4096 },
     .blocks = 512,
+    .undo_writes = window.trial_limit,
     .bytes = 256 * 1024,
 };
 // Address space is reserved at startup. The canonical chain uses mapped bodies.
@@ -47,12 +50,14 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
         const Self = @This();
         const Bank = struct {
             index: idx.Memory(limits.index),
+            undo: window.Window(limits.undo_writes),
             entries: [limits.blocks]book.Entry,
             bytes: [limits.bytes]u8,
         };
         pub const Memory = struct {
             banks: [2]Bank,
             candidate: branch.Candidate,
+            compaction: idx.Memory(limits.index),
             offsets: [limits.blocks]u64,
             scratch: [c.max_block]u8,
             work: ledger.Workspace,
@@ -71,6 +76,8 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
         session: journal.JournalId,
         lease: u64,
         competing: bool,
+        fork_cache_hits: u64,
+        fork_replays: u64,
 
         pub fn open(
             self: *Self,
@@ -121,6 +128,8 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             // journal id and uses the fresh nonce only for ephemeral fork leases.
             self.session = id;
             self.lease = 0;
+            self.fork_cache_hits = 0;
+            self.fork_replays = 0;
             memory.work.verification.init();
             self.network = network;
             const net: journal.Network = switch (network) {
@@ -167,6 +176,7 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             }
             self.catalog = try self.start_catalog(bank);
             if (!std.mem.eql(u8, &first.meta.hash, &self.catalog.tip())) return error.WrongGenesis;
+            bank.undo.reset();
             self.index = bank.index.init(self.catalog.tip());
             self.index.stamp.generation = generation;
             self.head = try ledger.State.init_profile(self.network, &self.index, self.modern);
@@ -251,8 +261,10 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
                 self.catalog.publish(parsed, bytes);
             }
             self.index.publish(parsed.header.hash);
+            const bank = &self.memory.banks[self.side];
+            branch.after_publish(&self.head, &self.index, &bank.undo, &self.memory.compaction);
             self.head = work.next;
-            assert(self.index.state == .published);
+            assert(self.index.state != .preparing);
         }
 
         pub fn accept(self: *Self, bytes: []const u8, now: u64) Error!ledger.Stats {
@@ -285,11 +297,40 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             if (self.lease == std.math.maxInt(u64)) return error.GenerationExhausted;
             self.lease += 1;
             self.competing = false;
+            if (height >= self.catalog.height) return error.InvalidRollback;
+            if (self.catalog.height - height > branch.depth_max) return error.ForkTooDeep;
+            const source = &self.memory.banks[self.side];
             const bank = &self.memory.banks[self.side ^ 1];
             const fork = &self.memory.candidate;
             fork.catalog = try self.start_catalog(bank);
             fork.coins = bank.index.init(fork.catalog.tip());
-            try fork.derive(&self.memory.work, &self.catalog, height, now, self.modern);
+            if (source.undo.rewind_into(
+                &self.index,
+                &self.head,
+                height,
+                &fork.coins,
+                &fork.head,
+                &bank.undo,
+            )) {
+                fork.base = height;
+                fork.catalog.clone_prefix(&self.catalog, height);
+                self.fork_cache_hits +|= 1;
+            } else {
+                // A compacted index or a wide block can evict the cache.
+                // Always retain a checked path from the durable ancestry.
+                try fork.derive(
+                    &self.memory.work,
+                    &self.catalog,
+                    height,
+                    now,
+                    self.modern,
+                    &bank.undo,
+                    &self.memory.compaction,
+                );
+                self.fork_replays +|= 1;
+            }
+            assert(std.mem.eql(u8, &fork.catalog.tip(), &fork.coins.stamp.tip));
+            assert(std.mem.eql(u8, &fork.catalog.tip(), &fork.head.chain.tip));
             if (self.mapping != null) try fork.catalog.begin_staging(&bank.bytes);
             self.competing = true;
             assert(fork.base == height);
@@ -319,7 +360,15 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
         ) Error!void {
             const fork = try self.candidate(lease);
             const height = fork.catalog.height;
-            try fork.extend(&self.memory.work, &self.catalog, bytes, now);
+            const bank = &self.memory.banks[self.side ^ 1];
+            try fork.extend(
+                &self.memory.work,
+                &self.catalog,
+                bytes,
+                now,
+                &bank.undo,
+                &self.memory.compaction,
+            );
             assert(fork.catalog.height == height + 1);
             assert(self.index.stamp.same(lease.parent));
         }
@@ -729,4 +778,50 @@ test "a lease from a crashed owner cannot publish a different fork after recover
     try testing.expectError(error.StaleLease, host.select_fork(old));
     try testing.expectEqual(before, disk.write_calls);
     try testing.expectEqual(1, try host.select_fork(current));
+}
+
+test "candidate from retained undo and full replay match across two branch switches" {
+    const mem = try testing.allocator.create(Trial.Memory);
+    defer testing.allocator.destroy(mem);
+    var volatile_bytes: [32768]u8 = undefined;
+    var stable: [32768]u8 = undefined;
+    var disk = journal.FaultStore.init(&volatile_bytes, &stable);
+    var host: Trial = undefined;
+    try host.open_mapped(mem, &disk, .regtest, known_id, never, false, &volatile_bytes);
+    _ = try host.accept(reg1, never);
+    _ = try host.accept(reg2, never);
+    _ = try host.accept(reg3, never);
+    const cached = try host.open_fork(1, never);
+    try testing.expectEqual(1, host.fork_cache_hits);
+    for (1..4) |i| try divergent(&host, cached, 100 + i);
+    const c1 = try host.candidate(cached);
+    const best = c1.catalog.tip();
+    const balances = c1.head.balances;
+    const live = c1.coins.live;
+    // Eviction is normal after a compaction. Force that boundary without
+    // changing any consensus state and derive exactly the same branch again.
+    const bank = &mem.banks[host.side];
+    bank.undo.reset();
+    const replay = try host.open_fork(1, never);
+    try testing.expectEqual(1, host.fork_replays);
+    for (1..4) |i| try divergent(&host, replay, 100 + i);
+    const c2 = try host.candidate(replay);
+    try testing.expectEqual(best, c2.catalog.tip());
+    try testing.expectEqual(balances, c2.head.balances);
+    try testing.expectEqual(live, c2.coins.live);
+    try testing.expectEqual(2, try host.select_fork(replay));
+    try expect_mapped(&host, &disk);
+    const again = try host.open_fork(0, never);
+    try testing.expectEqual(2, host.fork_cache_hits);
+    try testing.expectEqual(1, host.fork_replays);
+    for (1..6) |i| try divergent(&host, again, 200 + i);
+    try testing.expectEqual(4, try host.select_fork(again));
+    try expect_mapped(&host, &disk);
+    var storage: [small.index.cells]u32 = undefined;
+    const fingerprint = @import("state_digest.zig").compute;
+    const before = try fingerprint(&host, &storage);
+    disk.crash_drop_unflushed();
+    try host.open_mapped(mem, &disk, .regtest, @splat(2), never, false, &volatile_bytes);
+    try testing.expectEqual(before, try fingerprint(&host, &storage));
+    try expect_mapped(&host, &disk);
 }
