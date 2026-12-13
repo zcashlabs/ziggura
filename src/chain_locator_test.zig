@@ -564,6 +564,66 @@ test "adversarial header pages: wrong difficulty, broken linkage, lower locator,
     );
 }
 
+test "delayed outcome after reset_for_tip matches once on both fields and rejects extras" {
+    var entries: [10]catalog.Entry = undefined;
+    var bodies: [10 * regtest_cap]u8 = undefined;
+    var cat = try catalog.Catalog.init(.regtest, &entries, &bodies);
+    try extend_regtest_catalog(&cat, 3, 41);
+
+    const target_a = codec_chain.sha256d("target-delayed-a");
+    const target_wrong = codec_chain.sha256d("target-delayed-wrong");
+    var planner = try locator.Planner.init(&cat, .{});
+    try planner.on_peer_status(&cat, .{
+        .work_anchor_height = 0,
+        .work_anchor_hash = cat.entries[0].hash,
+        .selected_tip_height = 6,
+        .selected_tip_hash = target_a,
+        .suffix_cumulative_work = @splat(0),
+        .oldest_retained_height = 0,
+        .max_headers_per_response = 8,
+        .max_subscriptions = 1,
+        .max_message_bytes = 65_536,
+        .tree_aux_schema_mask = 0,
+    });
+    const open = (try planner.poll_action(&cat)).open_subscription;
+
+    // External local tip move while subscription is live moves it to draining and emits Close.
+    try extend_regtest_catalog(&cat, 1, 88);
+    planner.reset_for_tip(&cat);
+    try testing.expect(planner.has_draining());
+    try testing.expect(planner.needs_draining_close());
+    const close_req = (try planner.poll_action(&cat)).close_subscription;
+    try testing.expectEqual(open.subscription_id, close_req.subscription_id);
+    try testing.expectEqual(target_a, close_req.target_hash);
+    try testing.expect(!planner.needs_draining_close());
+
+    // Wrong sub_id or wrong target_hash must be rejected without clearing draining.
+    try testing.expectError(error.UnexpectedOutcome, planner.on_outcome(&cat, &.{
+        .subscription_id = open.subscription_id + 1,
+        .initial_target_tip_hash = target_a,
+        .outcome = .subscription_closed,
+    }));
+    try testing.expectError(error.TargetMismatch, planner.on_outcome(&cat, &.{
+        .subscription_id = open.subscription_id,
+        .initial_target_tip_hash = target_wrong,
+        .outcome = .subscription_closed,
+    }));
+    try testing.expect(planner.has_draining());
+
+    // Exact match on BOTH fields succeeds once; any duplicate/extra outcome fails closed.
+    try planner.on_outcome(&cat, &.{
+        .subscription_id = open.subscription_id,
+        .initial_target_tip_hash = target_a,
+        .outcome = .subscription_closed,
+    });
+    try testing.expect(!planner.has_draining());
+    try testing.expectError(error.UnexpectedOutcome, planner.on_outcome(&cat, &.{
+        .subscription_id = open.subscription_id,
+        .initial_target_tip_hash = target_a,
+        .outcome = .subscription_closed,
+    }));
+}
+
 test "real Mainnet blocks 0..10 extension and real NU7 recording rejection" {
     var local_entries: [11]catalog.Entry = undefined;
     var local_bodies: [32 * 1024]u8 = undefined;

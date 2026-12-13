@@ -120,6 +120,7 @@ pub const Session = struct {
     limits: wire.Limits = .{},
     remote_height: u32 = 0,
     remote_services: u64 = 0,
+    remote_relay: bool = false,
     last_ms: u64 = 0,
     deadline_ms: u64 = 0,
     ping_nonce: ?u64 = null,
@@ -227,6 +228,7 @@ pub const Session = struct {
         );
         self.remote_height = info.start_height;
         self.remote_services = info.services;
+        self.remote_relay = info.relay;
         self.phase = .verack;
         assert(self.limits.protocol_version <= info.version);
         assert(self.limits.protocol_version <= local_version);

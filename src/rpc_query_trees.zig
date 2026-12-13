@@ -23,12 +23,15 @@ const rules = @import("rules.zig");
 const block = @import("block.zig");
 const catalog = @import("catalog.zig");
 const ledger = @import("ledger.zig");
+const pools = @import("pools.zig");
 const pallas = @import("pallas.zig");
 const sinsemilla = @import("sinsemilla.zig");
 const sapling = @import("sapling_tree.zig");
 const orchard = @import("orchard_tree.zig");
 const sprout = @import("sprout.zig");
+const block_tx = @import("v7_block_tx.zig");
 const rpc = @import("rpc_wire.zig");
+const v7_profile = @import("rpc_query_v7.zig");
 
 /// Maximum catalog height replayed on demand for historical or even-Orchard tree queries.
 pub const max_replay_blocks: u32 = 1024;
@@ -73,11 +76,31 @@ pub const StateBuffers = struct {
     ironwood: *[orchard_legacy_max_bytes]u8,
 };
 
-/// Verified tree roots and note counts for verbose `getblock` (verbosity = 1).
+/// Verified tree roots and note counts for verbose `getblock` (verbosity = 1 or 2).
 pub const BlockTreeMeta = struct {
     final_sapling_root: ?c.Hash = null,
     final_orchard_root: ?c.Hash = null,
     trees: rpc.BlockTrees = .{},
+};
+
+/// Read-only tip commitment-tree view extracted from a live `ledger.State` or modern profile host.
+pub const TreeSnapshot = struct {
+    chain_height: u32,
+    notes: *const pools.Trees,
+    sprout_tree: *const sprout.Tree,
+    modern: bool = false,
+
+    pub fn from_state(head: *const ledger.State) TreeSnapshot {
+        const modern = v7_profile.is_modern_head(head);
+        assert(head.sprout_tree.size() <= sprout.max_leaves);
+        assert(head.notes.s.size() <= sapling.max_leaves);
+        return .{
+            .chain_height = head.chain.height,
+            .notes = &head.notes,
+            .sprout_tree = &head.sprout_tree,
+            .modern = modern,
+        };
+    }
 };
 
 const ActionPool = enum(u8) {
@@ -283,41 +306,67 @@ pub fn header_sapling_root(
     hdr: *const block.Header,
     height: u32,
 ) Error!c.Hash {
+    const snap = TreeSnapshot.from_state(head);
     assert(height <= cat.height);
-    assert(cat.height == head.chain.height);
-    const active = rules.epoch(cat.network, height);
+    assert(snap.chain_height == cat.height);
+    return header_sapling_root_snapshot(cat, &snap, hdr, height);
+}
+
+/// Profile-aware `finalsaplingroot` resolution for `getblockheader` at `height`.
+pub fn header_sapling_root_snapshot(
+    cat: *const catalog.Catalog,
+    snap: *const TreeSnapshot,
+    hdr: *const block.Header,
+    height: u32,
+) Error!c.Hash {
+    assert(height <= cat.height);
+    assert(cat.height == snap.chain_height);
+    const active = v7_profile.active_epoch(cat.network, snap.modern, height);
     if (!active.at_least(.sapling)) return c.zero;
     if (!active.at_least(.heartwood)) return hdr.commitment;
-    if (height == cat.height) return head.notes.roots[0];
-    if (head.notes.s.size() == 0) return head.notes.roots[0];
-    const replayed = try replay_sapling(cat, height);
+    if (height == cat.height) return snap.notes.roots[0];
+    if (snap.notes.s.size() == 0) return snap.notes.roots[0];
+    const replayed = try replay_sapling(cat, snap.modern, height);
     return replayed.root();
 }
 
-/// Resolves verified tree roots and sizes for verbose `getblock` (verbosity = 1) at `height`.
+/// Resolves verified tree roots and sizes for verbose `getblock` (verbosity = 1 or 2) at `height`.
 pub fn block_tree_meta(
     cat: *const catalog.Catalog,
     head: *const ledger.State,
     hdr: *const block.Header,
     height: u32,
 ) Error!BlockTreeMeta {
+    const snap = TreeSnapshot.from_state(head);
     assert(height <= cat.height);
-    assert(cat.height == head.chain.height);
-    const active = rules.epoch(cat.network, height);
+    assert(snap.chain_height == cat.height);
+    return block_tree_meta_snapshot(cat, &snap, hdr, height);
+}
+
+/// Profile-aware verified tree roots and sizes for verbose `getblock` at `height`.
+pub fn block_tree_meta_snapshot(
+    cat: *const catalog.Catalog,
+    snap: *const TreeSnapshot,
+    hdr: *const block.Header,
+    height: u32,
+) Error!BlockTreeMeta {
+    assert(height <= cat.height);
+    assert(cat.height == snap.chain_height);
+    const active = v7_profile.active_epoch(cat.network, snap.modern, height);
     var meta: BlockTreeMeta = .{};
     if (!active.at_least(.sapling)) return meta;
 
-    const sap = try resolve_sapling_summary(cat, head, hdr, height, active);
+    const sap = try resolve_sapling_summary(cat, snap, hdr, height, active);
     meta.final_sapling_root = sap.root;
     meta.trees.sapling_size = sap.size;
     if (!active.at_least(.nu5)) return meta;
 
-    const orch = try resolve_action_summary(cat, head, height, .orchard);
+    const orch = try resolve_action_summary(cat, snap, height, .orchard);
     meta.final_orchard_root = orch.root;
     meta.trees.orchard_size = orch.size;
     if (!active.at_least(.nu6_3)) return meta;
 
-    const iron = try resolve_action_summary(cat, head, height, .ironwood);
+    const iron = try resolve_action_summary(cat, snap, height, .ironwood);
     meta.trees.ironwood_size = iron.size;
     return meta;
 }
@@ -330,23 +379,37 @@ pub fn build_tree_state(
     height: u32,
     buffers: *const StateBuffers,
 ) Error!rpc.TreeStateInfo {
+    const snap = TreeSnapshot.from_state(head);
     assert(height <= cat.height);
-    assert(cat.height == head.chain.height);
-    const active = rules.epoch(cat.network, height);
+    assert(snap.chain_height == cat.height);
+    return build_tree_state_snapshot(cat, &snap, hdr, height, buffers);
+}
+
+/// Profile-aware full verified pool roots and legacy frontier bytes for `z_gettreestate`.
+pub fn build_tree_state_snapshot(
+    cat: *const catalog.Catalog,
+    snap: *const TreeSnapshot,
+    hdr: *const block.Header,
+    height: u32,
+    buffers: *const StateBuffers,
+) Error!rpc.TreeStateInfo {
+    assert(height <= cat.height);
+    assert(cat.height == snap.chain_height);
+    const active = v7_profile.active_epoch(cat.network, snap.modern, height);
     var info: rpc.TreeStateInfo = .{
         .hash = hdr.hash,
         .height = height,
         .time = hdr.time,
-        .sprout = try resolve_sprout_state(cat, head, height, buffers.sprout),
+        .sprout = try resolve_sprout_state(cat, snap, height, buffers.sprout),
     };
     if (active.at_least(.sapling)) {
-        info.sapling = try resolve_sapling_state(cat, head, hdr, height, active, buffers.sapling);
+        info.sapling = try resolve_sapling_state(cat, snap, hdr, height, active, buffers.sapling);
     }
     if (active.at_least(.nu5)) {
-        info.orchard = try resolve_action_state(cat, head, height, .orchard, buffers.orchard);
+        info.orchard = try resolve_action_state(cat, snap, height, .orchard, buffers.orchard);
     }
     if (active.at_least(.nu6_3)) {
-        info.ironwood = try resolve_action_state(cat, head, height, .ironwood, buffers.ironwood);
+        info.ironwood = try resolve_action_state(cat, snap, height, .ironwood, buffers.ironwood);
     }
     assert(info.height == height);
     return info;
@@ -359,7 +422,7 @@ const PoolSummary = struct {
 
 fn resolve_sapling_summary(
     cat: *const catalog.Catalog,
-    head: *const ledger.State,
+    snap: *const TreeSnapshot,
     hdr: *const block.Header,
     height: u32,
     active: rules.Epoch,
@@ -367,12 +430,12 @@ fn resolve_sapling_summary(
     assert(height <= cat.height);
     assert(active.at_least(.sapling));
     if (height == cat.height) {
-        return .{ .root = head.notes.roots[0], .size = head.notes.s.size() };
+        return .{ .root = snap.notes.roots[0], .size = snap.notes.s.size() };
     }
-    if (head.notes.s.size() == 0) {
-        return .{ .root = head.notes.roots[0], .size = 0 };
+    if (snap.notes.s.size() == 0) {
+        return .{ .root = snap.notes.roots[0], .size = 0 };
     }
-    const replayed = try replay_sapling(cat, height);
+    const replayed = try replay_sapling(cat, snap.modern, height);
     const computed_root = replayed.root();
     if (!active.at_least(.heartwood) and !std.mem.eql(u8, &computed_root, &hdr.commitment)) {
         return error.CorruptBlock;
@@ -382,43 +445,43 @@ fn resolve_sapling_summary(
 
 fn resolve_action_summary(
     cat: *const catalog.Catalog,
-    head: *const ledger.State,
+    snap: *const TreeSnapshot,
     height: u32,
     pool: ActionPool,
 ) Error!PoolSummary {
     assert(height <= cat.height);
-    const tree = if (pool == .orchard) &head.notes.o else &head.notes.i;
-    const tip_root = if (pool == .orchard) head.notes.roots[1] else head.notes.roots[2];
+    const tree = if (pool == .orchard) &snap.notes.o else &snap.notes.i;
+    const tip_root = if (pool == .orchard) snap.notes.roots[1] else snap.notes.roots[2];
     if (height == cat.height) {
         return .{ .root = tip_root, .size = tree.size() };
     }
     if (tree.size() == 0) {
         return .{ .root = tip_root, .size = 0 };
     }
-    const replayed = try replay_action_frontier(cat, height, pool);
+    const replayed = try replay_action_frontier(cat, snap.modern, height, pool);
     assert(replayed.size() <= tree.size());
     return .{ .root = replayed.root(), .size = replayed.size() };
 }
 
 fn resolve_sprout_state(
     cat: *const catalog.Catalog,
-    head: *const ledger.State,
+    snap: *const TreeSnapshot,
     height: u32,
     out: *[sprout.tree.legacy_max_bytes]u8,
 ) Error!rpc.PoolTreeState {
     assert(height <= cat.height);
     if (height == cat.height) {
-        const bytes = head.sprout_tree.to_legacy(out) catch return error.BufferTooSmall;
+        const bytes = snap.sprout_tree.to_legacy(out) catch return error.BufferTooSmall;
         assert(bytes.len >= 3);
-        return .{ .final_root = head.sprout_tree.root(), .final_state = bytes };
+        return .{ .final_root = snap.sprout_tree.root(), .final_state = bytes };
     }
-    if (head.sprout_tree.size() == 0) {
+    if (snap.sprout_tree.size() == 0) {
         return .{
             .final_root = sprout.tree.empty_roots[sprout.merkle_depth],
             .final_state = &empty_legacy_tree,
         };
     }
-    const replayed = try replay_sprout(cat, height);
+    const replayed = try replay_sprout(cat, snap.modern, height);
     const bytes = replayed.to_legacy(out) catch return error.BufferTooSmall;
     assert(bytes.len >= 3);
     return .{ .final_root = replayed.root(), .final_state = bytes };
@@ -426,7 +489,7 @@ fn resolve_sprout_state(
 
 fn resolve_sapling_state(
     cat: *const catalog.Catalog,
-    head: *const ledger.State,
+    snap: *const TreeSnapshot,
     hdr: *const block.Header,
     height: u32,
     active: rules.Epoch,
@@ -435,14 +498,14 @@ fn resolve_sapling_state(
     assert(height <= cat.height);
     assert(active.at_least(.sapling));
     if (height == cat.height) {
-        const bytes = head.notes.s.to_legacy(out) catch return error.BufferTooSmall;
+        const bytes = snap.notes.s.to_legacy(out) catch return error.BufferTooSmall;
         assert(bytes.len >= 3);
-        return .{ .final_root = head.notes.roots[0], .final_state = bytes };
+        return .{ .final_root = snap.notes.roots[0], .final_state = bytes };
     }
-    if (head.notes.s.size() == 0) {
-        return .{ .final_root = head.notes.roots[0], .final_state = &empty_legacy_tree };
+    if (snap.notes.s.size() == 0) {
+        return .{ .final_root = snap.notes.roots[0], .final_state = &empty_legacy_tree };
     }
-    const replayed = try replay_sapling(cat, height);
+    const replayed = try replay_sapling(cat, snap.modern, height);
     const computed_root = replayed.root();
     if (!active.at_least(.heartwood) and !std.mem.eql(u8, &computed_root, &hdr.commitment)) {
         return error.CorruptBlock;
@@ -453,14 +516,14 @@ fn resolve_sapling_state(
 
 fn resolve_action_state(
     cat: *const catalog.Catalog,
-    head: *const ledger.State,
+    snap: *const TreeSnapshot,
     height: u32,
     pool: ActionPool,
     out: *[orchard_legacy_max_bytes]u8,
 ) Error!rpc.PoolTreeState {
     assert(height <= cat.height);
-    const tree = if (pool == .orchard) &head.notes.o else &head.notes.i;
-    const tip_root = if (pool == .orchard) head.notes.roots[1] else head.notes.roots[2];
+    const tree = if (pool == .orchard) &snap.notes.o else &snap.notes.i;
+    const tip_root = if (pool == .orchard) snap.notes.roots[1] else snap.notes.roots[2];
     if (tree.size() == 0) {
         return .{ .final_root = tip_root, .final_state = &empty_legacy_tree };
     }
@@ -469,7 +532,7 @@ fn resolve_action_state(
         assert(bytes.len >= 35);
         return .{ .final_root = tip_root, .final_state = bytes };
     }
-    const replayed = try replay_action_frontier(cat, height, pool);
+    const replayed = try replay_action_frontier(cat, snap.modern, height, pool);
     const computed_root = replayed.root();
     if (height == cat.height and !std.mem.eql(u8, &computed_root, &tip_root)) {
         return error.CorruptBlock;
@@ -479,20 +542,23 @@ fn resolve_action_state(
     return .{ .final_root = computed_root, .final_state = bytes };
 }
 
-fn replay_sprout(cat: *const catalog.Catalog, target_height: u32) Error!sprout.Tree {
+fn replay_sprout(cat: *const catalog.Catalog, modern: bool, target_height: u32) Error!sprout.Tree {
     assert(target_height <= cat.height);
     if (target_height > max_replay_blocks) return error.HistoricalStateUnavailable;
     var tree = sprout.Tree.init();
     var appended: u32 = 0;
     var h: u32 = 0;
     while (h <= target_height) : (h += 1) {
+        const active = v7_profile.active_epoch(cat.network, modern, h);
         const raw = cat.at(h) catch return error.CorruptBlock;
         const parsed = block.Parsed.parse(raw, cat.network) catch return error.CorruptBlock;
         var r = c.Reader.init(parsed.transactions) catch return error.CorruptBlock;
         for (0..parsed.count) |_| {
-            const t = tx.Tx.read(&r) catch return error.CorruptTransaction;
-            const bundle = (sprout.Bundle.from_tx(&t) catch return error.CorruptTransaction) orelse
-                continue;
+            const btx = block_tx.BlockTx.read_for_epoch(&r, active) catch
+                return error.CorruptTransaction;
+            if (btx.is_v7()) continue;
+            const bundle = (sprout.Bundle.from_tx(btx.standard_tx()) catch
+                return error.CorruptTransaction) orelse continue;
             var j: u32 = 0;
             while (j < bundle.count) : (j += 1) {
                 if (max_replay_commitments - appended < 2) return error.HistoricalStateUnavailable;
@@ -508,18 +574,25 @@ fn replay_sprout(cat: *const catalog.Catalog, target_height: u32) Error!sprout.T
     return tree;
 }
 
-fn replay_sapling(cat: *const catalog.Catalog, target_height: u32) Error!sapling.Tree {
+fn replay_sapling(
+    cat: *const catalog.Catalog,
+    modern: bool,
+    target_height: u32,
+) Error!sapling.Tree {
     assert(target_height <= cat.height);
     if (target_height > max_replay_blocks) return error.HistoricalStateUnavailable;
     var tree = sapling.Tree.init();
     var appended: u32 = 0;
     var h: u32 = 0;
     while (h <= target_height) : (h += 1) {
+        const active = v7_profile.active_epoch(cat.network, modern, h);
         const raw = cat.at(h) catch return error.CorruptBlock;
         const parsed = block.Parsed.parse(raw, cat.network) catch return error.CorruptBlock;
         var r = c.Reader.init(parsed.transactions) catch return error.CorruptBlock;
         for (0..parsed.count) |_| {
-            const t = tx.Tx.read(&r) catch return error.CorruptTransaction;
+            const btx = block_tx.BlockTx.read_for_epoch(&r, active) catch
+                return error.CorruptTransaction;
+            const t = btx.standard_tx();
             if (t.sapling.output_count == 0) continue;
             const stride: u32 = if (t.version >= 5) 756 else 948;
             if (t.sapling.outputs.len != stride * t.sapling.output_count) {
@@ -540,6 +613,7 @@ fn replay_sapling(cat: *const catalog.Catalog, target_height: u32) Error!sapling
 
 fn replay_action_frontier(
     cat: *const catalog.Catalog,
+    modern: bool,
     target_height: u32,
     pool: ActionPool,
 ) Error!OrchardFrontier {
@@ -549,11 +623,14 @@ fn replay_action_frontier(
     var appended: u32 = 0;
     var h: u32 = 0;
     while (h <= target_height) : (h += 1) {
+        const active = v7_profile.active_epoch(cat.network, modern, h);
         const raw = cat.at(h) catch return error.CorruptBlock;
         const parsed = block.Parsed.parse(raw, cat.network) catch return error.CorruptBlock;
         var r = c.Reader.init(parsed.transactions) catch return error.CorruptBlock;
         for (0..parsed.count) |_| {
-            const t = tx.Tx.read(&r) catch return error.CorruptTransaction;
+            const btx = block_tx.BlockTx.read_for_epoch(&r, active) catch
+                return error.CorruptTransaction;
+            const t = btx.standard_tx();
             const bundle = if (pool == .orchard) &t.orchard else &t.ironwood;
             if (bundle.count == 0) continue;
             if (bundle.items.len != bundle.count * 820) return error.CorruptTransaction;
@@ -778,7 +855,8 @@ test "build_tree_state and block_tree_meta handle non-empty tip and historical r
     // Odd non-empty Orchard at tip uses O(1) orchard_odd_to_legacy path cleanly.
     try head.notes.o.append(pallas.Fp.from_u64(42).to_bytes());
     head.notes.roots[1] = head.notes.o.root();
-    const o_state = try resolve_action_state(&cat, &head, 1, .orchard, &o_buf);
+    const snap = TreeSnapshot.from_state(&head);
+    const o_state = try resolve_action_state(&cat, &snap, 1, .orchard, &o_buf);
     try testing.expectEqualSlices(u8, &head.notes.roots[1], &o_state.final_root.?);
     const o_rt = try orchard.Tree.from_legacy(o_state.final_state.?);
     try testing.expectEqualSlices(u8, &head.notes.roots[1], &o_rt.root());

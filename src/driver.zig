@@ -96,7 +96,7 @@ pub fn Driver(comptime Host: type) type {
             }
         }
 
-        fn data(
+        pub fn data(
             self: *Self,
             host: *Host,
             msg: Message,

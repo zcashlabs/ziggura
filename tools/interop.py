@@ -166,10 +166,10 @@ def match(text, hashes):
         raise ValueError("Tip differs", actual, hashes[-1])
 
 
-def get_blocks(ref, source, target):
+def get_blocks(ref, source, target, expected=0):
     if ref.udp:
-        return zig("quic", ref.profile, source, ref.udp, NODE, target)
-    return zig("sync", ref.profile, source, ref.tcp, target)
+        return zig("quic", ref.profile, source, ref.udp, NODE, target, expected=expected)
+    return zig("sync", ref.profile, source, ref.tcp, target, expected=expected)
 
 
 def follow_and_serve(ref, hashes):
@@ -205,7 +205,13 @@ def follow_and_serve(ref, hashes):
             print(output.strip(), flush=True)
         finally:
             terminate(peer)
-    match(zig("status", ref.profile, dest, verbose=False), hashes)
+    source_state = zig("fingerprint", ref.profile, source, verbose=False)
+    dest_state = zig("fingerprint", ref.profile, dest, verbose=False)
+    match(source_state, hashes)
+    match(dest_state, hashes)
+    fingerprint = source_state.splitlines()[0]
+    assert fingerprint.startswith("state ") and fingerprint == dest_state.splitlines()[0]
+    print("MATCH ", fingerprint, flush=True)
     medium = "QUIC" if ref.udp else "TCP"
     print("MATCH ", medium, "Zakura -> Zig -> Zig after restart",
           len(hashes), hashes[-1], flush=True)
@@ -215,17 +221,17 @@ def fork_test(ref, known, depth):
     assert 1 <= depth <= min(100, len(known) - 1)
     log = ref.home / "fork.journal"
     zig("init", ref.profile, log, verbose=False)
-    match(zig("sync", ref.profile, log, ref.tcp, len(known)), known)
+    match(get_blocks(ref, log, len(known)), known)
     ref.call("invalidateblock", known[-depth])
     assert ref.call("getbestblockhash") == known[-depth - 1]
     alternate = known[:-depth] + ref.generate(depth)
     assert known[-depth] != alternate[-depth]
-    failure = zig("sync", ref.profile, log, ref.tcp, len(known) + 1, expected=1)
+    failure = get_blocks(ref, log, len(known) + 1, expected=1)
     if "InsufficientWork" not in failure:
         raise RuntimeError("Unexpected equal-work result", failure)
     match(zig("status", ref.profile, log), known)
     alternate.extend(ref.generate(1))
-    result = zig("sync", ref.profile, log, ref.tcp, len(alternate))
+    result = get_blocks(ref, log, len(alternate))
     match(result, alternate)
     assert f"removed {depth} " in result
     match(zig("status", ref.profile, log), alternate)
@@ -319,8 +325,6 @@ def main():
     parser.add_argument("--modern", action="store_true")
     parser.add_argument("--shielded", action="store_true")
     args = parser.parse_args()
-    if args.quic and args.fork:
-        parser.error("--fork currently uses legacy TCP")
     BINARY = args.bin.resolve(strict=True)
     LAB.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=LAB, prefix="private-") as work:

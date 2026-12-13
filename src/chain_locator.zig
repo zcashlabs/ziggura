@@ -344,6 +344,14 @@ const ActiveProbe = struct {
     fork_chain: headers.Chain = undefined,
 };
 
+const DrainingSub = struct {
+    sub_id: u64,
+    target_hash: [32]u8,
+    next_seq: u32,
+    cursor: v2.header_sync.Cursor,
+    close_sent: bool,
+};
+
 /// Bounded deterministic fork-probing and chain-selection state machine.
 pub const Planner = struct {
     network: rules.Network,
@@ -359,8 +367,7 @@ pub const Planner = struct {
     probe_hi: u32 = 0,
     latest_peer_status: ?v2.header_sync.Status = null,
     active: ActiveProbe = .{},
-    closed_sub_id: ?u64 = null,
-    closed_target_hash: [32]u8 = @splat(0),
+    draining: ?DrainingSub = null,
     decision: ?Decision = null,
     retained: [max_retained_headers]ForkHeader = undefined,
     retained_len: u32 = 0,
@@ -395,10 +402,71 @@ pub const Planner = struct {
         return self.phase == .decided;
     }
 
-    /// Resets the planner against a freshly moved local tip, discarding stale probe state.
+    /// Returns the terminal decision once settled, or `null` while idle/probing.
+    pub fn current_decision(self: *const Planner) ?Decision {
+        assert(self.retained_len <= max_retained_headers);
+        if (self.phase != .decided) return null;
+        assert(self.decision != null);
+        return self.decision;
+    }
+
+    /// Returns true if an old Stream 5 subscription is still awaiting `HeadersOutcome`.
+    pub fn has_draining(self: *const Planner) bool {
+        assert(self.retained_len <= max_retained_headers);
+        assert(self.draining == null or self.draining.?.sub_id != 0);
+        return self.draining != null;
+    }
+
+    /// Returns true if a draining subscription still needs its `SubscribeHeaders(Close)` sent.
+    pub fn needs_draining_close(self: *const Planner) bool {
+        assert(self.retained_len <= max_retained_headers);
+        if (self.draining) |d| {
+            assert(d.sub_id != 0);
+            return !d.close_sent;
+        }
+        return false;
+    }
+
+    /// Clears any outstanding draining subscription when Stream 5 itself is reset.
+    pub fn clear_draining(self: *Planner) void {
+        assert(self.retained_len <= max_retained_headers);
+        self.draining = null;
+        assert(self.draining == null);
+    }
+
+    /// Strictly consumes one expected `HeadersOutcome` for a draining closed subscription.
+    /// Verifies both `subscription_id` and `initial_target_tip_hash`; rejects extras/mismatches.
+    pub fn consume_draining_outcome(
+        self: *Planner,
+        outcome: *const v2.header_sync.HeadersOutcome,
+    ) Error!void {
+        const d = self.draining orelse return error.UnexpectedOutcome;
+        assert(d.sub_id != 0);
+        if (outcome.subscription_id != d.sub_id) return error.UnexpectedOutcome;
+        if (!std.mem.eql(u8, &outcome.initial_target_tip_hash, &d.target_hash)) {
+            return error.TargetMismatch;
+        }
+        self.draining = null;
+        assert(self.draining == null);
+    }
+
+    /// Resets the planner against a freshly moved local tip, preserving any outstanding
+    /// Stream 5 subscription in `draining` until its matching `HeadersOutcome` arrives.
     pub fn reset_for_tip(self: *Planner, cat: *const catalog.Catalog) void {
         assert(self.network == cat.network);
         assert(cat.height < cat.entries.len);
+        const had_live_sub = self.phase == .probing or self.phase == .need_narrow_close or
+            self.phase == .await_narrow_close or self.phase == .need_final_close;
+        if (had_live_sub and self.active.sub_id != 0) {
+            assert(self.draining == null);
+            self.draining = .{
+                .sub_id = self.active.sub_id,
+                .target_hash = self.active.target_hash,
+                .next_seq = self.active.next_seq,
+                .cursor = self.active.cursor,
+                .close_sent = self.phase == .await_narrow_close,
+            };
+        }
         self.snapshot_height = cat.height;
         self.snapshot_tip = cat.tip();
         self.phase = .idle;
@@ -407,7 +475,6 @@ pub const Planner = struct {
         self.probe_lo = 0;
         self.probe_hi = 0;
         self.active = .{};
-        self.closed_sub_id = null;
         self.decision = null;
         self.retained_len = 0;
     }
@@ -446,9 +513,24 @@ pub const Planner = struct {
     /// Returns the next deterministic Stream 5 action (or terminal decision) to execute.
     pub fn poll_action(self: *Planner, cat: *const catalog.Catalog) Error!Action {
         try self.check_fresh(cat);
+        if (self.draining) |*d| {
+            if (!d.close_sent) {
+                const seq = d.next_seq;
+                d.next_seq += 1;
+                d.close_sent = true;
+                assert(d.sub_id >= 1 and seq >= 1);
+                return .{ .close_subscription = .{
+                    .subscription_id = d.sub_id,
+                    .update_sequence = seq,
+                    .target_hash = d.target_hash,
+                    .acknowledged = d.cursor,
+                } };
+            }
+        }
         switch (self.phase) {
             .idle, .await_narrow_close => return .idle,
             .need_open => {
+                if (self.draining != null) return .idle;
                 const req = self.build_open_request(cat);
                 self.phase = .probing;
                 assert(req.locators.count >= 1 and req.locators.count <= max_locators);
@@ -469,8 +551,14 @@ pub const Planner = struct {
             },
             .need_final_close => {
                 const req = self.build_close_request();
-                self.closed_sub_id = req.subscription_id;
-                self.closed_target_hash = req.target_hash;
+                assert(self.draining == null);
+                self.draining = .{
+                    .sub_id = req.subscription_id,
+                    .target_hash = req.target_hash,
+                    .next_seq = self.active.next_seq,
+                    .cursor = req.acknowledged,
+                    .close_sent = true,
+                };
                 self.phase = .decided;
                 assert(self.decision != null);
                 return .{ .close_subscription = req };
@@ -491,6 +579,22 @@ pub const Planner = struct {
         now_seconds: u64,
     ) Error!void {
         try self.check_fresh(cat);
+        if (self.draining) |*d| {
+            if (page.subscription_id == d.sub_id) {
+                if (!std.mem.eql(u8, &page.initial_target_tip_hash, &d.target_hash)) {
+                    return error.TargetMismatch;
+                }
+                if (page.header_bytes != self.header_bytes) return error.WrongHeaderSize;
+                if (page.count == 0) return error.InvalidMarker;
+                d.cursor = .{
+                    .height = page.common_ancestor_height + page.count,
+                    .hash = codec_chain.sha256d(page.header_at(page.count - 1)),
+                    .headers = d.cursor.headers + page.count,
+                    .bytes = d.cursor.bytes + payload_len,
+                };
+                return;
+            }
+        }
         if (self.phase != .probing) return error.UnsolicitedHeaders;
         try self.check_page_envelope(page, payload_len);
 
@@ -539,16 +643,8 @@ pub const Planner = struct {
         outcome: *const v2.header_sync.HeadersOutcome,
     ) Error!void {
         try self.check_fresh(cat);
-        if (self.phase == .decided) {
-            if (self.closed_sub_id) |cid| {
-                if (outcome.subscription_id == cid and
-                    std.mem.eql(u8, &outcome.initial_target_tip_hash, &self.closed_target_hash))
-                {
-                    self.closed_sub_id = null;
-                    return;
-                }
-            }
-            return error.UnexpectedOutcome;
+        if (self.draining != null) {
+            return self.consume_draining_outcome(outcome);
         }
         if (self.phase != .probing and self.phase != .await_narrow_close and
             self.phase != .need_narrow_close and self.phase != .need_final_close)
@@ -819,7 +915,8 @@ pub const Planner = struct {
         ends_at_target: bool,
     ) Error!void {
         const a = &self.active;
-        const budget_done = a.total_headers >= self.config.max_probe_headers;
+        const fork_window_full = a.diverged and self.retained_len >= max_retained_headers;
+        const budget_done = a.total_headers >= self.config.max_probe_headers or fork_window_full;
         if (ends_at_target or budget_done) {
             if (ends_at_target and !a.diverged) return error.InvalidTargetClaim;
             if (a.diverged and a.peer_suffix_work > a.local_suffix_work) {
@@ -854,7 +951,11 @@ pub const Planner = struct {
         const threshold = @max(self.config.page_window_headers / 2, 1);
         const remaining_to_target = a.target_height -| a.cursor.height;
         const remaining_budget = self.config.max_probe_headers -| a.total_headers;
-        const want_total = @min(remaining_to_target, remaining_budget);
+        const remaining_retain: u32 = if (a.diverged)
+            @as(u32, max_retained_headers) -| self.retained_len
+        else
+            remaining_budget;
+        const want_total = @min(remaining_to_target, @min(remaining_budget, remaining_retain));
         if (want_total <= a.credit_headers) return;
         if (a.credit_headers > threshold) return;
 

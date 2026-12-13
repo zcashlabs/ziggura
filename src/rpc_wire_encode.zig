@@ -14,9 +14,10 @@ const assert = std.debug.assert;
 const c = @import("codec.zig");
 const tx = @import("transaction.zig");
 const block = @import("block.zig");
-const digest = @import("digest.zig");
+const block_tx = @import("v7_block_tx.zig");
 const http = @import("rpc_wire_http.zig");
 const json = @import("rpc_wire_json.zig");
+const v7_enc = @import("rpc_query_v7_encode.zig");
 
 pub const max_reply_bytes: u32 = 2 * c.max_block + 65_536;
 pub const max_http_response_bytes: u32 = http.response_header_reserve + max_reply_bytes;
@@ -26,7 +27,7 @@ comptime {
     assert(max_http_response_bytes <= std.math.maxInt(u32) / 2);
 }
 
-pub const Error = json.Error || http.Error || tx.Error;
+pub const Error = json.Error || http.Error || block_tx.Error || v7_enc.Error;
 
 pub const Version = enum(u8) {
     v1,
@@ -185,8 +186,8 @@ pub const BlockInfo = struct {
     next_block_hash: ?c.Hash = null,
 };
 
-/// Streams verbose `getblock` (verbosity=1) directly from a decoded `block.Parsed` without
-/// allocating an intermediate `[]c.Hash` txid slice.
+/// Streams verbose `getblock` (verbosity=1 txids, verbosity=2 decoded tx objects) directly
+/// from a decoded `block.Parsed` without allocating intermediate transaction arrays.
 pub const ParsedBlockInfo = struct {
     parsed: *const block.Parsed,
     raw_size: u32,
@@ -197,6 +198,7 @@ pub const ParsedBlockInfo = struct {
     final_orchard_root: ?c.Hash = null,
     trees: BlockTrees = .{},
     next_block_hash: ?c.Hash = null,
+    verbose_txs: bool = false,
 };
 
 pub const BlockchainInfo = struct {
@@ -220,6 +222,14 @@ pub const BlockchainInfo = struct {
 
 pub const RawTransactionInfo = struct {
     decoded: *const tx.Tx,
+    block_hash: ?c.Hash = null,
+    confirmations: ?i64 = null,
+    time: ?i64 = null,
+    block_time: ?i64 = null,
+};
+
+pub const BlockTransactionInfo = struct {
+    decoded: *const block_tx.BlockTx,
     block_hash: ?c.Hash = null,
     confirmations: ?i64 = null,
     time: ?i64 = null,
@@ -294,6 +304,7 @@ pub const BlockReply = union(enum) {
 pub const RawTransactionReply = union(enum) {
     raw: []const u8,
     verbose: RawTransactionInfo,
+    verbose_block_tx: BlockTransactionInfo,
 };
 
 pub const RawMempoolReply = union(enum) {
@@ -458,6 +469,7 @@ fn write_reply_value(w: *json.Writer, reply: Reply) Error!void {
         .raw_transaction => |rtx| switch (rtx) {
             .raw => |raw| try w.put_hex_string(raw),
             .verbose => |info| try write_raw_tx_info(w, &info),
+            .verbose_block_tx => |info| try write_block_tx_info(w, &info),
         },
         .raw_mempool => |mp| try write_raw_mempool(w, mp),
         .node_info => |info| try write_node_info(w, &info),
@@ -574,7 +586,7 @@ fn write_parsed_block_info(w: *json.Writer, info: *const ParsedBlockInfo) Error!
     try w.put_key("nTx", false);
     try w.put_int(u32, info.parsed.count);
     try w.put_key("tx", false);
-    try write_parsed_block_txids(w, info.parsed);
+    try write_parsed_block_txs(w, info);
     const prev: ?c.Hash = if (info.height == 0) null else hdr.parent;
     try write_block_common_tail(
         w,
@@ -591,14 +603,26 @@ fn write_parsed_block_info(w: *json.Writer, info: *const ParsedBlockInfo) Error!
     assert(w.pos > before);
 }
 
-fn write_parsed_block_txids(w: *json.Writer, parsed: *const block.Parsed) Error!void {
+fn write_parsed_block_txs(w: *json.Writer, info: *const ParsedBlockInfo) Error!void {
+    const parsed = info.parsed;
+    const hdr = &parsed.header;
     assert(parsed.count >= 1);
     var r = try c.Reader.init(parsed.transactions);
+    const tx_ctx: v7_enc.TxContext = .{
+        .block_hash = hdr.hash,
+        .confirmations = info.confirmations,
+        .time = hdr.time,
+        .block_time = hdr.time,
+    };
     try w.put_byte('[');
     for (0..parsed.count) |i| {
         if (i > 0) try w.put_byte(',');
-        const t = try tx.Tx.read(&r);
-        try w.put_hash_display(digest.ids(&t).txid);
+        const t = try block_tx.BlockTx.read(&r);
+        if (info.verbose_txs) {
+            try v7_enc.write_block_tx(w, &t, tx_ctx);
+        } else {
+            try w.put_hash_display(t.ids().txid);
+        }
     }
     if (r.left() != 0) return error.TrailingData;
     try w.put_byte(']');
@@ -822,128 +846,28 @@ fn write_upgrade_info(w: *json.Writer, up: *const UpgradeInfo) Error!void {
 }
 
 fn write_raw_tx_info(w: *json.Writer, info: *const RawTransactionInfo) Error!void {
-    const t = info.decoded;
-    assert(t.version >= 1);
-    assert(t.version <= 6);
-    const ids = digest.ids(t);
-    try w.put_byte('{');
-    try w.put_key("hex", true);
-    try w.put_hex_string(t.raw);
-    try w.put_key("txid", false);
-    try w.put_hash_display(ids.txid);
-    if (t.version >= 5) {
-        try w.put_key("authdigest", false);
-        try w.put_hash_display(ids.auth);
-    }
-    try w.put_key("overwintered", false);
-    try w.put_bool(t.version >= 3);
-    try w.put_key("version", false);
-    try w.put_int(u32, t.version);
-    if (t.version >= 3) {
-        try w.put_key("versiongroupid", false);
-        try w.put_u32_be_hex(tx.groups[t.version]);
-    }
-    try w.put_key("locktime", false);
-    try w.put_int(u32, t.lock_time);
-    if (t.version >= 3) {
-        try w.put_key("expiryheight", false);
-        try w.put_int(u32, t.expiry);
-    }
-    try w.put_key("size", false);
-    try w.put_int(u32, @intCast(t.raw.len));
-    try write_raw_tx_io_and_context(w, info);
-    try w.put_byte('}');
-}
-
-fn write_raw_tx_io_and_context(w: *json.Writer, info: *const RawTransactionInfo) Error!void {
-    const t = info.decoded;
     const before = w.pos;
-    try w.put_key("vin", false);
-    try write_tx_inputs(w, t);
-    try w.put_key("vout", false);
-    try write_tx_outputs(w, t);
-    if (t.version >= 4 and (t.sapling.spend_count > 0 or t.sapling.output_count > 0)) {
-        try w.put_key("valueBalance", false);
-        try w.put_zat_as_zec(t.sapling.balance);
-        try w.put_key("valueBalanceZat", false);
-        try w.put_int(i64, t.sapling.balance);
-    }
-    if (info.block_hash) |bh| {
-        try w.put_key("blockhash", false);
-        try w.put_hash_display(bh);
-    }
-    if (info.confirmations) |conf| {
-        try w.put_key("confirmations", false);
-        try w.put_int(i64, conf);
-    }
-    if (info.time) |tm| {
-        try w.put_key("time", false);
-        try w.put_int(i64, tm);
-    }
-    if (info.block_time) |bt| {
-        try w.put_key("blocktime", false);
-        try w.put_int(i64, bt);
-    }
+    assert(info.decoded.version >= 1);
+    assert(info.decoded.version <= 6);
+    try v7_enc.write_legacy_tx(w, info.decoded, .{
+        .block_hash = info.block_hash,
+        .confirmations = info.confirmations,
+        .time = info.time,
+        .block_time = info.block_time,
+    });
     assert(w.pos > before);
-    assert(w.pos <= w.bytes.len);
 }
 
-fn write_tx_inputs(w: *json.Writer, t: *const tx.Tx) Error!void {
-    var r = try c.Reader.init(t.inputs);
-    const is_cb = t.is_coinbase();
-    try w.put_byte('[');
-    for (0..t.input_count) |i| {
-        if (i > 0) try w.put_byte(',');
-        const inp = try tx.Input.read(&r);
-        try w.put_byte('{');
-        if (is_cb) {
-            try w.put_key("coinbase", true);
-            try w.put_hex_string(inp.script);
-            try w.put_key("sequence", false);
-            try w.put_int(u32, inp.sequence);
-        } else {
-            try w.put_key("txid", true);
-            try w.put_hash_display(inp.prev.hash);
-            try w.put_key("vout", false);
-            try w.put_int(u32, inp.prev.index);
-            try w.put_key("scriptSig", false);
-            try w.put_raw("{\"hex\":");
-            try w.put_hex_string(inp.script);
-            try w.put_byte('}');
-            try w.put_key("sequence", false);
-            try w.put_int(u32, inp.sequence);
-        }
-        try w.put_byte('}');
-    }
-    if (r.left() != 0) return error.TrailingData;
-    try w.put_byte(']');
-    assert(r.left() == 0);
-    assert(w.pos <= w.bytes.len);
-}
-
-fn write_tx_outputs(w: *json.Writer, t: *const tx.Tx) Error!void {
-    var r = try c.Reader.init(t.outputs);
-    try w.put_byte('[');
-    for (0..t.output_count) |i| {
-        if (i > 0) try w.put_byte(',');
-        const out = try tx.Output.read(&r);
-        try w.put_byte('{');
-        try w.put_key("value", true);
-        try w.put_zat_as_zec(out.value);
-        try w.put_key("valueZat", false);
-        try w.put_int(i64, out.value);
-        try w.put_key("n", false);
-        try w.put_int(u32, @intCast(i));
-        try w.put_key("scriptPubKey", false);
-        try w.put_raw("{\"hex\":");
-        try w.put_hex_string(out.script);
-        try w.put_byte('}');
-        try w.put_byte('}');
-    }
-    if (r.left() != 0) return error.TrailingData;
-    try w.put_byte(']');
-    assert(r.left() == 0);
-    assert(w.pos <= w.bytes.len);
+fn write_block_tx_info(w: *json.Writer, info: *const BlockTransactionInfo) Error!void {
+    const before = w.pos;
+    assert(info.decoded.raw_bytes().len >= 10);
+    try v7_enc.write_block_tx(w, info.decoded, .{
+        .block_hash = info.block_hash,
+        .confirmations = info.confirmations,
+        .time = info.time,
+        .block_time = info.block_time,
+    });
+    assert(w.pos > before);
 }
 
 fn write_raw_mempool(w: *json.Writer, mp: RawMempoolReply) Error!void {
@@ -1145,4 +1069,49 @@ test "JSON-RPC 1.0 and 2.0 envelopes preserve IDs and canonical escaping" {
         "{\"result\":null,\"error\":{\"code\":-32601,\"message\":\"Method not found\"},\"id\":9}",
         e1,
     );
+}
+
+test "ParsedBlockInfo verbosity 1 and 2 stream real modern v6/v7 and shielded blocks" {
+    const blocks = [_]struct { bytes: []const u8, height: u32, expect_sub: []const u8 }{
+        .{
+            .bytes = @embedFile("testdata/modern-1.bin"),
+            .height = 1,
+            .expect_sub = "\"version\":6",
+        },
+        .{
+            .bytes = @embedFile("testdata/modern-25.bin"),
+            .height = 25,
+            .expect_sub = "\"coinbase\":{",
+        },
+        .{
+            .bytes = @embedFile("testdata/modern-shielded-1.bin"),
+            .height = 1,
+            .expect_sub = "\"ironwood\":{",
+        },
+    };
+    const buf = try std.testing.allocator.alloc(u8, 65536);
+    defer std.testing.allocator.free(buf);
+    for (blocks) |item| {
+        const parsed = try block.Parsed.parse(item.bytes, .regtest);
+        for ([_]bool{ false, true }) |verbose_txs| {
+            const rep = try encode_reply(buf, .v2, .{ .integer = 1 }, .{
+                .block = .{
+                    .parsed_verbose = .{
+                        .parsed = &parsed,
+                        .raw_size = @intCast(item.bytes.len),
+                        .confirmations = 1,
+                        .height = item.height,
+                        .difficulty = 1.0,
+                        .verbose_txs = verbose_txs,
+                    },
+                },
+            });
+            var sc = try json.Scanner.init(rep);
+            _ = try sc.scan_value_bounded(json.max_scan_items);
+            try sc.expect_eof();
+            if (verbose_txs) {
+                try std.testing.expect(std.mem.indexOf(u8, rep, item.expect_sub) != null);
+            }
+        }
+    }
 }

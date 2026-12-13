@@ -1,0 +1,192 @@
+//! Single owner, explicit clocks, private loopback. Poll chooses ready slots.
+//! Once a turn starts, ascending slot indices determine the order of effects.
+//! No syscall in the signal handler, no abandoned journal write on SIGTERM.
+const std = @import("std");
+const assert = std.debug.assert;
+const p = std.posix;
+const net = @import("daemon_socket.zig");
+const stream = @import("daemon_clients.zig");
+const service = @import("service.zig");
+const clock = @import("transport.zig");
+const node = @import("node.zig");
+const rpc = @import("rpc.zig");
+const Allocator = std.mem.Allocator;
+const Slots = stream.Slots;
+const datagram = @import("daemon_udp.zig");
+const streams = stream.connections + stream.clients;
+const max_wait_ms = 25;
+
+pub const Config = struct {
+    peer_port: u16 = 0,
+    rpc_port: u16 = 0,
+    duration_ms: u64 = 0,
+    upstream: u16 = 0,
+
+    pub fn parse(args: *std.process.ArgIterator) !Config {
+        const peer = args.next() orelse return error.MissingPort;
+        const api = args.next() orelse return error.MissingRpcPort;
+        var config = Config{
+            .peer_port = try std.fmt.parseUnsigned(u16, peer, 10),
+            .rpc_port = try std.fmt.parseUnsigned(u16, api, 10),
+        };
+        if (args.next()) |ms| config.duration_ms = try std.fmt.parseUnsigned(u64, ms, 10);
+        if (args.next()) |port| config.upstream = try std.fmt.parseUnsigned(u16, port, 10);
+        if (args.next() != null) return error.InvalidArguments;
+        try config.validate(config.peer_port, config.rpc_port);
+        assert(config.peer_port == 0 or config.peer_port != config.rpc_port);
+        assert(config.upstream == 0 or config.upstream != config.rpc_port);
+        return config;
+    }
+
+    fn validate(self: Config, peer: u16, api: u16) !void {
+        if (peer != 0 and peer == api) return error.ConflictingPorts;
+        if (self.upstream != 0 and (peer == self.upstream or api == self.upstream))
+            return error.SelfConnection;
+        assert(self.rpc_port == 0 or api == self.rpc_port);
+        assert(self.peer_port == 0 or peer == self.peer_port);
+    }
+};
+
+var quitting = std.atomic.Value(bool).init(false);
+fn stop(signal: i32) callconv(.c) void {
+    // Stay async-signal-safe. The main loop finishes the current turn.
+    comptime assert(p.SIG.INT != p.SIG.TERM);
+    comptime assert(@sizeOf(bool) == 1);
+    if (signal == p.SIG.INT or signal == p.SIG.TERM) quitting.store(true, .monotonic);
+}
+
+fn cookie_file(dir: std.fs.Dir, auth: *rpc.Cookie, buf: *[64]u8) ![]const u8 {
+    var seed: [32]u8 = undefined;
+    std.crypto.random.bytes(&seed);
+    defer std.crypto.secureZero(u8, &seed);
+    auth.init(seed);
+    var suffix: [12]u8 = undefined;
+    std.crypto.random.bytes(&suffix);
+    const path = try std.fmt.bufPrint(buf, ".zakura-rpc-{s}", .{
+        std.fmt.bytesToHex(suffix, .lower),
+    });
+    const file = try dir.createFile(path, .{ .exclusive = true, .mode = 0o600 });
+    errdefer dir.deleteFile(path) catch {};
+    defer file.close();
+    try file.writeAll(&auth.bytes);
+    const info = try file.stat();
+    if (info.kind != .file or info.mode & 0o077 != 0) return error.InsecureCookieFile;
+    assert(info.size == auth.bytes.len);
+    assert(path.len <= buf.len);
+    return path;
+}
+
+const Loop = struct {
+    state: service.Memory,
+    owner: service.Production,
+    slots: Slots,
+    udp: datagram.Endpoint,
+    timer: std.time.Timer,
+    auth: rpc.Cookie,
+    sync: std.net.Server,
+    rpc_server: std.net.Server,
+
+    fn advance(self: *Loop, duration: u64) !bool {
+        const slots = &self.slots;
+        const before = self.timer.read() / std.time.ns_per_ms;
+        if (duration != 0 and before >= duration) return false;
+        slots.connect(.{ .ms = before, .seconds = try clock.seconds() });
+        const udp = &self.udp;
+        var fds: [streams + 3]net.Poll = undefined;
+        slots.interests(fds[0..streams]);
+        fds[streams] = net.reader(&self.sync);
+        fds[streams + 1] = net.reader(&self.rpc_server);
+        fds[streams + 2] = udp.interest();
+        const limit = if (duration == 0) max_wait_ms else @min(max_wait_ms, duration - before);
+        const timeout = udp.wait_ms(self.timer.read() / std.time.ns_per_us, limit);
+        const count = try p.poll(&fds, @intCast(timeout));
+        assert(count <= fds.len);
+        if (quitting.load(.monotonic)) return false;
+        const us = self.timer.read() / std.time.ns_per_us;
+        const now = us / std.time.us_per_ms;
+        assert(now >= before);
+        if (duration != 0 and now >= duration) return false;
+        const when = @import("driver.zig").Clock{ .ms = now, .seconds = try clock.seconds() };
+        try udp.advance(self.owner.host, us, fds[streams + 2].revents);
+        try slots.advance(fds[0..streams], when, &self.auth, udp.info());
+        // Accept last so that a newly occupied slot cannot see a stale poll result.
+        for (fds[streams..][0..2], 0..) |listener, i| {
+            if (listener.revents & (net.fatal | net.hup) != 0) return error.ListenerFailed;
+            if (listener.revents & net.input == 0) continue;
+            const source = if (i == 0) &self.sync else &self.rpc_server;
+            if (try net.accept(source)) |remote| try slots.accept(remote, when, i != 0);
+        }
+        if (self.owner.host.stopped) return error.RecoveryRequired;
+        return true;
+    }
+
+    fn run(self: *Loop, host: *node.Production, dir: std.fs.Dir, config: Config) !void {
+        try self.owner.init(host, &self.state, std.crypto.random.int(u64));
+        self.sync = try net.listen(config.peer_port);
+        defer self.sync.deinit();
+        self.rpc_server = try net.listen(config.rpc_port);
+        defer self.rpc_server.deinit();
+        const udp = &self.udp;
+        try udp.init(host, config.peer_port);
+        defer udp.close();
+        const port = self.sync.listen_address.getPort();
+        const api = self.rpc_server.listen_address.getPort();
+        try config.validate(port, api);
+        const slots = &self.slots;
+        slots.init(&self.owner, port, config.upstream);
+        defer slots.close();
+        var cookie_path: [64]u8 = undefined;
+        defer self.auth.clear();
+        const name = try cookie_file(dir, &self.auth, &cookie_path);
+        defer dir.deleteFile(name) catch |err| {
+            std.debug.print("Unable to remove cookie {s} ({s})\n", .{ name, @errorName(err) });
+        };
+        var line: [256]u8 = undefined;
+        self.timer = try std.time.Timer.start();
+        try std.fs.File.stdout().writeAll(try std.fmt.bufPrint(
+            &line,
+            "daemon 127.0.0.1 p2p {d} rpc {d} cookie {s} quic {d} {s}\n",
+            .{ port, api, name, udp.port, &udp.node_id },
+        ));
+        assert(port != api);
+        while (!quitting.load(.monotonic)) {
+            if (!try self.advance(config.duration_ms)) break;
+        }
+        assert(!host.stopped);
+        try std.fs.File.stdout().writeAll(try std.fmt.bufPrint(
+            &line,
+            "shutdown changes {d} channel_errors {d} mempool {d}\n",
+            .{ self.owner.changes, slots.errors, self.owner.pending.pool.count },
+        ));
+    }
+};
+
+pub fn run(host: *node.Production, dir: std.fs.Dir, config: Config) !void {
+    assert(!host.stopped);
+    comptime assert(streams <= 32);
+    const allocator: Allocator = std.heap.page_allocator;
+    const loop = try allocator.create(Loop);
+    defer allocator.destroy(loop);
+    const action = p.Sigaction{
+        .handler = .{ .handler = stop },
+        .mask = p.sigemptyset(),
+        .flags = 0,
+    };
+    quitting.store(false, .monotonic);
+    var interrupt: p.Sigaction = undefined;
+    var term: p.Sigaction = undefined;
+    p.sigaction(p.SIG.INT, &action, &interrupt);
+    defer p.sigaction(p.SIG.INT, &interrupt, null);
+    p.sigaction(p.SIG.TERM, &action, &term);
+    defer p.sigaction(p.SIG.TERM, &term, null);
+    try loop.run(host, dir, config);
+}
+
+test "listeners reject collisions before opening a file or socket" {
+    const config = Config{ .upstream = 402 };
+    try config.validate(0, 0);
+    try config.validate(400, 401);
+    try std.testing.expectError(error.SelfConnection, config.validate(400, 402));
+    try std.testing.expectError(error.SelfConnection, config.validate(402, 0));
+    try std.testing.expectError(error.ConflictingPorts, config.validate(403, 403));
+}

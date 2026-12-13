@@ -2,7 +2,11 @@ test {
     _ = @import("reference.zig");
     _ = @import("rpc_wire.zig");
     _ = @import("rpc.zig");
+    _ = @import("relay_driver.zig");
+    _ = @import("daemon.zig");
+    _ = @import("udp_hub.zig");
     _ = @import("quic_lab.zig");
+    _ = @import("state_digest.zig");
     _ = @import("tx_lookup.zig");
     _ = @import("modern_regtest.zig");
     _ = @import("v7_bridge.zig");

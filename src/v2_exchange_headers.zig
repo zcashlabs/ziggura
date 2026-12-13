@@ -69,6 +69,7 @@ pub const HeadersPageEvent = struct {
     first_height: u32,
     last_height: u32,
     count: u32,
+    payload_len: u32,
     last_hash: [32]u8,
     reaches_initial_target: bool,
     page: v2.header_sync.HeadersPage,
@@ -115,6 +116,7 @@ const LiveSub = struct {
     window_headers: u32,
     stop_height: ?u32,
     cursor: v2.header_sync.Cursor,
+    external_tracking: bool = false,
 };
 
 const LivePub = struct {
@@ -204,6 +206,14 @@ pub const HeaderSyncState = struct {
         return free;
     }
 
+    /// Clears all entries from the bounded verified-header ring.
+    pub fn clear_tracked(self: *HeaderSyncState) void {
+        assert(self.tracked_len <= max_tracked_headers);
+        self.tracked_head = 0;
+        self.tracked_len = 0;
+        assert(self.tracked_len == 0);
+    }
+
     /// Removes verified headers at heights `<= height` once accepted into the durable catalog,
     /// resuming header credit grants when backpressure clears.
     pub fn prune_tracked_through(self: *HeaderSyncState, height: u32) void {
@@ -213,7 +223,9 @@ pub const HeaderSyncState = struct {
             self.tracked_head = (self.tracked_head + 1) % max_tracked_headers;
             self.tracked_len -= 1;
         }
-        if (self.sub) |*live| self.maybe_queue_grant(live);
+        if (self.sub) |*live| {
+            if (!live.external_tracking) self.maybe_queue_grant(live);
+        }
         assert(self.tracked_len <= max_tracked_headers);
     }
 
@@ -376,6 +388,131 @@ pub const HeaderSyncState = struct {
             .count = @intCast(slice.len),
             .reached = reached,
         };
+    }
+
+    /// Opens an externally-driven Stream 5 v9 subscription (e.g. `chain_locator.Planner`)
+    /// bypassing the 64-slot ring so reorg probes can span >64 headers cleanly.
+    pub fn open_custom_subscription(
+        self: *HeaderSyncState,
+        sub_id: u64,
+        target_hash: [32]u8,
+        target_height: u32,
+        acknowledged: v2.header_sync.Cursor,
+        locators: []const [32]u8,
+        locator_heights: []const u32,
+        credit_headers: u32,
+        credit_bytes: u32,
+    ) Error!void {
+        const peer = self.peer_status orelse return error.MissingPeerStatus;
+        if (self.sub != null or self.pending_sub_tx != null) return error.DuplicateSubscription;
+        if (locators.len == 0 or locators.len > src.max_v9_locators or
+            locators.len != locator_heights.len)
+        {
+            return error.CountOutOfRange;
+        }
+        var locs: [src.max_v9_locators][32]u8 = undefined;
+        var heights = [_]u32{0} ** src.max_v9_locators;
+        for (locators, locator_heights, 0..) |h, lh, i| {
+            locs[i] = h;
+            heights[i] = lh;
+        }
+        self.sub = LiveSub{
+            .id = sub_id,
+            .next_seq = 1,
+            .target_hash = target_hash,
+            .target_height = target_height,
+            .caps_headers = peer.max_headers_per_response,
+            .caps_bytes = peer.max_message_bytes,
+            .locators = locs,
+            .locator_heights = heights,
+            .locator_count = @intCast(locators.len),
+            .matched_locator_index = null,
+            .schema = .none,
+            .reached_target = false,
+            .close_sent = false,
+            .pages_received = 0,
+            .credit_headers = credit_headers,
+            .credit_bytes = credit_bytes,
+            .window_headers = credit_headers,
+            .stop_height = null,
+            .cursor = acknowledged,
+            .external_tracking = true,
+        };
+        self.pending_sub_tx = PendingSubscribe{
+            .operation = .open,
+            .subscription_id = sub_id,
+            .update_sequence = 0,
+            .target_hash = target_hash,
+            .acknowledged = acknowledged,
+            .locators = locs,
+            .locator_count = @intCast(locators.len),
+            .added_credit_headers = credit_headers,
+            .added_credit_bytes = credit_bytes,
+            .schema = .none,
+        };
+        assert(self.sub != null and self.sub.?.external_tracking);
+        assert(self.pending_sub_tx != null);
+    }
+
+    /// Queues an externally-driven `SubscribeHeaders(Grant)` frame for an active custom sub.
+    pub fn queue_custom_grant(
+        self: *HeaderSyncState,
+        sub_id: u64,
+        seq: u32,
+        target_hash: [32]u8,
+        acknowledged: v2.header_sync.Cursor,
+        add_headers: u32,
+        add_bytes: u32,
+    ) Error!void {
+        const live = &(self.sub orelse return error.NoLiveSubscription);
+        if (!live.external_tracking or live.id != sub_id) return error.NoLiveSubscription;
+        if (self.pending_sub_tx != null or live.close_sent) return error.InvalidSequence;
+        live.credit_headers += add_headers;
+        live.credit_bytes += add_bytes;
+        live.next_seq = seq + 1;
+        self.pending_sub_tx = PendingSubscribe{
+            .operation = .grant,
+            .subscription_id = sub_id,
+            .update_sequence = seq,
+            .target_hash = target_hash,
+            .acknowledged = acknowledged,
+            .locators = undefined,
+            .locator_count = 0,
+            .added_credit_headers = add_headers,
+            .added_credit_bytes = add_bytes,
+            .schema = .none,
+        };
+        assert(live.credit_headers <= v2.header_sync.max_push_credit_headers);
+        assert(self.pending_sub_tx != null);
+    }
+
+    /// Queues an externally-driven `SubscribeHeaders(Close)` frame for an active custom sub.
+    pub fn queue_custom_close(
+        self: *HeaderSyncState,
+        sub_id: u64,
+        seq: u32,
+        target_hash: [32]u8,
+        acknowledged: v2.header_sync.Cursor,
+    ) Error!void {
+        const live = &(self.sub orelse return error.NoLiveSubscription);
+        if (!live.external_tracking or live.id != sub_id) return error.NoLiveSubscription;
+        if (self.pending_sub_tx != null or live.close_sent) return error.InvalidSequence;
+        live.close_sent = true;
+        live.next_seq = seq + 1;
+        self.pending_sub_tx = PendingSubscribe{
+            .operation = .close,
+            .subscription_id = sub_id,
+            .update_sequence = seq,
+            .target_hash = target_hash,
+            .acknowledged = acknowledged,
+            .locators = undefined,
+            .locator_count = 0,
+            .added_credit_headers = 0,
+            .added_credit_bytes = 0,
+            .schema = .none,
+        };
+        assert(live.close_sent);
+        assert(self.pending_sub_tx != null);
     }
 
     /// Queues a `SubscribeHeaders(Close)` for the currently active outbound subscription.
@@ -696,6 +833,36 @@ pub const HeaderSyncState = struct {
         return encoded;
     }
 
+    fn handle_external_headers(
+        live: *LiveSub,
+        page: v2.header_sync.HeadersPage,
+        payload_len: u32,
+    ) HeadersPageEvent {
+        assert(live.external_tracking);
+        const last_height = page.common_ancestor_height + page.count;
+        const last_hash = codec_chain.sha256d(page.header_at(page.count - 1));
+        live.credit_headers -= page.count;
+        live.credit_bytes -= payload_len;
+        live.pages_received += 1;
+        live.cursor = .{
+            .height = last_height,
+            .hash = last_hash,
+            .headers = live.cursor.headers + page.count,
+            .bytes = live.cursor.bytes + payload_len,
+        };
+        assert(live.cursor.height == last_height);
+        return HeadersPageEvent{
+            .subscription_id = page.subscription_id,
+            .first_height = page.common_ancestor_height + 1,
+            .last_height = last_height,
+            .count = page.count,
+            .payload_len = payload_len,
+            .last_hash = last_hash,
+            .reaches_initial_target = page.reaches_initial_target,
+            .page = page,
+        };
+    }
+
     fn handle_headers(
         self: *HeaderSyncState,
         page: v2.header_sync.HeadersPage,
@@ -715,6 +882,7 @@ pub const HeaderSyncState = struct {
             return error.CreditExhausted;
         }
         if (page.reaches_initial_target and live.reached_target) return error.InvalidMarker;
+        if (live.external_tracking) return handle_external_headers(live, page, payload_len);
 
         try self.verify_page_parent(live, &page);
         const last_hash = try self.verify_and_track_page(live, &page);
@@ -754,6 +922,7 @@ pub const HeaderSyncState = struct {
             .first_height = page.common_ancestor_height + 1,
             .last_height = last_height,
             .count = page.count,
+            .payload_len = payload_len,
             .last_hash = last_hash,
             .reaches_initial_target = page.reaches_initial_target,
             .page = page,

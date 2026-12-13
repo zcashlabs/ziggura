@@ -1,4 +1,5 @@
-//! Read-only Zcash JSON-RPC query adapter over a live `node.Production` or `node.Trial`.
+//! Read-only Zcash JSON-RPC query adapter over a live `node.Production`, `node.Trial`, or
+//! `modern_regtest.Profile.phase7_default()` (`head.modern == true`) host view.
 //!
 //! Pure single-owner view into live `host.catalog`, `host.head`, `host.index`, and a
 //! synchronized `tx_lookup.Index`. No OS calls, no dynamic allocator, no recursion. All
@@ -7,9 +8,9 @@
 //!
 //! Supported read-only methods:
 //! - `getblockcount`, `getbestblockhash`, `getblockhash`
-//! - `getblockheader`, `getblock` (verbosity 0 and 1; verbosity 2 fails closed)
+//! - `getblockheader`, `getblock` (verbosity 0, 1, and 2 across v1..v6 and NU8 v7 blocks)
 //! - `getblockchaininfo`, `getinfo`, `z_gettreestate`
-//! - `getrawtransaction` (confirmed transactions including genesis via `tx_lookup.Index`)
+//! - `getrawtransaction` (confirmed v1..v6 and v7 transactions incl. genesis via `tx_lookup.Index`)
 //!
 //! Server/mempool/mining methods (`getpeerinfo`, `getrawmempool`, `submitblock`, `generate`,
 //! `sendrawtransaction`) return `error.UnsupportedMethod` so the server layer handles them.
@@ -25,8 +26,8 @@
 //!   legacy RPC error codes (`-1`, `-5`, `-8`, `-20`, `-22`, `-32601`, `-32603`):
 //!   Bitcoin Core / `zcashd` (`src/rpc/blockchain.cpp`, `src/rpc/misc.cpp`, MIT License) and
 //!   Zebra / Zakura RPC specifications (MIT OR Apache-2.0).
-//! - Network upgrade schedules and branch IDs: Zcash ZIPs 200..259 (MIT License),
-//!   comptime-verified against local `src/rules.zig`.
+//! - Network upgrade schedules and branch IDs: Zcash ZIPs 200..280 (MIT License),
+//!   comptime-verified against local `src/rules.zig` and `src/modern_regtest.zig`.
 //! - Relay fee and P2P protocol version constants: local `src/policy.zig` and `src/peer.zig`.
 
 const std = @import("std");
@@ -35,20 +36,23 @@ const c = @import("codec.zig");
 const tx = @import("transaction.zig");
 const rules = @import("rules.zig");
 const block = @import("block.zig");
+const headers = @import("headers.zig");
 const pow = @import("pow.zig");
 const difficulty = @import("difficulty.zig");
 const catalog = @import("catalog.zig");
 const idx = @import("index.zig");
-const ledger = @import("ledger.zig");
+const pools = @import("pools.zig");
 const peer = @import("peer.zig");
-const policy = @import("policy.zig");
 const sapling = @import("sapling_tree.zig");
 const sprout = @import("sprout.zig");
+const block_tx = @import("v7_block_tx.zig");
 const tx_lookup = @import("tx_lookup.zig");
 const rpc = @import("rpc_wire.zig");
 pub const trees = @import("rpc_query_trees.zig");
+pub const v7_profile = @import("rpc_query_v7.zig");
+pub const v7_encode = @import("rpc_query_v7_encode.zig");
 
-pub const max_value_pools: u32 = 6;
+pub const max_value_pools: u32 = 7;
 pub const max_upgrades: u32 = 12;
 
 /// Software version matching `src/main.zig` (`0.1.0`) in Zcash numeric client-version format.
@@ -127,6 +131,7 @@ comptime {
 pub const Error = error{
     UnsupportedMethod,
     NodeStopped,
+    InvalidProfile,
     IndexOutOfSync,
     HeightOutOfRange,
     BlockNotFound,
@@ -145,6 +150,7 @@ pub const Error = error{
 pub const Workspace = struct {
     parsed_block: block.Parsed = undefined,
     decoded_tx: tx.Tx = undefined,
+    decoded_block_tx: block_tx.BlockTx = undefined,
     value_pools: [max_value_pools]rpc.ValuePool = undefined,
     upgrades: [max_upgrades]rpc.UpgradeInfo = undefined,
     sprout_state: [sprout.tree.legacy_max_bytes]u8 = @splat(0),
@@ -155,6 +161,7 @@ pub const Workspace = struct {
     pub fn init(self: *Workspace) void {
         self.parsed_block = undefined;
         self.decoded_tx = undefined;
+        self.decoded_block_tx = undefined;
         self.value_pools = undefined;
         self.upgrades = undefined;
         @memset(&self.sprout_state, 0);
@@ -168,10 +175,26 @@ pub const Workspace = struct {
 
 const HostView = struct {
     network: rules.Network,
+    modern: bool,
     catalog: *const catalog.Catalog,
-    head: *const ledger.State,
+    chain: *const headers.Chain,
+    notes: *const pools.Trees,
+    sprout_tree: *const sprout.Tree,
+    balances: [6]i64,
+    fdldf_balance: ?i64,
     index: *const idx.Index,
     size_on_disk: u64,
+
+    fn tree_snapshot(self: *const HostView) trees.TreeSnapshot {
+        assert(self.catalog.height == self.chain.height);
+        assert(!self.modern or self.network == .regtest);
+        return .{
+            .chain_height = self.chain.height,
+            .notes = self.notes,
+            .sprout_tree = self.sprout_tree,
+            .modern = self.modern,
+        };
+    }
 };
 
 /// Maps a query `Error` to a Zcash / JSON-RPC 2.0 `RpcError` suitable for `rpc_wire.encode_error`.
@@ -186,6 +209,10 @@ pub fn to_rpc_error(err: Error) rpc.RpcError {
         error.NodeStopped => rpc.RpcError.from_code(
             .internal_error,
             "Node is stopped and requires recovery",
+        ),
+        error.InvalidProfile => rpc.RpcError.from_code(
+            .internal_error,
+            "Invalid network profile configuration",
         ),
         error.IndexOutOfSync => rpc.RpcError.from_code(
             .database,
@@ -314,21 +341,31 @@ fn extract_view(host: anytype) Error!HostView {
         if (host.log.is_poisoned()) return error.NodeStopped;
     }
     if (host.index.state == .preparing) return error.NodeStopped;
+    const modern = v7_profile.is_modern_head(&host.head);
+    if (modern and host.network != .regtest) return error.InvalidProfile;
     const size_on_disk: u64 = if (@hasField(Child, "log"))
         host.log.committed_tail()
     else
         host.catalog.used;
+    const bal_len = @typeInfo(@TypeOf(host.head.balances)).array.len;
+    comptime assert(bal_len >= 6);
+    const fdldf: ?i64 = if (bal_len >= 7) host.head.balances[6] else null;
     const view: HostView = .{
         .network = host.network,
+        .modern = modern,
         .catalog = &host.catalog,
-        .head = &host.head,
+        .chain = &host.head.chain,
+        .notes = &host.head.notes,
+        .sprout_tree = &host.head.sprout_tree,
+        .balances = host.head.balances[0..6].*,
+        .fdldf_balance = fdldf,
         .index = &host.index,
         .size_on_disk = size_on_disk,
     };
     assert(view.network == view.catalog.network);
-    assert(view.network == view.head.chain.network);
-    assert(view.catalog.height == view.head.chain.height);
-    assert(std.mem.eql(u8, &view.catalog.tip(), &view.head.chain.tip));
+    assert(view.network == view.chain.network);
+    assert(view.catalog.height == view.chain.height);
+    assert(std.mem.eql(u8, &view.catalog.tip(), &view.chain.tip));
     assert(std.mem.eql(u8, &view.catalog.tip(), &view.index.stamp.tip));
     return view;
 }
@@ -339,8 +376,8 @@ fn dispatch(
     lookup: *const tx_lookup.Index,
     call: *const rpc.Call,
 ) Error!rpc.Reply {
-    assert(view.catalog.height == view.head.chain.height);
-    assert(view.head.chain.count >= 1);
+    assert(view.catalog.height == view.chain.height);
+    assert(view.chain.count >= 1);
     return switch (call.*) {
         .getblockcount => .{ .block_count = view.catalog.height },
         .getbestblockhash => .{ .best_block_hash = view.catalog.tip() },
@@ -411,9 +448,10 @@ fn handle_getblockheader(view: *const HostView, p: rpc.GetBlockHeaderParams) Err
     }
     const hdr = try parse_catalog_header(view.catalog, height);
     const diff = try bits_to_difficulty(view.network, hdr.bits);
-    const sapling_root = trees.header_sapling_root(
+    const snap = view.tree_snapshot();
+    const sapling_root = trees.header_sapling_root_snapshot(
         view.catalog,
-        view.head,
+        &snap,
         &hdr,
         height,
     ) catch |err| return map_tree_error(err);
@@ -442,7 +480,7 @@ fn handle_getblock(
     view: *const HostView,
     p: rpc.GetBlockParams,
 ) Error!rpc.Reply {
-    if (p.verbosity > 1) return error.UnsupportedVerbosity;
+    if (p.verbosity > 2) return error.UnsupportedVerbosity;
     const height = try resolve_block_ref(view.catalog, p.target);
     const raw = view.catalog.at(height) catch return error.CorruptBlock;
     if (p.verbosity == 0) {
@@ -453,10 +491,13 @@ fn handle_getblock(
     if (!std.mem.eql(u8, &work.parsed_block.header.hash, &view.catalog.entries[height].hash)) {
         return error.CorruptBlock;
     }
+    const active = v7_profile.active_epoch(view.network, view.modern, height);
+    try check_block_txs(&work.parsed_block, active);
     const diff = try bits_to_difficulty(view.network, work.parsed_block.header.bits);
-    const meta = trees.block_tree_meta(
+    const snap = view.tree_snapshot();
+    const meta = trees.block_tree_meta_snapshot(
         view.catalog,
-        view.head,
+        &snap,
         &work.parsed_block.header,
         height,
     ) catch |err| return map_tree_error(err);
@@ -478,20 +519,35 @@ fn handle_getblock(
                 .final_orchard_root = meta.final_orchard_root,
                 .trees = meta.trees,
                 .next_block_hash = next_hash,
+                .verbose_txs = p.verbosity == 2,
             },
         },
     };
 }
 
+fn check_block_txs(parsed: *const block.Parsed, active: rules.Epoch) Error!void {
+    assert(parsed.count >= 1);
+    var r = c.Reader.init(parsed.transactions) catch return error.CorruptBlock;
+    for (0..parsed.count) |_| {
+        _ = block_tx.BlockTx.read_for_epoch(&r, active) catch |err| {
+            return if (err == error.Version)
+                error.UnsupportedTransactionVersion
+            else
+                error.CorruptTransaction;
+        };
+    }
+    if (r.left() != 0) return error.CorruptBlock;
+    assert(r.left() == 0);
+}
+
 fn handle_getblockchaininfo(work: *Workspace, view: *const HostView) Error!rpc.Reply {
     const tip_height = view.catalog.height;
-    const active = rules.epoch(view.network, tip_height);
-    const next_height = std.math.add(u32, tip_height, 1) catch return error.HeightOutOfRange;
-    const next_epoch = rules.epoch(view.network, next_height);
-    const diff = try bits_to_difficulty(view.network, view.head.chain.samples[0].bits);
-    const supply = try populate_value_pools(work, &view.head.balances, active);
-    const upgrades = populate_upgrades(work, view.network, tip_height);
-    const work_u64: u64 = @intCast(@min(view.head.chain.work, std.math.maxInt(u64)));
+    const active = v7_profile.active_epoch(view.network, view.modern, tip_height);
+    const next_epoch = try v7_profile.next_epoch(view.network, view.modern, tip_height);
+    const diff = try bits_to_difficulty(view.network, view.chain.samples[0].bits);
+    const supply = try populate_value_pools(work, &view.balances, view.fdldf_balance, active);
+    const upgrades = populate_upgrades(work, view.network, view.modern, tip_height);
+    const work_u64: u64 = @intCast(@min(view.chain.work, std.math.maxInt(u64)));
     // Only regtest is self-contained without an external wall clock or peer view.
     const progress: f64 = if (view.network == .regtest) 1.0 else 0.0;
     assert(upgrades.len <= max_upgrades);
@@ -508,7 +564,7 @@ fn handle_getblockchaininfo(work: *Workspace, view: *const HostView) Error!rpc.R
             .pruned = false,
             .prune_height = null,
             .size_on_disk = view.size_on_disk,
-            .commitments = view.head.sprout_tree.size(),
+            .commitments = view.sprout_tree.size(),
             .estimated_height = tip_height,
             .chain_supply = .{
                 .id = "",
@@ -533,10 +589,15 @@ const PoolSummary = struct {
 fn populate_value_pools(
     work: *Workspace,
     balances: *const [6]i64,
+    fdldf_balance: ?i64,
     active: rules.Epoch,
 ) Error!PoolSummary {
     var total: i128 = 0;
     for (balances.*) |val| {
+        if (val < 0 or val > c.max_money) return error.SupplyOverflow;
+        total += val;
+    }
+    if (fdldf_balance) |val| {
         if (val < 0 or val > c.max_money) return error.SupplyOverflow;
         total += val;
     }
@@ -553,23 +614,38 @@ fn populate_value_pools(
     work.value_pools[4] = .{ .id = "lockbox", .chain_value_zat = balances[5], .monitored = true };
     var count: u32 = 5;
     if (active.at_least(.nu6_3) or balances[4] > 0) {
-        work.value_pools[5] = .{
+        work.value_pools[count] = .{
             .id = "ironwood",
             .chain_value_zat = balances[4],
             .monitored = true,
         };
-        count = 6;
+        count += 1;
     }
-    assert(count == 5 or count == 6);
-    assert(total <= c.max_money);
+    if (fdldf_balance) |val| {
+        if (active.at_least(.nu8) or val > 0) {
+            work.value_pools[count] = .{
+                .id = "fdldf",
+                .chain_value_zat = val,
+                .monitored = true,
+            };
+            count += 1;
+        }
+    }
+    assert(count >= 5);
+    assert(count <= max_value_pools);
     return .{ .total = @intCast(total), .pools = work.value_pools[0..count] };
 }
 
 fn populate_upgrades(
     work: *Workspace,
     network: rules.Network,
+    modern: bool,
     tip_height: u32,
 ) []const rpc.UpgradeInfo {
+    if (modern) {
+        assert(network == .regtest);
+        return v7_profile.populate_modern_upgrades(&work.upgrades, tip_height);
+    }
     const specs: []const UpgradeSpec = switch (network) {
         .mainnet => &mainnet_upgrades,
         .testnet => &testnet_upgrades,
@@ -605,10 +681,10 @@ fn chain_name(network: rules.Network) []const u8 {
 
 fn handle_getinfo(view: *const HostView) Error!rpc.Reply {
     const tip_height = view.catalog.height;
-    const diff = try bits_to_difficulty(view.network, view.head.chain.samples[0].bits);
+    const diff = try bits_to_difficulty(view.network, view.chain.samples[0].bits);
     const next_height = tip_height +| 1;
-    const pol = policy.policy_for(view.network, next_height);
-    assert(pol.min_relay_fee_per_kb <= @as(u64, @intCast(c.max_money)));
+    const relay_fee = v7_profile.relay_fee_per_kb(view.network, view.modern, next_height);
+    assert(relay_fee <= @as(u64, @intCast(c.max_money)));
     assert(protocol_version >= 170_002);
     return .{
         .node_info = .{
@@ -622,7 +698,7 @@ fn handle_getinfo(view: *const HostView) Error!rpc.Reply {
             .difficulty = diff,
             .testnet = view.network != .mainnet,
             .pay_tx_fee_zat = 0,
-            .relay_fee_zat = @intCast(pol.min_relay_fee_per_kb),
+            .relay_fee_zat = @intCast(relay_fee),
             .errors = "",
             .errors_timestamp = 0,
         },
@@ -642,8 +718,14 @@ fn handle_z_gettreestate(
         .orchard = &work.orchard_state,
         .ironwood = &work.ironwood_state,
     };
-    const state = trees.build_tree_state(view.catalog, view.head, &hdr, height, &bufs) catch |err|
-        return map_tree_error(err);
+    const snap = view.tree_snapshot();
+    const state = trees.build_tree_state_snapshot(
+        view.catalog,
+        &snap,
+        &hdr,
+        height,
+        &bufs,
+    ) catch |err| return map_tree_error(err);
     assert(state.height == height);
     assert(std.mem.eql(u8, &state.hash, &hdr.hash));
     return .{ .tree_state = state };
@@ -665,21 +747,46 @@ fn handle_getrawtransaction(
     if (!p.verbose) {
         return .{ .raw_transaction = .{ .raw = found.bytes } };
     }
-    const decoded = tx.Tx.decode(found.bytes) catch return error.CorruptTransaction;
-    if (decoded.version < 1 or decoded.version > 6) return error.UnsupportedTransactionVersion;
-    work.decoded_tx = decoded;
+    const active = v7_profile.active_epoch(view.network, view.modern, found.location.height);
+    var r = c.Reader.init(found.bytes) catch return error.CorruptTransaction;
+    const decoded = block_tx.BlockTx.read_for_epoch(&r, active) catch |err| {
+        return if (err == error.Version)
+            error.UnsupportedTransactionVersion
+        else
+            error.CorruptTransaction;
+    };
+    if (r.left() != 0) return error.CorruptTransaction;
     const hdr = try parse_catalog_header(view.catalog, found.location.height);
     const confirmations: i64 = @as(i64, view.catalog.height - found.location.height) + 1;
     assert(confirmations >= 1);
-    return .{
-        .raw_transaction = .{
-            .verbose = .{
-                .decoded = &work.decoded_tx,
-                .block_hash = hdr.hash,
-                .confirmations = confirmations,
-                .time = hdr.time,
-                .block_time = hdr.time,
-            },
+    return switch (decoded) {
+        .legacy => |l| blk: {
+            work.decoded_tx = l;
+            break :blk .{
+                .raw_transaction = .{
+                    .verbose = .{
+                        .decoded = &work.decoded_tx,
+                        .block_hash = hdr.hash,
+                        .confirmations = confirmations,
+                        .time = hdr.time,
+                        .block_time = hdr.time,
+                    },
+                },
+            };
+        },
+        .v7 => |v| blk: {
+            work.decoded_block_tx = .{ .v7 = v };
+            break :blk .{
+                .raw_transaction = .{
+                    .verbose_block_tx = .{
+                        .decoded = &work.decoded_block_tx,
+                        .block_hash = hdr.hash,
+                        .confirmations = confirmations,
+                        .time = hdr.time,
+                        .block_time = hdr.time,
+                    },
+                },
+            };
         },
     };
 }
@@ -895,7 +1002,7 @@ test "read-only RPC suite on live Regtest node.Trial with known and mined blocks
     try testing.expectEqualSlices(u8, &host.head.notes.roots[0], &hdr_tip.final_sapling_root);
     try testing.expect(hdr_tip.next_block_hash == null);
 
-    // 4. getblock (verbosity 0 and 1 by height, negative height, and hash)
+    // 4. getblock (verbosity 0, 1, and 2 by height, negative height, and hash)
     const blk0 = try query(&work, &host, &lookup, &.{
         .getblock = .{ .target = .{ .height = 4 }, .verbosity = 0 },
     });
@@ -911,7 +1018,16 @@ test "read-only RPC suite on live Regtest node.Trial with known and mined blocks
     try testing.expectEqual(@as(u32, @intCast(mined.len)), pb.raw_size);
     try testing.expectEqualSlices(u8, &host.head.notes.roots[0], &pb.final_sapling_root.?);
     try testing.expect(pb.final_orchard_root == null);
+    try testing.expect(!pb.verbose_txs);
     _ = try expect_reply_encodes_valid_json(blk1, &json_buf);
+
+    const blk2 = try query(&work, &host, &lookup, &.{
+        .getblock = .{ .target = .{ .hash = host.catalog.tip() }, .verbosity = 2 },
+    });
+    try testing.expect(blk2.block.parsed_verbose.verbose_txs);
+    const blk2_json = try expect_reply_encodes_valid_json(blk2, &json_buf);
+    try testing.expect(std.mem.indexOf(u8, blk2_json, "\"coinbase\":") != null);
+    try testing.expect(std.mem.indexOf(u8, blk2_json, "\"vout\":[") != null);
 
     // 5. getblockchaininfo
     const info_rep = try query(&work, &host, &lookup, &.{ .getblockchaininfo = {} });
@@ -1154,7 +1270,7 @@ test "negative errors, stale index, rollback, stopped node, and RpcError mapping
     try testing.expectError(
         error.UnsupportedVerbosity,
         query(&work, &host, &lookup, &.{
-            .getblock = .{ .target = .{ .height = 0 }, .verbosity = 2 },
+            .getblock = .{ .target = .{ .height = 0 }, .verbosity = 3 },
         }),
     );
     try testing.expectError(error.InvalidDifficulty, bits_to_difficulty(.mainnet, 0));
@@ -1162,7 +1278,7 @@ test "negative errors, stale index, rollback, stopped node, and RpcError mapping
     const bad_balances = [6]i64{ c.max_money, 1, 0, 0, 0, 0 };
     try testing.expectError(
         error.SupplyOverflow,
-        populate_value_pools(&work, &bad_balances, .canopy),
+        populate_value_pools(&work, &bad_balances, null, .canopy),
     );
 
     // Poisoned / stopped node fails closed with NodeStopped.
@@ -1211,10 +1327,10 @@ test "real NU6.3/NU7 Mainnet blocks and v4/v5/v6 transactions from fixtures/nu7.
     var checked_versions: [7]u32 = @splat(0);
 
     // Check upgrade status transition across NU6.3 -> NU7 activation (3_543_404 -> 3_543_405).
-    const pre_nu7 = populate_upgrades(&work, .mainnet, reference.activation - 1);
+    const pre_nu7 = populate_upgrades(&work, .mainnet, false, reference.activation - 1);
     try testing.expectEqual(rpc.UpgradeStatus.active, pre_nu7[9].status);
     try testing.expectEqual(rpc.UpgradeStatus.pending, pre_nu7[10].status);
-    const at_nu7 = populate_upgrades(&work, .mainnet, reference.activation);
+    const at_nu7 = populate_upgrades(&work, .mainnet, false, reference.activation);
     try testing.expectEqual(rpc.UpgradeStatus.active, at_nu7[10].status);
 
     for (0..reference.count) |_| {
@@ -1404,4 +1520,482 @@ test "end-to-end HTTP + JSON-RPC decode -> query -> encode pipeline on node.Tria
     const err_off = std.mem.indexOf(u8, http_err, "\r\n\r\n").? + 4;
     try testing.expect(std.mem.indexOf(u8, http_err[err_off..], "-32601") != null);
     try testing.expect(std.mem.indexOf(u8, http_err[err_off..], "\"id\":42") != null);
+}
+
+const v7 = @import("v7.zig");
+const merkle = @import("merkle.zig");
+
+const MockModernHead = struct {
+    chain: headers.Chain,
+    notes: pools.Trees,
+    sprout_tree: sprout.Tree,
+    balances: [7]i64 = @splat(0),
+    modern: bool = true,
+};
+
+const MockModernHost = struct {
+    network: rules.Network = .regtest,
+    catalog: catalog.Catalog,
+    head: MockModernHead,
+    index: idx.Index,
+    stopped: bool = false,
+};
+
+const MockIdxMem = idx.Memory(.{
+    .cells = 64,
+    .changes = 16,
+    .scripts = 512,
+    .added_scripts = 256,
+});
+
+fn test_init_modern_host(
+    entries: []catalog.Entry,
+    bodies: []u8,
+    imem: *MockIdxMem,
+) !MockModernHost {
+    const cat = try catalog.Catalog.init(.regtest, entries, bodies);
+    const chain = try headers.Chain.init(.regtest);
+    const index = imem.init(cat.tip());
+    assert(cat.height == 0);
+    assert(std.mem.eql(u8, &cat.tip(), &chain.tip));
+    return .{
+        .network = .regtest,
+        .catalog = cat,
+        .head = .{
+            .chain = chain,
+            .notes = pools.Trees.init(),
+            .sprout_tree = sprout.Tree.init(),
+            .balances = .{ 1_000, 0, 0, 0, 500, 100, 50 },
+            .modern = true,
+        },
+        .index = index,
+        .stopped = false,
+    };
+}
+
+fn test_append_modern_block(host: *MockModernHost, raw: []const u8) !void {
+    const parsed = try block.Parsed.parse(raw, .regtest);
+    host.catalog.publish(&parsed, raw);
+    const work = try headers.check_pow(.regtest, &parsed.header);
+    try host.head.chain.extend_recording(&parsed.header, work);
+    host.index.stamp.tip = parsed.header.hash;
+    var r = try c.Reader.init(parsed.transactions);
+    for (0..parsed.count) |_| {
+        const btx = try block_tx.BlockTx.read(&r);
+        const st = btx.standard_tx();
+        const stride: u32 = if (st.version >= 5) 756 else 948;
+        for (0..st.sapling.output_count) |n| {
+            try host.head.notes.s.append(st.sapling.outputs[n * stride ..][32..64].*);
+        }
+        for (0..st.orchard.count) |n| {
+            try host.head.notes.o.append(st.orchard.items[n * 820 ..][96..128].*);
+        }
+        for (0..st.ironwood.count) |n| {
+            try host.head.notes.i.append(st.ironwood.items[n * 820 ..][96..128].*);
+        }
+    }
+    assert(r.left() == 0);
+    host.head.notes.roots[0] = host.head.notes.s.root();
+    host.head.notes.roots[1] = host.head.notes.o.root();
+    host.head.notes.roots[2] = host.head.notes.i.root();
+    assert(host.catalog.height == host.head.chain.height);
+}
+
+fn test_build_nu8_regtest_block(
+    out: []u8,
+    parent: c.Hash,
+    time: u32,
+    tx_slices: []const []const u8,
+) ![]const u8 {
+    assert(tx_slices.len >= 1);
+    var effects: merkle.Tree = .{ .kind = .transactions };
+    var auth_tree: merkle.Tree = .{ .kind = .authorizations };
+    for (tx_slices) |raw| {
+        var r = try c.Reader.init(raw);
+        const btx = try block_tx.BlockTx.read(&r);
+        assert(r.left() == 0);
+        const ids = btx.ids();
+        try effects.push(ids.txid);
+        try auth_tree.push(ids.auth);
+    }
+    const mroot = effects.root();
+    const aroot = auth_tree.root();
+    const commit = c.digest("ZcashBlockCommit", .{ &c.zero, &aroot, &c.zero });
+
+    var w: c.Writer = .{ .bytes = out };
+    try w.int(i32, 4);
+    try w.put(&parent);
+    try w.put(&mroot);
+    try w.put(&commit);
+    try w.int(u32, time);
+    try w.int(u32, difficulty.pow_limit_bits_regtest);
+    try w.put(&c.zero);
+    try w.compact(36);
+    try w.put(&@as([36]u8, @splat(0)));
+    try w.compact(tx_slices.len);
+    for (tx_slices) |raw| try w.put(raw);
+    return w.written();
+}
+
+fn test_build_pq_v7_tx(out: []u8) ![]const u8 {
+    var eff_buf: [256]u8 = undefined;
+    var ew: c.Writer = .{ .bytes = &eff_buf };
+    try ew.compact(0); // legacy inputs
+    try ew.compact(1); // 1 legacy output (value=60_000, OP_TRUE)
+    try ew.int(u64, 60_000);
+    try ew.compact(1);
+    try ew.int(u8, 0x51);
+    try ew.compact(1); // 1 PQ input
+    try ew.put(&@as(c.Hash, @splat(0x33)));
+    try ew.int(u32, 2);
+    try ew.int(u32, 0xffff_fffe);
+    try ew.compact(1); // 1 PQ output (value=30_000, format=0, scheme=1)
+    try ew.int(u64, 30_000);
+    try ew.int(u8, v7.pq_format_0);
+    try ew.int(u8, v7.pq_scheme_bonsai);
+    try ew.put(&@as(c.Hash, @splat(0x77)));
+    try ew.int(u32, 0); // lock_time
+
+    var auth_buf: [64]u8 = undefined;
+    var aw: c.Writer = .{ .bytes = &auth_buf };
+    try aw.compact(1); // sighash_info len = 1
+    try aw.int(u8, v7.sighash_variant_0);
+    try aw.compact(2); // pq input_script = [OP_1, OP_1]
+    try aw.put(&.{ 0x51, 0x51 });
+
+    var w: c.Writer = .{ .bytes = out };
+    try w.int(u32, v7.header_word);
+    try w.int(u32, v7.version_group_id);
+    try w.int(u32, v7.nu8_branch_id);
+    try w.int(u32, 0); // expiry
+    try w.compact(3); // deltas: transparent=+10_000, fee=-6_000, nsm=-4_000
+    try w.compact(v7.bundle_transparent);
+    try w.compact(0);
+    try w.int(i64, 10_000);
+    try w.compact(v7.bundle_fee);
+    try w.compact(0);
+    try w.int(i64, -6_000);
+    try w.compact(v7.bundle_nsm);
+    try w.compact(0);
+    try w.int(i64, -4_000);
+    try w.compact(1); // effects: transparent
+    try w.compact(v7.bundle_transparent);
+    try w.compact(0);
+    try w.compact(ew.written().len);
+    try w.put(ew.written());
+    try w.compact(1); // auths: transparent
+    try w.compact(v7.bundle_transparent);
+    try w.compact(0);
+    try w.compact(aw.written().len);
+    try w.put(aw.written());
+    assert(w.pos > v7.header_len);
+    assert(w.pos <= out.len);
+    return w.written();
+}
+
+test "modern regtest shielded Ironwood blocks report NU7 epochs, trees, and verbosity 0/1/2" {
+    var entries: [8]catalog.Entry = undefined;
+    const bodies = try testing.allocator.alloc(u8, 32 * 1024);
+    defer testing.allocator.free(bodies);
+    const tx_mem = try testing.allocator.create(TestTxMem);
+    defer testing.allocator.destroy(tx_mem);
+    var imem: MockIdxMem = undefined;
+
+    var host = try test_init_modern_host(&entries, bodies, &imem);
+    try test_append_modern_block(&host, @embedFile("testdata/modern-shielded-1.bin"));
+    try test_append_modern_block(&host, @embedFile("testdata/modern-shielded-2.bin"));
+    try testing.expect(host.head.notes.i.size() > 0);
+
+    var lookup = tx_mem.init(0x2026);
+    try lookup.rebuild_from_catalog(&host.catalog);
+    var work: Workspace = undefined;
+    work.init();
+    const json_buf = try testing.allocator.alloc(u8, 128 * 1024);
+    defer testing.allocator.free(json_buf);
+
+    // getblockchaininfo: modern regtest at height 2 -> NU7 active, NU8 pending at 25.
+    const bi_rep = try query(&work, &host, &lookup, &.{ .getblockchaininfo = {} });
+    const bi = bi_rep.blockchain_info;
+    try testing.expectEqualStrings("regtest", bi.chain);
+    try testing.expectEqual(@as(usize, 12), bi.upgrades.len);
+    try testing.expectEqual(rpc.UpgradeStatus.active, bi.upgrades[10].status);
+    try testing.expectEqual(rpc.UpgradeStatus.pending, bi.upgrades[11].status);
+    try testing.expectEqual(rules.Epoch.nu7.branch(), bi.consensus.chain_tip);
+    try testing.expectEqual(rules.Epoch.nu7.branch(), bi.consensus.next_block);
+    try testing.expectEqual(@as(usize, 7), bi.value_pools.len);
+    try testing.expectEqualStrings("ironwood", bi.value_pools[5].id);
+    _ = try expect_reply_encodes_valid_json(bi_rep, json_buf);
+
+    // z_gettreestate at tip (height 2) and historical height 1: non-empty Ironwood frontiers.
+    const ts2 = try query(&work, &host, &lookup, &.{
+        .z_gettreestate = .{ .target = .{ .height = 2 } },
+    });
+    try testing.expect(ts2.tree_state.ironwood != null);
+    try testing.expect(ts2.tree_state.ironwood.?.final_state.?.len > 3);
+    try testing.expectEqualSlices(
+        u8,
+        &host.head.notes.roots[2],
+        &ts2.tree_state.ironwood.?.final_root.?,
+    );
+    _ = try expect_reply_encodes_valid_json(ts2, json_buf);
+
+    const ts1 = try query(&work, &host, &lookup, &.{
+        .z_gettreestate = .{ .target = .{ .height = 1 } },
+    });
+    try testing.expect(ts1.tree_state.ironwood != null);
+    try testing.expect(ts1.tree_state.ironwood.?.final_state.?.len > 3);
+    try testing.expect(!std.mem.eql(
+        u8,
+        &ts1.tree_state.ironwood.?.final_root.?,
+        &ts2.tree_state.ironwood.?.final_root.?,
+    ));
+    _ = try expect_reply_encodes_valid_json(ts1, json_buf);
+
+    // getblock verbosity 0, 1, 2 & getrawtransaction verbose on v6 Ironwood shielded coinbase.
+    for ([_]u8{ 0, 1, 2 }) |v| {
+        const rep = try query(&work, &host, &lookup, &.{
+            .getblock = .{ .target = .{ .height = 1 }, .verbosity = v },
+        });
+        const out = try expect_reply_encodes_valid_json(rep, json_buf);
+        if (v == 2) try testing.expect(std.mem.indexOf(u8, out, "\"ironwood\":{") != null);
+    }
+    const cb1_txid = lookup.block_entry(1, 0).?.txid;
+    const rtx_v = try query(&work, &host, &lookup, &.{
+        .getrawtransaction = .{ .txid = cb1_txid, .verbose = true },
+    });
+    const rtx_json = try expect_reply_encodes_valid_json(rtx_v, json_buf);
+    try testing.expect(std.mem.indexOf(u8, rtx_json, "\"version\":6") != null);
+    try testing.expect(std.mem.indexOf(u8, rtx_json, "\"ironwood\":{") != null);
+
+    // Negative: modern = true on non-regtest fails closed with InvalidProfile.
+    host.network = .mainnet;
+    try testing.expectError(
+        error.InvalidProfile,
+        query(&work, &host, &lookup, &.{ .getblockcount = {} }),
+    );
+}
+
+test "modern regtest NU8 v7 blocks decode coinbase, legacy, PQ, and shielded TXs in all RPCs" {
+    var entries: [32]catalog.Entry = undefined;
+    const bodies = try testing.allocator.alloc(u8, 256 * 1024);
+    defer testing.allocator.free(bodies);
+    const tx_mem = try testing.allocator.create(TestTxMem);
+    defer testing.allocator.destroy(tx_mem);
+    var imem: MockIdxMem = undefined;
+
+    var host = try test_init_modern_host(&entries, bodies, &imem);
+    try test_append_modern_block(&host, @embedFile("testdata/modern-1.bin"));
+    try test_append_modern_block(&host, @embedFile("testdata/modern-2.bin"));
+
+    // Fill heights 3..24 with valid regtest v6 blocks to reach the NU7 -> NU8 edge at height 24.
+    var tmp_blk: [65536]u8 = undefined;
+    const cb1_parsed = try block.Parsed.parse(@embedFile("testdata/modern-1.bin"), .regtest);
+    for (3..25) |h| {
+        const b = try test_build_nu8_regtest_block(
+            &tmp_blk,
+            host.catalog.tip(),
+            1_296_700_000 + @as(u32, @intCast(h)) * 25,
+            &.{cb1_parsed.transactions},
+        );
+        try test_append_modern_block(&host, b);
+    }
+
+    var work: Workspace = undefined;
+    work.init();
+    var lookup = tx_mem.init(0x7007);
+    try lookup.rebuild_from_catalog(&host.catalog);
+    const json_buf = try testing.allocator.alloc(u8, 512 * 1024);
+    defer testing.allocator.free(json_buf);
+
+    // Height 24 edge: chaintip = NU7, nextblock = NU8, NU8 pending.
+    const bi24 = (try query(&work, &host, &lookup, &.{ .getblockchaininfo = {} })).blockchain_info;
+    try testing.expectEqual(rules.Epoch.nu7.branch(), bi24.consensus.chain_tip);
+    try testing.expectEqual(rules.Epoch.nu8.branch(), bi24.consensus.next_block);
+    try testing.expectEqual(rpc.UpgradeStatus.pending, bi24.upgrades[11].status);
+
+    // Height 25 (NU8): multi-tx v7 block with coinbase, Sapling+Orchard+Ironwood, legacy, and PQ.
+    var pq_tx_buf: [512]u8 = undefined;
+    const pq_tx = try test_build_pq_v7_tx(&pq_tx_buf);
+    const v7_cb = @embedFile("testdata/v7-vec-4.bin");
+    const v7_shielded = @embedFile("testdata/v7-vec-0.bin");
+    const v7_legacy = @embedFile("testdata/v7-vec-5.bin");
+    const b25 = try test_build_nu8_regtest_block(
+        &tmp_blk,
+        host.catalog.tip(),
+        1_296_721_002,
+        &.{ v7_cb, v7_shielded, v7_legacy, pq_tx },
+    );
+    try test_append_modern_block(&host, b25);
+    try lookup.append_from_catalog(&host.catalog, 25);
+
+    // Height 25 getblockchaininfo: NU8 active, 7 value pools incl. ironwood and fdldf.
+    const bi25_rep = try query(&work, &host, &lookup, &.{ .getblockchaininfo = {} });
+    const bi25 = bi25_rep.blockchain_info;
+    try testing.expectEqual(rules.Epoch.nu8.branch(), bi25.consensus.chain_tip);
+    try testing.expectEqual(rules.Epoch.nu8.branch(), bi25.consensus.next_block);
+    try testing.expectEqual(rpc.UpgradeStatus.active, bi25.upgrades[11].status);
+    try testing.expectEqual(@as(usize, 7), bi25.value_pools.len);
+    try testing.expectEqualStrings("fdldf", bi25.value_pools[6].id);
+    _ = try expect_reply_encodes_valid_json(bi25_rep, json_buf);
+
+    // Height 25 getblock verbosity 0, 1, 2 (streams all 4 v7 txs cleanly!).
+    const g0 = try query(&work, &host, &lookup, &.{
+        .getblock = .{ .target = .{ .height = 25 }, .verbosity = 0 },
+    });
+    try testing.expectEqualSlices(u8, b25, g0.block.raw);
+    const g1 = try query(&work, &host, &lookup, &.{
+        .getblock = .{ .target = .{ .height = 25 }, .verbosity = 1 },
+    });
+    const g1_json = try expect_reply_encodes_valid_json(g1, json_buf);
+    try testing.expect(std.mem.indexOf(u8, g1_json, "\"nTx\":4") != null);
+    const g2 = try query(&work, &host, &lookup, &.{
+        .getblock = .{ .target = .{ .height = 25 }, .verbosity = 2 },
+    });
+    const g2_json = try expect_reply_encodes_valid_json(g2, json_buf);
+    try testing.expect(std.mem.indexOf(u8, g2_json, "\"coinbase\":{") != null);
+    try testing.expect(std.mem.indexOf(u8, g2_json, "\"kind\":\"pq\"") != null);
+    try testing.expect(std.mem.indexOf(u8, g2_json, "\"pqCommitment\":") != null);
+    try testing.expect(std.mem.indexOf(u8, g2_json, "\"vShieldedSpend\":[") != null);
+    try testing.expect(std.mem.indexOf(u8, g2_json, "\"orchard\":{") != null);
+    try testing.expect(std.mem.indexOf(u8, g2_json, "\"ironwood\":{") != null);
+
+    // getrawtransaction (default & verbose) for all 4 v7 transactions in block 25.
+    for (0..4) |ti| {
+        const loc = lookup.block_entry(25, @intCast(ti)).?;
+        const raw_rep = try query(&work, &host, &lookup, &.{
+            .getrawtransaction = .{ .txid = loc.txid, .verbose = false },
+        });
+        try testing.expectEqual(@as(usize, loc.len), raw_rep.raw_transaction.raw.len);
+        const verb_rep = try query(&work, &host, &lookup, &.{
+            .getrawtransaction = .{ .txid = loc.txid, .verbose = true },
+        });
+        try testing.expect(verb_rep.raw_transaction == .verbose_block_tx);
+        const verb_json = try expect_reply_encodes_valid_json(verb_rep, json_buf);
+        try testing.expect(std.mem.indexOf(u8, verb_json, "\"version\":7") != null);
+        if (ti == 3) {
+            try testing.expect(std.mem.indexOf(u8, verb_json, "\"feeZat\":-6000") != null);
+            try testing.expect(std.mem.indexOf(u8, verb_json, "\"nsmDeltaZat\":-4000") != null);
+            try testing.expect(std.mem.indexOf(u8, verb_json, "\"pqScheme\":1") != null);
+        }
+    }
+
+    // z_gettreestate at height 25 (non-empty Sapling, Orchard, Ironwood) & historical height 24.
+    const ts25 = try query(&work, &host, &lookup, &.{
+        .z_gettreestate = .{ .target = .{ .height = 25 } },
+    });
+    try testing.expect(ts25.tree_state.sapling.final_state.?.len > 3);
+    try testing.expect(ts25.tree_state.orchard.final_state.?.len > 3);
+    try testing.expect(ts25.tree_state.ironwood.?.final_state.?.len > 3);
+    _ = try expect_reply_encodes_valid_json(ts25, json_buf);
+
+    const ts24 = try query(&work, &host, &lookup, &.{
+        .z_gettreestate = .{ .target = .{ .height = 24 } },
+    });
+    const ts24_sap = ts24.tree_state.sapling.final_state.?;
+    const ts24_orc = ts24.tree_state.orchard.final_state.?;
+    try testing.expectEqualSlices(u8, &trees.empty_legacy_tree, ts24_sap);
+    try testing.expectEqualSlices(u8, &trees.empty_legacy_tree, ts24_orc);
+    _ = try expect_reply_encodes_valid_json(ts24, json_buf);
+
+    // Negative: v7 tx or block queried when modern = false (Canopy regtest) fails closed.
+    host.head.modern = false;
+    const pq_txid = lookup.block_entry(25, 3).?.txid;
+    try testing.expectError(
+        error.UnsupportedTransactionVersion,
+        query(&work, &host, &lookup, &.{
+            .getrawtransaction = .{ .txid = pq_txid, .verbose = true },
+        }),
+    );
+    for ([_]u8{ 1, 2 }) |v| {
+        try testing.expectError(
+            error.UnsupportedTransactionVersion,
+            query(&work, &host, &lookup, &.{
+                .getblock = .{ .target = .{ .height = 25 }, .verbosity = v },
+            }),
+        );
+    }
+}
+
+test "contiguous 26-block modern regtest chain from .lab/modern/1..26.bin (when present)" {
+    const first_file = std.fs.cwd().openFile(".lab/modern/1.bin", .{}) catch |err| {
+        if (err == error.FileNotFound) return;
+        return err;
+    };
+    first_file.close();
+
+    var entries: [32]catalog.Entry = undefined;
+    const bodies = try testing.allocator.alloc(u8, 64 * 1024);
+    defer testing.allocator.free(bodies);
+    const tx_mem = try testing.allocator.create(TestTxMem);
+    defer testing.allocator.destroy(tx_mem);
+    var imem: MockIdxMem = undefined;
+
+    var host = try test_init_modern_host(&entries, bodies, &imem);
+    const hashes_txt = try std.fs.cwd().readFileAlloc(
+        testing.allocator,
+        ".lab/modern/hashes",
+        8192,
+    );
+    defer testing.allocator.free(hashes_txt);
+    var line_iter = std.mem.tokenizeAny(u8, hashes_txt, "\r\n");
+
+    var path_buf: [64]u8 = undefined;
+    for (1..27) |h| {
+        const path = try std.fmt.bufPrint(&path_buf, ".lab/modern/{d}.bin", .{h});
+        const bytes = try std.fs.cwd().readFileAlloc(testing.allocator, path, c.max_block);
+        defer testing.allocator.free(bytes);
+        try test_append_modern_block(&host, bytes);
+        const want_hex = line_iter.next().?;
+        try testing.expectEqualStrings(want_hex, &c.display(host.catalog.tip()));
+    }
+
+    var lookup = tx_mem.init(0x2626);
+    try lookup.rebuild_from_catalog(&host.catalog);
+    var work: Workspace = undefined;
+    work.init();
+    const json_buf = try testing.allocator.alloc(u8, 64 * 1024);
+    defer testing.allocator.free(json_buf);
+
+    try testing.expectEqual(
+        @as(u32, 26),
+        (try query(&work, &host, &lookup, &.{ .getblockcount = {} })).block_count,
+    );
+    const bi = (try query(&work, &host, &lookup, &.{ .getblockchaininfo = {} })).blockchain_info;
+    try testing.expectEqual(rules.Epoch.nu8.branch(), bi.consensus.chain_tip);
+    try testing.expectEqual(rules.Epoch.nu8.branch(), bi.consensus.next_block);
+    try testing.expectEqual(rpc.UpgradeStatus.active, bi.upgrades[11].status);
+
+    // Verify heights 1 (v6 NU7), 24 (v6 NU7), 25 (v7 NU8), and 26 (v7 NU8) across all read RPCs.
+    for ([_]u32{ 1, 24, 25, 26 }) |h| {
+        const bh = (try query(&work, &host, &lookup, &.{
+            .getblockhash = .{ .index = @intCast(h) },
+        })).block_hash;
+        const hdr = try query(&work, &host, &lookup, &.{
+            .getblockheader = .{ .hash = bh, .verbose = true },
+        });
+        try testing.expectEqual(h, hdr.block_header.verbose.height);
+        _ = try expect_reply_encodes_valid_json(hdr, json_buf);
+
+        for ([_]u8{ 0, 1, 2 }) |v| {
+            const b_rep = try query(&work, &host, &lookup, &.{
+                .getblock = .{ .target = .{ .height = @intCast(h) }, .verbosity = v },
+            });
+            const b_json = try expect_reply_encodes_valid_json(b_rep, json_buf);
+            if (v == 2 and h >= 25) {
+                try testing.expect(std.mem.indexOf(u8, b_json, "\"version\":7") != null);
+                try testing.expect(std.mem.indexOf(u8, b_json, "\"coinbase\":{") != null);
+            }
+        }
+        const txid = lookup.block_entry(h, 0).?.txid;
+        const tx_rep = try query(&work, &host, &lookup, &.{
+            .getrawtransaction = .{ .txid = txid, .verbose = true },
+        });
+        _ = try expect_reply_encodes_valid_json(tx_rep, json_buf);
+
+        const ts = try query(&work, &host, &lookup, &.{
+            .z_gettreestate = .{ .target = .{ .height = @intCast(h) } },
+        });
+        try testing.expect(ts.tree_state.ironwood != null);
+        _ = try expect_reply_encodes_valid_json(ts, json_buf);
+    }
 }

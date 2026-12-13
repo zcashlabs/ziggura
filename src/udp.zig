@@ -180,6 +180,30 @@ pub fn follow(
     defer alloc.destroy(link);
     const connection = try alloc.create(Connection);
     defer alloc.destroy(connection);
+    var budget: @import("quic_reconnect.zig").Budget = .{};
+    const first = host.catalog.height;
+    for (0..@import("quic_reconnect.zig").max_reconnects + 1) |_| {
+        const before = host.catalog.height;
+        var stats = attempt(host, port, remote, goal, link, connection) catch |err| {
+            if (host.stopped or !budget.reconnect(err)) return err;
+            if (goal != null and host.catalog.height >= goal.?) return err;
+            continue;
+        };
+        if (before >= first) stats.blocks_accepted +|= before - first;
+        assert(stats.local_height == host.catalog.height);
+        return stats;
+    }
+    unreachable;
+}
+
+fn attempt(
+    host: *host_mod.Production,
+    port: u16,
+    remote: [32]u8,
+    goal: ?u32,
+    link: *Peer,
+    connection: *Connection,
+) !v2.Stats {
     try connection.open(port, remote);
     defer connection.close();
     errdefer connection.describe_error();
@@ -204,14 +228,36 @@ pub fn follow(
         try link.pump(host, mux, ms, try @import("transport.zig").seconds());
         if (link.is_closed()) return error.PeerClosed;
         if (link.complete()) break;
+        // A one-shot follow command need not wait for a future block that was
+        // never advertised. Preserve the reason for refusing a competing tip.
+        if (goal != null) try verify_target(link);
         try connection.step();
     }
     try connection.flush();
     try connection.finish();
     const stats = link.stats();
     assert(stats.local_height == host.catalog.height);
-    assert(stats.blocks_accepted == stats.local_height - before);
+    assert(stats.blocks_accepted + before == stats.local_height + stats.removed);
     return stats;
+}
+
+fn verify_target(link: *const Peer) !void {
+    assert(!link.complete());
+    if (!link.is_established()) return;
+    const controller = &link.sync_ctl;
+    if (controller.in_download()) return;
+    if (controller.download_aborted) return error.UnavailableBlock;
+    const decision = controller.planner.current_decision() orelse return;
+    switch (decision) {
+        .same_tip => return error.ShortChain,
+        .rejected => |reason| switch (reason) {
+            .insufficient_work => return error.InsufficientWork,
+            .fork_too_deep => return error.ForkTooDeep,
+            .history_pruned => return error.UnavailableBlock,
+            else => return error.RejectedChain,
+        },
+        .select_candidate => assert(controller.initialized),
+    }
 }
 
 fn describe(link: *const Peer) void {
@@ -223,5 +269,5 @@ fn describe(link: *const Peer) void {
         s.blocks_accepted, s.peer_block_height,    link.close_action(),
     });
     assert(s.phase != .uninitialized);
-    assert(s.local_height >= s.blocks_accepted);
+    assert(s.removed <= @import("branch.zig").depth_max or s.reorgs_committed > 1);
 }

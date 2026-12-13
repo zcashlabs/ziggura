@@ -15,6 +15,7 @@ const regtest = @import("regtest.zig");
 const journal = @import("journal.zig");
 const transport = @import("transport.zig");
 const udp = @import("udp.zig");
+const daemon = @import("daemon.zig");
 
 const help =
     \\zakura-zig 0.1.0-dev    local research node
@@ -25,8 +26,10 @@ const help =
     \\
     \\  handshake PORT NODE_ID           verify a loopback p2p-v2/5 peer over QUIC
     \\  chaos SEED [CASES [strict]]       exercise authenticated QUIC with packet faults
+    \\  fingerprint NETWORK LOG           hash logical state after complete recovery
     \\  simulate SEED [CASES]            replay selected network and crash cases
     \\  powercut SEED [STEPS]            test reordered, short and failed disk operations
+    \\  daemon NETWORK LOG PORT RPC_PORT [DURATION_MS [UPSTREAM_PORT]]
     \\  init NETWORK LOG                 create a new chain at genesis
     \\  status NETWORK LOG               reopen and verify the selected chain
     \\  import NETWORK LOG BLOCK...      verify and commit from raw block files
@@ -175,16 +178,20 @@ const Operation = enum {
     mine,
     quic,
     listen,
+    daemon,
+    fingerprint,
 };
 const Params = struct {
     port: u16 = 0,
     target: ?u32 = null,
     id: ?[32]u8 = null,
     connections: u16 = 1,
+    listener: daemon.Config = .{},
 };
 
 fn options(op: Operation, args: *std.process.ArgIterator) !Params {
     if (op == .import or op == .mine) return .{};
+    if (op == .daemon) return .{ .listener = try daemon.Config.parse(args) };
     var params = Params{};
     if (op == .serve or op == .sync or op == .quic or op == .listen) {
         const port = args.next() orelse return error.MissingPort;
@@ -262,6 +269,8 @@ fn run_node(op: Operation, args: *std.process.ArgIterator) !void {
     switch (op) {
         .init => try std.posix.fsync(dir.fd),
         .status => {},
+        .fingerprint => try fingerprint(&host),
+        .daemon => try daemon.run(&host, dir, params.listener),
         .import => try import_files(&host, args),
         .mine => try mine(&host, args),
         .sync => try progress(try transport.follow(&host, buffers, params.port, params.target)),
@@ -274,8 +283,8 @@ fn run_node(op: Operation, args: *std.process.ArgIterator) !void {
         },
         .quic => {
             const s = try udp.follow(&host, params.port, params.id.?, params.target);
-            try print("p2p-v2/5 accepted {d} headers {d} read {d} wrote {d}\n", .{
-                s.blocks_accepted, s.headers_received, s.bytes_read, s.bytes_written,
+            try print("p2p-v2/5 accepted {d} removed {d} headers {d} read {d} wrote {d}\n", .{
+                s.blocks_accepted, s.removed, s.headers_received, s.bytes_read, s.bytes_written,
             });
         },
     }
@@ -452,6 +461,18 @@ fn powercut(args: *std.process.ArgIterator) !void {
             &c.display(stats.digest),
         },
     );
+}
+
+fn fingerprint(host: *node.Production) !void {
+    const digest = @import("state_digest.zig");
+    const allocator = std.heap.page_allocator;
+    const storage = try allocator.alloc(u32, digest.required_storage(host));
+    defer allocator.free(storage);
+    const stamp = host.index.stamp;
+    const result = try digest.compute(host, storage);
+    try print("state {x}\n", .{result});
+    assert(host.index.stamp.same(stamp));
+    assert(!host.stopped);
 }
 
 fn chaos(args: *std.process.ArgIterator) !void {

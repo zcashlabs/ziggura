@@ -17,6 +17,7 @@ const rules = @import("rules.zig");
 const v2 = @import("v2.zig");
 const v2_exchange = @import("v2_exchange.zig");
 const link_mux = @import("v2_link_mux.zig");
+const link_sync = @import("v2_link_sync.zig");
 
 pub const Role = v2_exchange.Role;
 pub const CloseAction = v2_exchange.CloseAction;
@@ -91,6 +92,8 @@ pub const Stats = struct {
     headers_served: u64 = 0,
     blocks_accepted: u32 = 0,
     blocks_served: u32 = 0,
+    removed: u32 = 0,
+    reorgs_committed: u32 = 0,
     streams_opened_local: u32 = 0,
     streams_opened_remote: u32 = 0,
     streams_rejected: u32 = 0,
@@ -105,11 +108,16 @@ pub const Stats = struct {
 pub fn Link(comptime Host: type) type {
     const accept_ret = @typeInfo(@TypeOf(Host.accept)).@"fn".return_type.?;
     const HostAcceptError = @typeInfo(accept_ret).error_union.error_set;
+    const supports_reorg = @hasField(Host, "catalog") and
+        @hasDecl(Host, "open_fork") and
+        @hasDecl(Host, "extend_fork") and
+        @hasDecl(Host, "select_fork");
+    const SyncField = if (supports_reorg) link_sync.Controller else void;
 
     return struct {
         const Self = @This();
 
-        pub const Error = v2_exchange.Error || quic_streams.Error || HostAcceptError || error{
+        pub const Error = link_sync.Error || quic_streams.Error || HostAcceptError || error{
             NotInitialized,
             RecoveryRequired,
             RoleMismatch,
@@ -125,6 +133,7 @@ pub fn Link(comptime Host: type) type {
         close_info: ?CloseAction = null,
         progress: Stats = .{},
         exchange: v2_exchange.Exchange = undefined,
+        sync_ctl: SyncField = if (supports_reorg) .{} else {},
         discards: link_mux.DiscardSet = .{},
         pending_tx: link_mux.PendingTx = .{},
         tx_buf: [link_mux.max_tx_bytes]u8 = undefined,
@@ -174,6 +183,9 @@ pub fn Link(comptime Host: type) type {
                 .header_rx = &self.header_rx,
                 .block_rx = &self.block_rx,
             });
+            if (comptime supports_reorg) {
+                self.sync_ctl = try link_sync.Controller.init(&host.catalog);
+            }
             try self.exchange.start(now_ms, config.local_nonce);
             self.phase = .handshaking;
             assert(self.exchange.ctrl.rx_buf.ptr == (&self.control_rx).ptr);
@@ -187,6 +199,13 @@ pub fn Link(comptime Host: type) type {
             return switch (self.mode) {
                 .serve => false,
                 .follow => |maybe_target| blk: {
+                    if (comptime supports_reorg) {
+                        break :blk self.sync_ctl.is_complete(
+                            maybe_target,
+                            self.progress.local_height,
+                            &self.exchange,
+                        );
+                    }
                     if (maybe_target) |target| {
                         break :blk self.progress.local_height >= target;
                     }
@@ -298,8 +317,22 @@ pub fn Link(comptime Host: type) type {
             if (self.exchange.is_established()) {
                 self.phase = .established;
                 if (self.mode == .follow) {
-                    const holder = HostSource(Host).init(host);
-                    try self.exchange.plan_next_sync_until(holder.source(), self.mode.follow);
+                    if (comptime supports_reorg) {
+                        self.sync_ctl.plan_step(
+                            Host,
+                            host,
+                            &self.exchange,
+                            self.mode.follow,
+                            now_seconds,
+                        ) catch |err| {
+                            self.exchange.reject_candidate_block();
+                            self.sync_closed();
+                            return err;
+                        };
+                    } else {
+                        const holder = HostSource(Host).init(host);
+                        try self.exchange.plan_next_sync_until(holder.source(), self.mode.follow);
+                    }
                 }
             }
             try self.drain_outbound(host, mux, now_ms);
@@ -330,6 +363,11 @@ pub fn Link(comptime Host: type) type {
             if (cur_h != self.last_advertised_height) {
                 self.exchange.advertise_status();
                 self.last_advertised_height = cur_h;
+            }
+            if (comptime supports_reorg) {
+                if (self.mode == .follow) {
+                    try self.sync_ctl.sync_local_tip(&host.catalog);
+                }
             }
         }
 
@@ -610,14 +648,7 @@ pub fn Link(comptime Host: type) type {
         ) Error!void {
             assert(self.phase != .uninitialized);
             switch (event) {
-                .none,
-                .stream_opened,
-                .header_subscribe,
-                .headers_outcome,
-                .block_request,
-                .blocks_done,
-                .range_unavailable,
-                => {},
+                .none, .stream_opened, .header_subscribe, .block_request, .blocks_done => {},
                 .handshake_complete => {
                     if (self.exchange.is_established()) self.phase = .established;
                 },
@@ -628,34 +659,130 @@ pub fn Link(comptime Host: type) type {
                 },
                 .header_status => |st| {
                     self.progress.peer_header_height = st.selected_tip_height;
+                    try self.forward_sync_status(host, st);
                 },
                 .headers_page => |page| {
                     self.progress.headers_received +|= page.count;
-                    if (self.exchange.headers) |*hs| {
-                        self.progress.tracked_header_height = hs.highest_tracked_height();
-                    }
+                    try self.forward_sync_headers(host, &page, now_seconds);
+                },
+                .headers_outcome => |out| try self.forward_sync_outcome(host, &out),
+                .range_unavailable => {
+                    if (comptime supports_reorg) self.sync_ctl.on_range_unavailable();
                 },
                 .block_status => |st| {
                     self.progress.peer_block_height = st.servable_high;
                 },
-                .candidate_block => {
-                    const out = self.exchange.apply_host_event(
+                .candidate_block => |cand| try self.handle_candidate_block(
+                    host,
+                    event,
+                    &cand,
+                    now_seconds,
+                ),
+            }
+            assert(self.discards.len <= link_mux.max_discard_streams);
+        }
+
+        fn forward_sync_status(
+            self: *Self,
+            host: *const Host,
+            st: v2.header_sync.Status,
+        ) Error!void {
+            assert(self.phase != .uninitialized);
+            if (comptime supports_reorg) {
+                if (self.mode == .follow) {
+                    self.sync_ctl.on_peer_status(&host.catalog, st) catch |err| {
+                        self.exchange.reject_candidate_block();
+                        self.sync_closed();
+                        return err;
+                    };
+                }
+            }
+            assert(self.discards.len <= link_mux.max_discard_streams);
+        }
+
+        fn forward_sync_headers(
+            self: *Self,
+            host: *const Host,
+            page: *const v2_exchange.header_sync.HeadersPageEvent,
+            now_seconds: u64,
+        ) Error!void {
+            assert(self.phase != .uninitialized);
+            if (comptime supports_reorg) {
+                if (self.mode == .follow) {
+                    self.sync_ctl.on_headers_page(&host.catalog, page, now_seconds) catch |err| {
+                        self.exchange.reject_candidate_block();
+                        self.sync_closed();
+                        return err;
+                    };
+                    self.progress.tracked_header_height = self.sync_ctl.tracked_height();
+                    return;
+                }
+            }
+            if (self.exchange.headers) |*hs| {
+                self.progress.tracked_header_height = hs.highest_tracked_height();
+            }
+        }
+
+        fn forward_sync_outcome(
+            self: *Self,
+            host: *const Host,
+            out: *const v2.header_sync.HeadersOutcome,
+        ) Error!void {
+            assert(self.phase != .uninitialized);
+            if (comptime supports_reorg) {
+                if (self.mode == .follow) {
+                    self.sync_ctl.on_outcome(&host.catalog, out) catch |err| {
+                        self.exchange.reject_candidate_block();
+                        self.sync_closed();
+                        return err;
+                    };
+                }
+            }
+            assert(self.discards.len <= link_mux.max_discard_streams);
+        }
+
+        fn handle_candidate_block(
+            self: *Self,
+            host: *Host,
+            event: v2_exchange.Event,
+            cand: *const v2_exchange.CandidateBlock,
+            now_seconds: u64,
+        ) Error!void {
+            assert(self.phase != .uninitialized);
+            if (comptime supports_reorg) {
+                if (self.mode == .follow and self.sync_ctl.in_download()) {
+                    const res = self.sync_ctl.on_candidate_block(
                         Host,
                         host,
-                        event,
+                        &self.exchange,
+                        cand,
                         now_seconds,
                     ) catch |err| {
                         self.sync_closed();
                         return err;
                     };
-                    if (out == .block_accepted) {
-                        self.progress.blocks_accepted +|= 1;
-                        self.progress.local_height = host_height(host);
-                        self.last_advertised_height = self.progress.local_height;
-                    }
-                },
+                    self.progress.blocks_accepted +|= 1;
+                    self.progress.removed +|= res.removed;
+                    if (res.reorg_committed) self.progress.reorgs_committed +|= 1;
+                    self.progress.local_height = host_height(host);
+                    self.last_advertised_height = self.progress.local_height;
+                    return;
+                }
             }
-            assert(self.discards.len <= link_mux.max_discard_streams);
+            const out = self.exchange.apply_host_event(
+                Host,
+                host,
+                event,
+                now_seconds,
+            ) catch |err| {
+                self.sync_closed();
+                return err;
+            };
+            if (out == .block_accepted) {
+                self.progress.blocks_accepted +|= 1;
+                self.progress.local_height = host_height(host);
+                self.last_advertised_height = self.progress.local_height;
+            }
         }
 
         fn drain_outbound(
@@ -732,6 +859,12 @@ pub fn Link(comptime Host: type) type {
             assert(self.discards.len <= link_mux.max_discard_streams);
             self.progress.phase = self.phase;
             self.progress.local_height = host_height(host);
+            if (comptime supports_reorg) {
+                if (self.mode == .follow) {
+                    self.progress.tracked_header_height = self.sync_ctl.tracked_height();
+                    return;
+                }
+            }
             if (self.exchange.headers) |*hs| {
                 self.progress.tracked_header_height = hs.highest_tracked_height();
             }
@@ -803,6 +936,8 @@ const test_wall_time: u64 = 1_800_000_000;
 
 test {
     testing.refAllDecls(link_mux);
+    testing.refAllDecls(link_sync);
+    _ = @import("v2_link_reorg_test.zig");
 }
 
 fn TestMuxPeer(comptime slots: u32, comptime buf_bytes: u32) type {
