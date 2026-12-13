@@ -6,6 +6,7 @@ const c = @import("codec.zig");
 const rpc = @import("rpc.zig");
 const wire = @import("wire.zig");
 const peer = @import("peer.zig");
+const discovery = @import("peer_discovery.zig");
 const net = @import("daemon_socket.zig");
 const relay = @import("relay_driver.zig");
 const node = @import("node.zig");
@@ -81,6 +82,7 @@ const Peer = struct {
         port: u16,
         nonce: u64,
         inbound: bool,
+        directory: *discovery.DefaultDirectory,
     ) !void {
         assert(nonce != 0);
         self.io.open(endpoint, when.ms);
@@ -92,6 +94,8 @@ const Peer = struct {
         self.decoder = peer.Decoder.init(owner.host.network, &self.buffer.inbox);
         const role: driver.Role = if (inbound) .serve else .{ .follow = null };
         self.engine.init(owner, role, nonce, port);
+        self.engine.directory = directory;
+        self.engine.remote = discovery.Endpoint.init_v4(.{ 127, 0, 0, 1 }, endpoint.port);
         try self.enqueue(try self.engine.start(when, &self.buffer.payload), when.ms);
         assert(self.io.queue.len > 0);
     }
@@ -165,6 +169,7 @@ const Peer = struct {
 
 pub const Slots = struct {
     peers: [connections]Peer,
+    directory: discovery.DefaultDirectory,
     requests: [clients]Http,
     work: rpc.Workspace,
     owner: *Service,
@@ -174,13 +179,22 @@ pub const Slots = struct {
     next_dial: u64,
     errors: u64,
 
-    pub fn init(self: *Slots, owner: *Service, port: u16, upstream: u16) void {
+    pub fn init(
+        self: *Slots,
+        owner: *Service,
+        port: u16,
+        upstream: u16,
+        now: u32,
+    ) !void {
         assert(port != 0);
         self.work.init();
         self.owner = owner;
         self.port = port;
         self.upstream = upstream;
         self.nonce = std.crypto.random.int(u64) | 1;
+        try self.directory.init(.{ .scope = .loopback_only, .seed = self.nonce });
+        const local = discovery.Endpoint.init_v4(.{ 127, 0, 0, 1 }, port);
+        try self.directory.register_local_listener(local, wire.service_network, now);
         self.errors = 0;
         self.next_dial = 0;
         for (&self.peers) |*slot| slot.io = .{};
@@ -211,7 +225,15 @@ pub const Slots = struct {
             const start: usize = @intFromBool(self.upstream != 0);
             for (self.peers[start..]) |*slot| {
                 if (slot.io.active()) continue;
-                return slot.start(self.owner, when, remote, self.port, self.nonce, true);
+                return slot.start(
+                    self.owner,
+                    when,
+                    remote,
+                    self.port,
+                    self.nonce,
+                    true,
+                    &self.directory,
+                );
             }
         }
         std.posix.close(remote.fd);
@@ -224,7 +246,7 @@ pub const Slots = struct {
         assert(self.upstream != self.port);
         self.next_dial = when.ms +| 2_000;
         const fd = net.dial(self.upstream) catch return;
-        first.start(self.owner, when, fd, self.port, self.nonce, false) catch {
+        first.start(self.owner, when, fd, self.port, self.nonce, false, &self.directory) catch {
             self.errors +|= 1;
         };
         assert(self.next_dial >= when.ms);

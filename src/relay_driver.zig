@@ -32,6 +32,7 @@ const assert = std.debug.assert;
 const c = @import("codec.zig");
 const wire = @import("wire.zig");
 const peer = @import("peer.zig");
+const discovery = @import("peer_discovery.zig");
 const sync = @import("sync.zig");
 const driver = @import("driver.zig");
 const node = @import("node.zig");
@@ -41,7 +42,7 @@ const tx_relay = @import("tx_relay.zig");
 const service = @import("service.zig");
 
 /// Explicit fail-closed error set for the composed legacy relay driver.
-pub const Error = driver.Error || tx_relay.Error || service.Error;
+pub const Error = driver.Error || tx_relay.Error || service.Error || discovery.Error;
 
 /// Upper bound on consecutive non-null `more()` calls after one `receive()`.
 /// Covers up to `max_serve_items` txs + 1 tx `notfound` + `served_per_request` blocks +
@@ -213,6 +214,9 @@ pub fn Relay(comptime Host: type) type {
         const Owner = service.Service(Host);
 
         base: driver.Driver(Host),
+        directory: ?*discovery.DefaultDirectory,
+        remote: ?discovery.Endpoint,
+        gossip: discovery.PeerSession,
         relay: tx_relay.Peer,
         mempool_requested: bool = false,
         pending_getheaders: bool = false,
@@ -232,6 +236,9 @@ pub fn Relay(comptime Host: type) type {
             assert(owner.host.head.chain.height == owner.host.catalog.height);
             self.base = driver.Driver(Host).init(owner.host, role, nonce, port);
             self.base.owner = owner;
+            self.directory = null;
+            self.remote = null;
+            self.gossip = discovery.PeerSession.init(.{ .allow_outbound_crawl = role == .follow });
             self.base.session.config.relay = true;
             self.reset_relay(owner, false, 0);
             self.mempool_requested = false;
@@ -313,6 +320,10 @@ pub fn Relay(comptime Host: type) type {
             {
                 return try self.flush_announcements_only(out);
             }
+            if (self.directory != null and self.base.session.phase == .ready) {
+                _ = try self.gossip.tick(when.ms);
+                if (!self.has_undrained_serve()) return self.gossip.maybe_request_getaddr(when.ms);
+            }
             return null;
         }
 
@@ -332,6 +343,30 @@ pub fn Relay(comptime Host: type) type {
             try self.base.download.tick(when.ms);
             assert(owner.host.network == self.base.session.config.network);
             const event = try self.base.session.on_frame(frame, when.ms);
+            if (self.directory) |dir| {
+                if (event == .ready and self.remote != null and self.base.role == .follow) {
+                    const services = self.base.session.remote_services;
+                    if (services & wire.service_network != 0) {
+                        try dir.record_direct_peer(self.remote.?, services, when.seconds);
+                    }
+                }
+                if (event == .data) {
+                    const result = try self.gossip.on_frame(
+                        discovery.default_directory_capacity,
+                        dir,
+                        frame,
+                        when.ms,
+                        when.seconds,
+                        self.remote,
+                        out,
+                    );
+                    switch (result) {
+                        .reply => |msg| return msg,
+                        .unhandled => {},
+                        .addr_ingested, .ignored_repeat_getaddr => return null,
+                    }
+                }
+            }
             return switch (event) {
                 .send => |msg| msg,
                 .ignored, .heartbeat => null,

@@ -9,6 +9,7 @@ test {
     _ = @import("identity_store.zig");
     _ = @import("udp_hub.zig");
     _ = @import("peer_book.zig");
+    _ = @import("peer_discovery.zig");
     _ = @import("udp_dial.zig");
     _ = @import("v2_relay_link.zig");
     _ = @import("quic_lab.zig");

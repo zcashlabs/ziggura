@@ -154,7 +154,7 @@ const Loop = struct {
         const api = self.rpc_server.listen_address.getPort();
         try config.validate(port, api);
         const slots = &self.slots;
-        slots.init(&self.owner, port, config.upstream);
+        try slots.init(&self.owner, port, config.upstream, try clock.seconds());
         defer slots.close();
         var cookie_path: [64]u8 = undefined;
         defer self.auth.clear();
