@@ -31,7 +31,7 @@ pub const Endpoint = struct {
     peers: [capacity]PeerInfo,
     reschedule: bool,
 
-    pub fn init(self: *Endpoint, owner: *Service, port: u16) !void {
+    pub fn init(self: *Endpoint, owner: *Service, dir: std.fs.Dir, port: u16) !void {
         const flags = p.SOCK.DGRAM | p.SOCK.NONBLOCK | p.SOCK.CLOEXEC;
         self.fd = try p.socket(p.AF.INET, flags, p.IPPROTO.UDP);
         errdefer p.close(self.fd);
@@ -41,8 +41,12 @@ pub const Endpoint = struct {
         try p.getsockname(self.fd, &local.any, &len);
         self.port = local.getPort();
         var seed: [32]u8 = undefined;
-        std.crypto.random.bytes(&seed);
         defer std.crypto.secureZero(u8, &seed);
+        const log = &owner.host.log;
+        try @import("identity_store.zig").open(dir, .{
+            .network = log.network(),
+            .journal_id = log.journal_id(),
+        }, std.crypto.random, &seed);
         const identity = &self.identity;
         errdefer identity.wipe();
         try identity.init_in_place(seed);

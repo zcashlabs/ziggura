@@ -139,7 +139,7 @@ const Loop = struct {
         self.rpc_server = try net.listen(config.rpc_port);
         defer self.rpc_server.deinit();
         const udp = &self.udp;
-        try udp.init(&self.owner, config.peer_port);
+        try udp.init(&self.owner, dir, config.peer_port);
         defer udp.close();
         for (config.seeds[0..config.seed_count]) |seed| {
             if (seed.port == udp.port) return error.SelfConnection;

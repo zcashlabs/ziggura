@@ -188,8 +188,9 @@ def follow_and_serve(ref, hashes):
     cmd = [BINARY, service, ref.profile, source, "0"]
     with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as peer:
         try:
-            if not select.select([peer.stdout], [], [], 40)[0]:
-                raise TimeoutError("Zig listen")
+            # Opening the journal verifies every proof before announcing the listener.
+            if not select.select([peer.stdout], [], [], 180)[0]:
+                raise TimeoutError("Zig listen after full replay")
             ready = peer.stdout.readline().strip().split()
             if ready[:2] != ["listening", LOOP]:
                 raise RuntimeError(ready, peer.poll())

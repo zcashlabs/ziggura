@@ -183,6 +183,7 @@ def exercise(binary, root, count, profile):
                     assert tip in task.result()
             print("PASS three simultaneous QUIC clients and an RPC read", flush=True)
             print("PASS live follow, 7 new blocks, downstream sync", flush=True)
+        identity = a.node_id
         old = a.auth
     fingerprints = set()
     for chain in (source, follower, copy, *clients):
@@ -195,6 +196,7 @@ def exercise(binary, root, count, profile):
     assert len(fingerprints) == 1, fingerprints
     print("PASS six identical state fingerprints", fingerprints.pop(), flush=True)
     with daemon(binary, source) as restarted:
+        assert restarted.node_id == identity
         assert old != restarted.auth
         restarted.post("generate", [1], auth=old, expected=401)
         query_tip(restarted, count + 7, tip)

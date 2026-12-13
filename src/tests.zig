@@ -5,6 +5,7 @@ test {
     _ = @import("rpc.zig");
     _ = @import("relay_driver.zig");
     _ = @import("daemon.zig");
+    _ = @import("identity_store.zig");
     _ = @import("udp_hub.zig");
     _ = @import("peer_book.zig");
     _ = @import("udp_dial.zig");
@@ -22,6 +23,7 @@ test {
     _ = @import("node.zig");
     _ = @import("simulator.zig");
     _ = @import("bls12.zig");
+    _ = @import("crypto_vectors.zig");
     _ = @import("bctv14.zig");
     _ = @import("quic_tls_server.zig");
     _ = @import("v7.zig");
