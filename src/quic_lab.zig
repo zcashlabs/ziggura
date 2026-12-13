@@ -31,10 +31,15 @@ const v2 = @import("v2_link.zig");
 const Random = @import("seed.zig").Random;
 const Budget = @import("quic_reconnect.zig").Budget;
 const net_mod = @import("quic_lab_net.zig");
+const swarm_mod = @import("quic_lab_swarm.zig");
 
 pub const Profile = net_mod.Profile;
 pub const Host = node.Trial;
 pub const Link = v2.Link(Host);
+pub const Swarm = swarm_mod.Swarm;
+pub const SwarmReport = swarm_mod.SwarmReport;
+pub const SwarmFailure = swarm_mod.SwarmFailure;
+pub const swarm = swarm_mod.swarm;
 
 pub const max_cases: u32 = 65_536;
 const max_height: u32 = 12;

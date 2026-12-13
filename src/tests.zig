@@ -7,6 +7,8 @@ test {
     _ = @import("udp_hub.zig");
     _ = @import("quic_lab.zig");
     _ = @import("state_digest.zig");
+    _ = @import("property.zig");
+    _ = @import("nu8_funding.zig");
     _ = @import("tx_lookup.zig");
     _ = @import("modern_regtest.zig");
     _ = @import("v7_bridge.zig");

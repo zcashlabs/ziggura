@@ -25,8 +25,10 @@ const help =
     \\  inspect NETWORK HEIGHT PATH      inspect a raw block and proof of work
     \\
     \\  handshake PORT NODE_ID           verify a loopback p2p-v2/5 peer over QUIC
+    \\  swarm SEED [CASES]                exercise simultaneous QUIC clients and faults
     \\  chaos SEED [CASES [strict]]       exercise authenticated QUIC with packet faults
     \\  fingerprint NETWORK LOG           hash logical state after complete recovery
+    \\  proptest SEED [CASES]            check models and shrink counterexamples
     \\  simulate SEED [CASES]            replay selected network and crash cases
     \\  powercut SEED [STEPS]            test reordered, short and failed disk operations
     \\  daemon NETWORK LOG PORT RPC_PORT [DURATION_MS [UPSTREAM_PORT]]
@@ -81,6 +83,8 @@ fn dispatch() !void {
         if (args.next() != null) return error.InvalidArguments;
         return inspect(network, height, path);
     }
+    if (std.mem.eql(u8, operation, "proptest")) return proptest(&args);
+    if (std.mem.eql(u8, operation, "swarm")) return swarm(&args);
     if (std.mem.eql(u8, operation, "chaos")) return chaos(&args);
     if (std.mem.eql(u8, operation, "simulate")) return simulation(&args);
     if (std.mem.eql(u8, operation, "powercut")) return powercut(&args);
@@ -535,4 +539,61 @@ fn chaos(args: *std.process.ArgIterator) !void {
             s.digest,
         },
     );
+}
+
+fn proptest(args: *std.process.ArgIterator) !void {
+    const property = @import("property.zig");
+    const value = args.next() orelse return error.MissingSeed;
+    const seed = try std.fmt.parseUnsigned(u64, value, 0);
+    const count = try std.fmt.parseUnsigned(u32, args.next() orelse "256", 10);
+    if (args.next() != null) return error.InvalidArguments;
+    var fail = property.Failure{};
+    const s = property.run(std.heap.page_allocator, seed, count, &fail) catch |err| {
+        if (err == error.PropertyFailed) {
+            std.debug.print("Replay with proptest {d} 1\n", .{fail.seed});
+            std.debug.print("{s} failed {s}, shrank {d} to {d} steps in {d} rounds\n{s}\n", .{
+                @tagName(fail.suite),
+                @tagName(fail.class),
+                fail.steps,
+                fail.minimized,
+                fail.shrink_rounds,
+                fail.text(),
+            });
+        }
+        return err;
+    };
+    assert(s.seed == seed);
+    assert(s.cases == count);
+    try print("Properties seed {d} cases {d} steps {d}\nDigest {x}\n", .{
+        s.seed, s.cases, s.steps, s.digest,
+    });
+}
+
+fn swarm(args: *std.process.ArgIterator) !void {
+    const value = args.next() orelse return error.MissingSeed;
+    const seed = try std.fmt.parseUnsigned(u64, value, 0);
+    const count = try std.fmt.parseUnsigned(u32, args.next() orelse "32", 10);
+    if (args.next() != null) return error.InvalidArguments;
+    var lab = try @import("quic_lab.zig").Swarm.init(std.heap.page_allocator);
+    defer lab.deinit();
+    const s = lab.run(seed, count) catch |err| {
+        if (lab.last_failure) |f| {
+            std.debug.print("Replay with swarm {d} 1\n", .{f.case_seed});
+            std.debug.print("{s} at {d} us, peer heights {any}, target {d}, reconnects {any}\n", .{
+                @tagName(f.profile), f.now_us, f.peer_heights, f.target_height, f.peer_reconnects,
+            });
+        }
+        return err;
+    };
+    assert(s.seed == seed);
+    assert(s.cases == count);
+    try print("Swarm seed {d} cases {d} peers {d} blocks {d} restarts {d}\n", .{
+        s.seed, s.cases, s.peers_synced, s.blocks, s.restarts,
+    });
+    try print("Reconnects {d} resumed blocks {d} faulty peers {d} expired {d}\n", .{
+        s.reconnects, s.resumed_blocks, s.faulty_isolated, s.stalled_expired,
+    });
+    try print("Packets {d} dropped {d} duplicates {d} corrupt {d} reordered {d}\nDigest {x}\n", .{
+        s.packets, s.dropped, s.duplicated, s.corrupted, s.reordered, s.digest,
+    });
 }
