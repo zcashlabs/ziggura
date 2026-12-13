@@ -42,15 +42,17 @@ pub const Connection = struct {
         self.last_received = 0;
         self.remote_id = remote;
         assert(ip.getPort() == port);
-        assert(!self.client.transport.online);
+        const t = &self.client.transport;
+        assert(!t.online);
     }
 
     pub fn close(self: *Connection) void {
         self.client.clear();
         self.identity.wipe();
         posix.close(self.fd);
-        assert(!self.client.transport.online);
-        assert(!self.client.transport.path.ready(.application));
+        const t = &self.client.transport;
+        assert(!t.online);
+        assert(!t.path.ready(.application));
     }
 
     pub fn now_us(self: *Connection) u64 {
@@ -101,10 +103,44 @@ pub const Connection = struct {
         assert(self.client.session.is_complete());
     }
 
+    pub fn finish(self: *Connection) !void {
+        const t = &self.client.transport;
+        const bytes = try t.close(&self.outbox, 0);
+        const n = try posix.send(self.fd, bytes, posix.MSG.NOSIGNAL);
+        if (n != bytes.len) return error.ShortDatagram;
+        assert(n > 0);
+        assert(t.close_code == 0);
+        // Keep the UDP port alive through the close. A final ACK arriving
+        // after close(2) would elicit ICMP before the peer reads our CLOSE.
+        const pto = t.recovery.pto_duration_us(.application);
+        const until = self.now_us() + @min(3 *| pto, 3 * std.time.us_per_s);
+        var fds = [_]posix.pollfd{.{ .fd = self.fd, .events = posix.POLL.IN, .revents = 0 }};
+        for (0..256) |i| {
+            const now = self.now_us();
+            if (now >= until) return;
+            const ms: i32 = @intCast((until - now + 999) / 1000);
+            if (try posix.poll(&fds, ms) == 0) return;
+            _ = posix.recv(self.fd, &self.inbox, posix.MSG.DONTWAIT) catch |err| switch (err) {
+                error.ConnectionRefused => return,
+                error.WouldBlock => continue,
+                else => return err,
+            };
+            if (std.math.isPowerOfTwo(i + 1)) {
+                _ = posix.send(self.fd, bytes, posix.MSG.NOSIGNAL) catch |err| switch (err) {
+                    error.ConnectionRefused => return,
+                    else => return err,
+                };
+            }
+        }
+    }
+
     pub fn describe_error(self: *Connection) void {
         const t = &self.client.transport;
         assert(!t.confirmed or t.online);
         assert(t.stats.duplicates == 0 or t.stats.packets > 0);
+        std.debug.print("key updates {d} last drop {any}\n", .{
+            t.path.rotation.count, t.stats.last_drop,
+        });
         std.debug.print("QUIC {s}, sent {d} received {d} dropped {d} probes {d} close {?d}\n", .{
             @tagName(self.client.session.state),
             t.stats.sent,
@@ -123,4 +159,68 @@ pub fn node_id(text: []const u8) ![32]u8 {
     assert(bytes.len == 32);
     assert(bytes.ptr == &id);
     return id;
+}
+
+const host_mod = @import("node.zig");
+const v2 = @import("v2_link.zig");
+const Peer = v2.Link(host_mod.Production);
+
+pub fn follow(
+    host: *host_mod.Production,
+    port: u16,
+    remote: [32]u8,
+    goal: ?u32,
+) !v2.Stats {
+    if (goal) |height| {
+        if (height <= host.catalog.height) return error.TargetBehind;
+    }
+    const alloc = std.heap.page_allocator;
+    const link = try alloc.create(Peer);
+    defer alloc.destroy(link);
+    const connection = try alloc.create(Connection);
+    defer alloc.destroy(connection);
+    try connection.open(port, remote);
+    defer connection.close();
+    errdefer connection.describe_error();
+    try connection.handshake();
+    var nonce: [32]u8 = undefined;
+    std.crypto.random.bytes(&nonce);
+    const session = &connection.client.session;
+    try link.init(host, .{
+        .role = .initiator,
+        .mode = .{ .follow = goal },
+        .local_node_id = connection.identity.node_id,
+        .remote_node_id = session.peer_node_id().?,
+        .local_nonce = nonce,
+        .alpn = session.negotiated_alpn().?,
+    }, connection.now_us() / 1000);
+    errdefer describe(link);
+    const mux = &connection.client.transport.mux;
+    const before = host.catalog.height;
+    while (!link.complete()) {
+        const ms = connection.now_us() / 1000;
+        if (ms > 120_000) return error.SyncTimeout;
+        try link.pump(host, mux, ms, try @import("transport.zig").seconds());
+        if (link.is_closed()) return error.PeerClosed;
+        if (link.complete()) break;
+        try connection.step();
+    }
+    try connection.flush();
+    try connection.finish();
+    const stats = link.stats();
+    assert(stats.local_height == host.catalog.height);
+    assert(stats.blocks_accepted == stats.local_height - before);
+    return stats;
+}
+
+fn describe(link: *const Peer) void {
+    const s = link.stats();
+    std.debug.print("v2 {s}, streams {d} opened {d} remote, bytes {d} in {d} out, " ++
+        "headers {d} blocks {d} remote tip {?d} close {any}\n", .{
+        @tagName(s.phase), s.streams_opened_local, s.streams_opened_remote,
+        s.bytes_read,      s.bytes_written,        s.headers_received,
+        s.blocks_accepted, s.peer_block_height,    link.close_action(),
+    });
+    assert(s.phase != .uninitialized);
+    assert(s.local_height >= s.blocks_accepted);
 }

@@ -20,6 +20,7 @@ pub const Error = wire.Error || params.Error || error{
     UnexpectedSource,
     InvalidRetry,
     UnknownKeyPhase,
+    KeyLimit,
     UnknownPacket,
 };
 
@@ -53,6 +54,54 @@ const Level = struct {
     }
 };
 
+// RFC 9001 section 6. Keep the header protection keys for the lifetime
+// of the connection. Precompute one next pair. A bad tag cannot rotate
+// keys, consume a phase or force repeated key derivation.
+const Rotation = struct {
+    current: bool = false,
+    count: u32 = 0,
+    first: ?u64 = null,
+    prior: ?Keys = null,
+    deadline: u64 = 0,
+    now: u64 = 0,
+    retention: u64 = 0,
+    incoming: Keys = undefined,
+    outgoing: Keys = undefined,
+    secrets: Secrets = undefined,
+
+    fn prepare(self: *Rotation, role: params.Role, app: *const Level) void {
+        const c = wire.crypto.derive_next_secret(self.secrets.client);
+        const s = wire.crypto.derive_next_secret(self.secrets.server);
+        self.secrets = .{ .client = c, .server = s };
+        self.incoming = wire.crypto.derive_packet_keys(if (role == .client) s else c);
+        self.outgoing = wire.crypto.derive_packet_keys(if (role == .client) c else s);
+        self.incoming.hp = app.read.hp;
+        self.outgoing.hp = app.write.hp;
+        assert(app.ready);
+        assert(self.current == (self.count % 2 == 1));
+    }
+
+    fn advance(self: *Rotation, role: params.Role, app: *Level, pn: u64) void {
+        assert(app.largest == null or pn > app.largest.?);
+        self.prior = app.read;
+        self.deadline = self.now +| self.retention;
+        self.first = pn;
+        self.current = !self.current;
+        self.count += 1;
+        app.read = self.incoming;
+        app.write = self.outgoing;
+        self.prepare(role, app);
+        assert(self.prior != null);
+    }
+
+    fn forget(self: *Rotation) void {
+        if (self.prior) |*old| std.crypto.secureZero(u8, std.mem.asBytes(old));
+        self.prior = null;
+        assert(self.prior == null);
+        assert(self.current == (self.count % 2 == 1));
+    }
+};
+
 pub const Received = struct {
     space: Space,
     number: u64,
@@ -69,6 +118,7 @@ pub const Path = struct {
     token: [retry_limit]u8 = undefined,
     token_len: u16 = 0,
     levels: [3]Level = @splat(.{}),
+    rotation: Rotation = .{},
 
     pub fn connect(source: Id, destination: Id) Error!Path {
         const original = try ConnectionId.from_slice(&destination);
@@ -134,7 +184,20 @@ pub const Path = struct {
             wire.crypto.derive_packet_keys(secrets.client),
             wire.crypto.derive_packet_keys(secrets.server),
         );
+        if (space == .application) {
+            self.rotation.secrets = secrets;
+            self.rotation.prepare(self.role, level);
+        }
         assert(level.ready);
+    }
+
+    pub fn expire(self: *Path, now: u64, pto: u64) void {
+        const r = &self.rotation;
+        assert(now >= r.now);
+        r.now = now;
+        r.retention = pto *| 3;
+        if (r.prior != null and now >= r.deadline) r.forget();
+        assert(r.prior == null or now < r.deadline);
     }
 
     pub fn ready(self: *const Path, space: Space) bool {
@@ -145,6 +208,10 @@ pub const Path = struct {
 
     pub fn discard(self: *Path, space: Space) void {
         self.levels[@intFromEnum(space)].wipe();
+        if (space == .application) {
+            std.crypto.secureZero(u8, std.mem.asBytes(&self.rotation));
+            self.rotation = .{};
+        }
         if (space == .initial) {
             std.crypto.secureZero(u8, &self.token);
             self.token_len = 0;
@@ -189,22 +256,34 @@ pub const Path = struct {
         if (!app.ready) return error.MissingTrafficKeys;
         const hdr = try wire.parse_short_header(packet, self.source.len);
         if (!std.mem.eql(u8, &self.source, hdr.dcid)) return error.InvalidDestination;
-        const result = try wire.unprotect_short_packet(
-            packet,
+        const hp = try wire.crypto.remove_header_protection(packet, hdr.pn_offset, app.read.hp);
+        const pn = try wire.varint.decode_packet_number(app.largest, hp.truncated_pn, hp.pn_len);
+        const start = hdr.pn_offset + hp.pn_len;
+        if (start + wire.crypto.aead_tag_bytes > packet.len) return error.Truncated;
+        const r = &self.rotation;
+        const change = hp.key_phase != r.current;
+        const older = change and r.first != null and pn < r.first.?;
+        const keys = if (older and r.prior != null)
+            &r.prior.?
+        else if (change) &r.incoming else &app.read;
+        const data = try wire.crypto.decrypt_payload(
             plain,
-            self.source.len,
-            app.largest,
-            &app.read,
+            packet[start..],
+            packet[0..start],
+            pn,
+            keys,
         );
-        if (result.key_phase) return error.UnknownKeyPhase;
-        app.observe(result.packet_number);
+        if (older and r.prior == null) return error.UnknownKeyPhase;
+        if (change and !older) {
+            if (app.largest != null and pn <= app.largest.?) return error.UnknownKeyPhase;
+            if (r.count >= 1 << 22) return error.KeyLimit;
+            r.advance(self.role, app, pn);
+        }
+        if (!older) r.first = @min(r.first orelse pn, pn);
+        app.observe(pn);
         assert(self.fixed);
         assert(app.ready);
-        return .{
-            .space = .application,
-            .number = result.packet_number,
-            .payload = result.plaintext,
-        };
+        return .{ .space = .application, .number = pn, .payload = data };
     }
 
     pub fn capacity(self: *const Path, space: Space) u32 {
@@ -227,7 +306,10 @@ pub const Path = struct {
         assert(payload.len <= self.capacity(space));
         const id = self.target.slice();
         if (space == .application) {
+            // One bounded connection terminates well before the AES-GCM limit.
+            if (number >= 1 << 22) return error.KeyLimit;
             return wire.protect_short_packet(dst, &.{
+                .key_phase = self.rotation.current,
                 .dcid = id,
                 .packet_number = number,
                 .pn_len = 4,
@@ -325,4 +407,62 @@ test "accept a single bound Retry, preserve source and change initial protection
     try testing.expectEqualSlices(u8, &remote, pkt.dcid);
     try testing.expectEqualSlices(u8, &source, pkt.scid);
     try testing.expectEqual(4, pkt.packet_number);
+}
+
+fn incoming(out: *[mtu]u8, id: *const Id, keys: *const Keys, pn: u64, phase: bool) ![]u8 {
+    assert(pn < 10_000);
+    const sealed = try wire.protect_short_packet(out, &.{
+        .dcid = id,
+        .packet_number = pn,
+        .pn_len = 2,
+        .key_phase = phase,
+    }, "payload", keys);
+    assert(sealed.len <= out.len);
+    return out[0..sealed.len];
+}
+
+test "authenticated phase transitions allow reordering and expire after three PTOs" {
+    const src: Id = @splat(1);
+    var client = try Path.connect(src, @splat(2));
+    client.fixed = true;
+    const secrets = Secrets{ .client = @splat(0x24), .server = @splat(0x73) };
+    client.install(.application, secrets);
+    client.expire(0, 1000);
+    var old = wire.crypto.derive_packet_keys(secrets.server);
+    var remote = secrets.server;
+    var local = secrets.client;
+    var out: [mtu]u8 = undefined;
+    var plain: [mtu]u8 = undefined;
+    for (1..33) |i| {
+        const pn = i * 10;
+        const now = 4000 * i;
+        const phase = i % 2 == 1;
+        client.expire(now, 1000);
+        const first = try incoming(&out, &src, &old, pn, !phase);
+        _ = try client.open(first, &plain);
+        remote = wire.crypto.derive_next_secret(remote);
+        local = wire.crypto.derive_next_secret(local);
+        var next = wire.crypto.derive_packet_keys(remote);
+        next.hp = old.hp;
+        const forged = try incoming(&out, &src, &next, pn + 8, phase);
+        forged[forged.len - 1] ^= 0x80;
+        try testing.expectError(error.AuthenticationFailed, client.open(forged, &plain));
+        try testing.expectEqual(i - 1, client.rotation.count);
+        const updated = try incoming(&out, &src, &next, pn + 3, phase);
+        const item = try client.open(updated, &plain);
+        try testing.expectEqualStrings("payload", item.payload);
+        try testing.expectEqual(i, client.rotation.count);
+        try testing.expectEqual(phase, client.rotation.current);
+        const keys = wire.crypto.derive_packet_keys(local);
+        try testing.expectEqual(keys.key, client.levels[2].write.key);
+        client.expire(now + 2999, 1000);
+        _ = try client.open(try incoming(&out, &src, &old, pn + 1, !phase), &plain);
+        try testing.expectEqual(i, client.rotation.count);
+        client.expire(now + 3000, 1000);
+        try testing.expect(client.rotation.prior == null);
+        const late = try incoming(&out, &src, &old, pn + 2, !phase);
+        try testing.expectError(error.AuthenticationFailed, client.open(late, &plain));
+        try testing.expectEqual(i, client.rotation.count);
+        old = next;
+    }
 }

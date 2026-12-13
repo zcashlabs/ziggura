@@ -121,15 +121,16 @@ pub const Workspace = struct {
         count: u32,
         height: u32,
     ) Error!void {
+        const needed = self.needed[0..count];
         var n: u32 = 0;
         while (n < count) {
-            const hash = self.needed[n].hash;
+            const hash = needed[n].hash;
             const parent = pending.get(hash) orelse return error.MissingCoin;
             const t = try tx.Tx.decode(parent.raw);
             var reader = try c.Reader.init(t.outputs);
             var next: u32 = 0;
-            while (n < count and std.mem.eql(u8, &hash, &self.needed[n].hash)) : (n += 1) {
-                const expected = self.needed[n].index;
+            while (n < count and std.mem.eql(u8, &hash, &needed[n].hash)) : (n += 1) {
+                const expected = needed[n].index;
                 assert(expected < t.output_count);
                 if (expected < next) return error.DuplicateConflict;
                 while (next < expected) : (next += 1) _ = try tx.Output.read(&reader);

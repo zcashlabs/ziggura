@@ -71,6 +71,7 @@ pub fn local_params(path: *const packet.Path) Error!params.TransportParameters {
 pub const Stats = struct {
     packets: u32 = 0,
     dropped: u32 = 0,
+    last_drop: ?packet.Error = null,
     duplicates: u32 = 0,
     sent: u32 = 0,
     lost: u32 = 0,
@@ -206,13 +207,16 @@ pub const Transport = struct {
         const input = remaining.*;
         assert(input.len != 0 and input.len <= packet.max_datagram);
         const size = extent(input) catch {
+            self.stats.last_drop = error.UnknownPacket;
             remaining.* = input[input.len..];
             self.stats.dropped +|= 1;
             return null;
         };
         assert(size <= input.len and size != 0);
         remaining.* = input[size..];
-        const received = self.path.open(input[0..size], &self.plain) catch {
+        self.path.expire(now, self.recovery.pto_duration_us(.application));
+        const received = self.path.open(input[0..size], &self.plain) catch |err| {
+            self.stats.last_drop = err;
             self.stats.dropped +|= 1;
             return null;
         };
@@ -254,8 +258,8 @@ pub const Transport = struct {
                 try self.confirm();
             },
             .path_challenge => |value| self.response = value,
-            .connection_close => |close| {
-                self.close_code = close.error_code;
+            .connection_close => |reason| {
+                self.close_code = reason.error_code;
                 return error.ConnectionClosed;
             },
             .new_connection_id => |cid| {
@@ -301,6 +305,7 @@ pub const Transport = struct {
     }
 
     pub fn tick(self: *Transport, now: u64) Error!void {
+        self.path.expire(now, self.recovery.pto_duration_us(.application));
         const timer = self.recovery.loss_timer() orelse return;
         if (timer.deadline_us > now) return;
         const r = try self.recovery.on_timeout(now, &self.lost);
@@ -315,6 +320,22 @@ pub const Transport = struct {
         }
         assert(r.lost_count <= max_sent);
         assert(r.probe_packets <= 2);
+    }
+
+    pub fn close(self: *Transport, out: *[mtu]u8, code: u64) Error![]const u8 {
+        if (!self.confirmed or self.close_code != null) return error.ConnectionClosed;
+        var buffer: [64]u8 = undefined;
+        const frame = wire.Frame{ .connection_close = .{
+            .is_application = true,
+            .error_code = code,
+        } };
+        const data = try frames.encode_frame(&buffer, &frame, .application);
+        const pn = try self.recovery.next_packet_number(.application);
+        const result = try self.path.seal(.application, pn, data, out);
+        self.close_code = code;
+        assert(result.len <= mtu);
+        assert(self.online);
+        return result;
     }
 
     pub fn send(self: *Transport, out: *[mtu]u8, now: u64) Error!?[]const u8 {

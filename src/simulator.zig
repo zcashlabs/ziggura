@@ -201,26 +201,29 @@ pub const Lab = struct {
     }
 
     fn exchange(self: *Lab, fault: Fault) Error!void {
-        const target = self.source.host.catalog.height;
+        const source = &self.source;
+        const follower = &self.follower;
+        const target = source.host.catalog.height;
         var request = try self.handshake(fault, target);
         for (0..max_height + 2) |_| {
-            const reply = try self.deliver(&self.source, request, .none) orelse
+            const reply = try self.deliver(source, request, .none) orelse
                 return error.MissingReply;
             const body = std.mem.eql(u8, reply.command, "block");
-            const chosen = body and self.follower.host.catalog.height + 1 == self.at;
+            const chosen = body and follower.host.catalog.height + 1 == self.at;
             const inject = if (chosen) fault else .none;
-            if (inject == .disk) self.follower.disk.fail_sync_countdown = self.random.below(2);
-            const next = try self.deliver(&self.follower, reply, inject);
+            if (inject == .disk) follower.disk.fail_sync_countdown = self.random.below(2);
+            const next = try self.deliver(follower, reply, inject);
             if (inject == .duplicate) {
-                _ = try self.deliver(&self.follower, reply, .none);
+                _ = try self.deliver(follower, reply, .none);
                 return error.UnexpectedSuccess;
             }
             if (next) |message| {
                 request = message;
             } else {
-                if (!self.follower.protocol.complete()) return error.FailedConvergence;
-                assert(self.follower.host.catalog.height == target);
-                assert(self.source.protocol.served <= target);
+                if (!follower.protocol.complete()) return error.FailedConvergence;
+                assert(follower.host.catalog.height == target);
+                const protocol = &source.protocol;
+                assert(protocol.served <= target);
                 return;
             }
         }

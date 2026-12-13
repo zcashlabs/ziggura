@@ -30,6 +30,8 @@ const help =
     \\  status NETWORK LOG               reopen and verify the selected chain
     \\  import NETWORK LOG BLOCK...      verify and commit from raw block files
     \\  sync NETWORK LOG PORT [HEIGHT]   follow a loopback peer
+    \\  quic NETWORK LOG PORT ID [HEIGHT]  follow an authenticated loopback peer
+    \\  listen NETWORK LOG PORT          serve one authenticated QUIC peer (0 selects a port)
     \\  serve NETWORK LOG PORT           serve one loopback peer (0 selects a port)
     \\  mine regtest LOG COUNT SEED      append reproducible private blocks and print hex
     \\
@@ -93,6 +95,7 @@ fn handshake(args: *std.process.ArgIterator) !void {
     defer connection.close();
     errdefer connection.describe_error();
     try connection.handshake();
+    try connection.finish();
     const actual = connection.client.session.peer_node_id().?;
     const protocol = connection.client.session.negotiated_alpn().?;
     const t = &connection.client.transport;
@@ -161,23 +164,24 @@ fn inspect(network: rules.Network, height: u32, path: []const u8) !void {
     );
 }
 
-const Operation = enum { init, status, import, sync, serve, mine };
-const Params = struct { port: u16 = 0, target: ?u32 = null };
+const Operation = enum { init, status, import, sync, serve, mine, quic, listen };
+const Params = struct { port: u16 = 0, target: ?u32 = null, id: ?[32]u8 = null };
 
 fn options(op: Operation, args: *std.process.ArgIterator) !Params {
     if (op == .import or op == .mine) return .{};
     var params = Params{};
-    if (op == .serve or op == .sync) {
+    if (op == .serve or op == .sync or op == .quic or op == .listen) {
         const port = args.next() orelse return error.MissingPort;
         params.port = try std.fmt.parseUnsigned(u16, port, 10);
-        if (op == .sync and params.port == 0) return error.InvalidPort;
+        if ((op == .sync or op == .quic) and params.port == 0) return error.InvalidPort;
     }
-    if (op == .sync) {
+    if (op == .quic) params.id = try udp.node_id(args.next() orelse return error.MissingNodeId);
+    if (op == .sync or op == .quic) {
         if (args.next()) |height| params.target = try std.fmt.parseUnsigned(u32, height, 10);
     }
     if (args.next() != null) return error.InvalidArguments;
     assert(op != .sync or params.port != 0);
-    assert(params.target == null or op == .sync);
+    assert(params.target == null or op == .sync or op == .quic);
     return params;
 }
 
@@ -224,6 +228,18 @@ fn run_node(op: Operation, args: *std.process.ArgIterator) !void {
         .mine => try mine(&host, args),
         .sync => try progress(try transport.follow(&host, buffers, params.port, params.target)),
         .serve => try progress(try transport.serve(&host, buffers, params.port)),
+        .listen => {
+            const s = try @import("udp_serve.zig").serve(&host, params.port);
+            try print("p2p-v2/5 served {d} headers {d} read {d} wrote {d}\n", .{
+                s.blocks_served, s.headers_served, s.bytes_read, s.bytes_written,
+            });
+        },
+        .quic => {
+            const s = try udp.follow(&host, params.port, params.id.?, params.target);
+            try print("p2p-v2/5 accepted {d} headers {d} read {d} wrote {d}\n", .{
+                s.blocks_accepted, s.headers_received, s.bytes_read, s.bytes_written,
+            });
+        },
     }
     assert(host.head.chain.height == host.catalog.height);
     try print("{s} height {d} hash {s} records {d} entries {d} bytes {d}\n", .{
@@ -281,6 +297,7 @@ fn differential(path: []const u8) !void {
     try print(
         "Matched {d} blocks, {d} transactions, {d} transparent spends, {d} zatoshis in fees.\n" ++
             "Checked {d} Groth16 proofs, {d} Halo 2 proofs and {d} shielded signatures.\n" ++
+            "Mempool admitted and confirmed {d}, fee policy declined {d}.\n" ++
             "Rejected {d} modified authorizations at the expected checks.\n" ++
             "Staged {d} nullifiers. Matched every final note root and pool balance.\n" ++
             "Assumes the supplied coins, anchors, balances and note frontiers.\n" ++
@@ -294,6 +311,8 @@ fn differential(path: []const u8) !void {
             stats.proofs,
             stats.bundles,
             stats.signatures,
+            stats.admitted,
+            stats.policy_rejected,
             stats.rejected,
             stats.nullifiers,
             &c.display(stats.tip),

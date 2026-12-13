@@ -163,18 +163,25 @@ def match(text, hashes):
         raise ValueError("Tip differs", actual, hashes[-1])
 
 
+def get_blocks(ref, source, target):
+    if ref.udp:
+        return zig("quic", ref.profile, source, ref.udp, NODE, target)
+    return zig("sync", ref.profile, source, ref.tcp, target)
+
+
 def follow_and_serve(ref, hashes):
     source = ref.home / "zig.journal"
     dest = ref.home / "downstream.journal"
     zig("init", "regtest", source, verbose=False)
     if len(hashes) >= 3:
         split = len(hashes) // 2
-        match(zig("sync", "regtest", source, ref.tcp, split), hashes[:split])
+        match(get_blocks(ref, source, split), hashes[:split])
         match(zig("status", "regtest", source, verbose=False), hashes[:split])
-    match(zig("sync", "regtest", source, ref.tcp, len(hashes)), hashes)
+    match(get_blocks(ref, source, len(hashes)), hashes)
     match(zig("status", "regtest", source), hashes)
     zig("init", "regtest", dest, verbose=False)
-    cmd = [BINARY, "serve", "regtest", source, "0"]
+    service = "listen" if ref.udp else "serve"
+    cmd = [BINARY, service, ref.profile, source, "0"]
     with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as peer:
         try:
             if not select.select([peer.stdout], [], [], 40)[0]:
@@ -183,7 +190,10 @@ def follow_and_serve(ref, hashes):
             if ready[:2] != ["listening", LOOP]:
                 raise RuntimeError(ready, peer.poll())
             port = int(ready[2])
-            match(zig("sync", "regtest", dest, port), hashes)
+            if ref.udp:
+                match(zig("quic", ref.profile, dest, port, ready[3], len(hashes)), hashes)
+            else:
+                match(zig("sync", ref.profile, dest, port), hashes)
             output, error = peer.communicate(timeout=20)
             if peer.returncode != 0:
                 raise RuntimeError(error)
@@ -193,7 +203,9 @@ def follow_and_serve(ref, hashes):
         finally:
             terminate(peer)
     match(zig("status", "regtest", dest, verbose=False), hashes)
-    print("MATCH  Zakura -> Zig -> Zig after restart", len(hashes), hashes[-1], flush=True)
+    medium = "QUIC" if ref.udp else "TCP"
+    print("MATCH ", medium, "Zakura -> Zig -> Zig after restart",
+          len(hashes), hashes[-1], flush=True)
 
 
 def fork_test(ref, known, depth):
@@ -257,6 +269,8 @@ def main():
     parser.add_argument("--modern", action="store_true")
     parser.add_argument("--shielded", action="store_true")
     args = parser.parse_args()
+    if args.quic and (args.fork or args.return_trip):
+        parser.error("--fork and --return-trip currently use legacy TCP")
     BINARY = args.bin.resolve(strict=True)
     LAB.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=LAB, prefix="private-") as work:

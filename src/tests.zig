@@ -16,6 +16,9 @@ test {
     _ = @import("quic_loss.zig");
     _ = @import("quic_tls.zig");
     _ = @import("quic.zig");
+    _ = @import("quic_listener.zig");
+    _ = @import("v2_exchange.zig");
+    _ = @import("v2_link.zig");
     _ = @import("mlkem.zig");
     _ = @import("mldsa.zig");
     _ = @import("policy.zig");
