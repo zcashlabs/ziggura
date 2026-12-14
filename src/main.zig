@@ -28,6 +28,7 @@ const help =
     \\  inspect NETWORK HEIGHT PATH      inspect a raw block and proof of work
     \\
     \\  handshake PEER NODE_ID           verify a p2p-v2/5 peer over QUIC
+    \\  propagate SEED [CASES]            test discovery, relay and propagation together
     \\  swarm SEED [CASES]                exercise simultaneous QUIC clients and faults
     \\  chaos SEED [CASES [strict]]       exercise authenticated QUIC with packet faults
     \\  verify NETWORK LOG               check journal, catalog, coins, notes and balances
@@ -108,6 +109,7 @@ fn dispatch() !void {
         return inspect(network, height, path);
     }
     if (std.mem.eql(u8, operation, "proptest")) return proptest(&args);
+    if (std.mem.eql(u8, operation, "propagate")) return propagate(&args);
     if (std.mem.eql(u8, operation, "swarm")) return swarm(&args);
     if (std.mem.eql(u8, operation, "chaos")) return chaos(&args);
     if (std.mem.eql(u8, operation, "simulate")) return simulation(&args);
@@ -788,5 +790,40 @@ fn swarm(args: *std.process.ArgIterator) !void {
     });
     try print("Packets {d} dropped {d} duplicates {d} corrupt {d} reordered {d}\nDigest {x}\n", .{
         s.packets, s.dropped, s.duplicated, s.corrupted, s.reordered, s.digest,
+    });
+}
+
+fn propagate(args: *std.process.ArgIterator) !void {
+    const lab = @import("propagation_lab.zig");
+    const value = args.next() orelse return error.MissingSeed;
+    const seed = try std.fmt.parseUnsigned(u64, value, 0);
+    const count = try std.fmt.parseUnsigned(u32, args.next() orelse "32", 10);
+    if (args.next() != null) return error.InvalidArguments;
+    if (count == 0 or count > lab.max_cases) return error.InvalidCaseCount;
+    const runner = try lab.Runner.create(std.heap.page_allocator);
+    defer runner.destroy(std.heap.page_allocator);
+    const s = runner.run_cases(seed, count) catch |err| {
+        if (runner.failing_seed()) |failed| {
+            std.debug.print("Replay with propagate {d} 1\n", .{failed});
+        }
+        return err;
+    };
+    const r = &s.receipts;
+    const net = &s.network;
+    assert(s.seed == seed and s.cases == count);
+    assert(s.blocks >= @as(u64, count) * lab.blocks_per_case);
+    assert(s.accepted == s.blocks and s.accepted == r.bp_accepted + r.sync_accepted);
+    try print("Propagation seed {d} cases {d} expected {d} accepted {d}\n", .{
+        s.seed, s.cases, s.blocks, s.accepted,
+    });
+    try print("BPv1 accepted {d} recovered {d} fallbacks {d} part requests {d} parts {d}\n", .{
+        r.bp_accepted, r.bp_recovered, r.bp_fallbacks, r.bp_requests_sent, r.bp_parts_received,
+    });
+    try print("Sync accepted {d} relayed transactions {d} signed peers {d}\n", .{
+        r.sync_accepted, r.txs_relayed, r.discovery_peers_learned,
+    });
+    try print("Sent {d} dropped {d} reordered {d} duplicated {d} probes {d}\nDigest {x}\n", .{
+        net.packets_sent, net.packets_lost, net.packets_reordered, net.packets_duplicated,
+        net.probes_sent,  s.digest,
     });
 }

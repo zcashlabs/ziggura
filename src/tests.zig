@@ -34,6 +34,7 @@ test {
     _ = @import("v7_model.zig");
     _ = @import("fork_model.zig");
     _ = @import("bp_model.zig");
+    _ = @import("propagation_lab.zig");
     _ = @import("bp_seeds.zig");
     _ = @import("v7_admission.zig");
     _ = @import("nu8_funding.zig");
