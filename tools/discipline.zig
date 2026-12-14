@@ -17,13 +17,13 @@ pub const Issue = enum {
 };
 
 const devices = [_][]const u8{
-    "main.zig",   "transport.zig",  "udp.zig",         "udp_serve.zig",
-    "daemon.zig", "daemon_udp.zig", "daemon_path.zig", "daemon_clients.zig",
+    "cli/root.zig",      "daemon/tcp.zig",       "daemon/udp/client.zig", "daemon/udp/serve.zig",
+    "daemon/server.zig", "daemon/datagrams.zig", "daemon/path.zig",       "daemon/clients.zig",
 };
 
 // The simulator and executable reserve their storage before driving the core.
 const startup = [_][]const u8{
-    "main.zig", "daemon.zig", "udp.zig", "udp_serve.zig", "powercut.zig", "test_pages.zig",
+    "cli/root.zig", "daemon/server.zig", "daemon/udp/client.zig", "daemon/udp/serve.zig", "sim/powercut.zig", "testing/pages.zig",
 };
 
 fn one_of(value: []const u8, choices: []const []const u8) bool {
@@ -35,15 +35,28 @@ fn one_of(value: []const u8, choices: []const []const u8) bool {
     return false;
 }
 
-fn local_import(quoted: []const u8) bool {
+fn local_import(path: []const u8, quoted: []const u8) bool {
     if (quoted.len <= 2 or quoted[0] != '"' or quoted[quoted.len - 1] != '"') return false;
     const name = quoted[1 .. quoted.len - 1];
     if (one_of(name, &.{ "builtin", "std" })) return true;
     if (name[0] == '/' or std.mem.indexOfAny(u8, name, "\\:") != null) return false;
     if (!std.mem.endsWith(u8, name, ".zig")) return false;
-    var parts = std.mem.splitScalar(u8, name, '/');
+    // Only canonical sibling and parent paths within src are permitted.
+    var rest = name;
+    var depth = std.mem.count(u8, path, "/");
+    while (std.mem.startsWith(u8, rest, "../")) {
+        if (depth == 0) return false;
+        rest = rest[3..];
+        depth -= 1;
+    }
+    var parts = std.mem.splitScalar(u8, rest, '/');
     while (parts.next()) |part| {
         if (part.len == 0 or eql(u8, part, "..") or eql(u8, part, ".")) return false;
+    }
+    // A cross-subsystem import must go through its public entry point.
+    if (depth == 0 and std.mem.indexOfScalar(u8, rest, '/') != null) {
+        const first = std.mem.indexOfScalar(u8, rest, '/').?;
+        if (!eql(u8, rest[first..], "/root.zig")) return false;
     }
     assert(name.len >= 4);
     assert(name[0] != '/');
@@ -101,7 +114,7 @@ fn builtin_ref(ast: *const Ast, path: []const u8, i: I) ?Issue {
         return .external_dependency;
     }
     const quoted = ast.tokenSlice(i + 2);
-    if (!local_import(quoted)) return .external_dependency;
+    if (!local_import(path, quoted)) return .external_dependency;
     assert(ast.tokenTag(i + 1) == .l_paren);
     const end = if (ast.tokenTag(i + 3) == .comma) i + 4 else i + 3;
     if (end >= ast.tokens.len or ast.tokenTag(end) != .r_paren) return .external_dependency;
@@ -169,7 +182,12 @@ test "reject external dependencies and runtime safety overrides" {
     try check(source, "comptime { @setRuntimeSafety(false); }", .runtime_safety_override);
     try check(source, "const s = extern struct { h: u32 };", null);
     try check(source, "const u = extern union { h: u32 };", null);
-    try check(source, "const p = @import(\"bls12/fp.zig\");", null);
+    try check("crypto/bls12/root.zig", "const p = @import(\"fp.zig\");", null);
+    try check("crypto/root.zig", "const p = @import(\"bls12/fp.zig\");", null);
+    try check("state/ledger.zig", "const c = @import(\"../chain/root.zig\");", null);
+    try check("state/ledger.zig", "const c = @import(\"../chain/rules.zig\");", .external_dependency);
+    try check("state/ledger.zig", "const c = @import(\"../../root.zig\");", .external_dependency);
+    try check(source, "const p = @import(\"a/../b.zig\");", .external_dependency);
 }
 
 test "pure code receives explicit clocks, entropy and memory" {
@@ -182,10 +200,10 @@ test "pure code receives explicit clocks, entropy and memory" {
     try check(source, "const m = std.time.us_per_ms;", null);
     try check(source, "const a = std.crypto.hash;", null);
     try check(source, "const b = std.Random;", null);
-    try check("daemon.zig", "const r = std.crypto.random;", null);
-    try check("daemon.zig", "const t = std.time.timestamp;", null);
-    try check("main.zig", "const a = std.heap.page_allocator;", null);
-    try check("daemon.zig", "fn a() void { while (true) {} }", .unconditional_loop);
+    try check("daemon/server.zig", "const r = std.crypto.random;", null);
+    try check("daemon/server.zig", "const t = std.time.timestamp;", null);
+    try check("cli/root.zig", "const a = std.heap.page_allocator;", null);
+    try check("daemon/server.zig", "fn a() void { while (true) {} }", .unconditional_loop);
     try check(source, "fn a() void { while (work) {} }", null);
     try check(source, "// std.crypto.random\nconst a = \"while (true)\";", null);
 }

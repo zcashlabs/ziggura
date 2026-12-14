@@ -1,7 +1,7 @@
 """Extract deterministic Halo 2 Orchard/Ironwood proof test fixtures.
 
 Produces compact self-describing binary fixtures (`HALO0001`) from local Zcash
-mainnet block data (`src/testdata/main-*.bin`, `fixtures/nu7.zref`) and optionally
+mainnet block data (`src/testdata/mainnet/main-*.bin`, `fixtures/nu7.zref`) and optionally
 from Orchard `circuit_proof_test_case_*.bin` files.
 
 Fixture layout:
@@ -236,27 +236,27 @@ def encode_fixture(version: int, bundle: dict) -> bytes:
 
 
 def pack_all(root: Path) -> None:
-    """Generate the repository's committed src/testdata/halo-proof-*.bin fixtures."""
+    """Generate the repository's committed src/testdata/halo2/halo-proof-*.bin fixtures."""
     testdata = root / "src" / "testdata"
     specs = [
         (
             "halo-proof-insecure-2.bin",
             VERSION_INSECURE,
-            (testdata / "main-1687121.bin").read_bytes(),
+            (testdata / "mainnet" / "main-1687121.bin").read_bytes(),
             3,
             "orchard",
         ),
         (
             "halo-proof-post-nu6-3-1.bin",
             VERSION_POST_NU6_3,
-            (testdata / "main-3543338.bin").read_bytes(),
+            (testdata / "mainnet" / "main-3543338.bin").read_bytes(),
             1,
             "ironwood",
         ),
         (
             "halo-proof-post-nu6-3-2.bin",
             VERSION_POST_NU6_3,
-            (testdata / "main-3543338.bin").read_bytes(),
+            (testdata / "mainnet" / "main-3543338.bin").read_bytes(),
             2,
             "ironwood",
         ),
@@ -270,7 +270,7 @@ def pack_all(root: Path) -> None:
         (
             "halo-proof-post-nu6-3-4.bin",
             VERSION_POST_NU6_3,
-            (testdata / "main-3543405.bin").read_bytes(),
+            (testdata / "mainnet" / "main-3543405.bin").read_bytes(),
             1,
             "ironwood",
         ),
@@ -278,7 +278,7 @@ def pack_all(root: Path) -> None:
     for name, version, block, tx_index, pool in specs:
         bundle = parse_block_bundle(block, tx_index, pool)
         blob = encode_fixture(version, bundle)
-        dest = testdata / name
+        dest = testdata / "halo2" / name
         dest.write_bytes(blob)
         digest = hashlib.sha256(blob).hexdigest()[:16]
         print(f"{dest.name}: {len(blob)} bytes, version={version}, actions={bundle['count']}, sha256={digest}")

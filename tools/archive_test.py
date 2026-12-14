@@ -156,7 +156,7 @@ def main():
     binary = args.bin.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="zig-archive-") as directory:
         root = Path(directory)
-        exercise(binary, root, "modern", Path("src/testdata/regtest-nu8.bin"), args.sockets)
+        exercise(binary, root, "modern", Path("src/testdata/regtest/regtest-nu8.bin"), args.sockets)
         if not args.modern_only:
             exercise(binary, root, "mainnet", args.mainnet, args.sockets)
 

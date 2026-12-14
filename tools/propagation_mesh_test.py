@@ -5,7 +5,7 @@ Provenance:
 - Reuses isolated daemon lifecycle, NU8 v7 spend, and BPv1 peer helpers from local
   `tools/daemon_test.py`, `tools/relay_test.py`, and `tools/propagation_test.py`.
 - BPv1 multi-hop push, HAVE/WANT (`requests_sent`/`requests_received`), and empty-block
-  counter semantics match local `src/bp_mesh.zig`, `src/bp_session.zig`, and Zakura BPv1
+  counter semantics match local `src/p2p/propagation/mesh.zig`, `src/p2p/propagation/session.zig`, and Zakura BPv1
   (`docs/specs/bpv1.md`, MIT OR Apache-2.0).
 """
 

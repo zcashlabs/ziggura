@@ -106,7 +106,7 @@ def failover(binary, root, source):
     chain = root / "consumer"
     for path in (other, chain):
         run(binary, "init", path, network="modern")
-    run(binary, "load", other, "src/testdata/regtest-nu8.bin", network="modern")
+    run(binary, "load", other, "src/testdata/regtest/regtest-nu8.bin", network="modern")
     with serve(binary, other, network="modern") as second, \
             socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as v4, \
             socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as v6, \
@@ -152,7 +152,7 @@ def main():
         root = Path(directory)
         chain = root / "source"
         run(binary, "init", chain, network="modern")
-        run(binary, "load", chain, "src/testdata/regtest-nu8.bin", network="modern")
+        run(binary, "load", chain, "src/testdata/regtest/regtest-nu8.bin", network="modern")
         expected = run(binary, "fingerprint", chain, network="modern")
         with serve(binary, chain, network="modern") as api:
             assert api.call("getblockcount") == 33

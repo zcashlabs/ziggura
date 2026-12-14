@@ -17,7 +17,7 @@ def block_work(raw):
 
 
 def harder_block():
-    raw = bytearray((interop.ROOT / "src/testdata/regtest-1.bin").read_bytes())
+    raw = bytearray((interop.ROOT / "src/testdata/regtest/regtest-1.bin").read_bytes())
     assert raw[104:108] == bytes.fromhex("0f0f0f20")
     raw[104:108] = (0x1F07FFFF).to_bytes(4, "little")
     digest = sha256(sha256(raw[:177]).digest()).digest()[::-1].hex()

@@ -16,7 +16,7 @@ from archive_test import invoke, split
 from daemon_test import serve
 
 ROOT = Path(__file__).resolve().parents[1]
-STREAM = ROOT / "src/testdata/regtest-nu8.bin"
+STREAM = ROOT / "src/testdata/regtest/regtest-nu8.bin"
 SECTOR = 512
 SLOTS = (0, 4096)
 START = 8192

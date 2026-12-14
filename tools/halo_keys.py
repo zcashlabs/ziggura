@@ -5,7 +5,7 @@ Reads public protocol data from `../common/crates/` (licensed MIT OR Apache-2.0,
 https://github.com/zakura-core/common; upstream Halo 2 / Orchard / Pasta Curves by
 Electric Coin Company and Zcash contributors, MIT OR Apache-2.0), validates every
 point and representative mathematically from first principles, and emits compact
-canonical binary fixtures under `src/testdata/halo-key-*.bin`.
+canonical binary fixtures under `src/params/halo2/halo-key-*.bin`.
 
 No Rust runtime or third-party Python packages are required.
 """
@@ -390,7 +390,7 @@ def main() -> int:
     common_root = repo_root.parent / "common" / "crates"
     raw_dir = common_root / "sensei" / "data" / "raw"
     orchard_dir = common_root / "orchard" / "src" / "circuit_data"
-    out_dir = repo_root / "src" / "testdata"
+    out_dir = repo_root / "src" / "params" / "halo2"
 
     # 1. Load and validate SRS coefficient bases and auxiliary generators.
     coefficients = read_raw_points(raw_dir / "srs-coefficient-bases.points", DOMAIN_N)
@@ -434,7 +434,7 @@ def main() -> int:
     assert len(sets["post-nu6-3"] | sets["fixed"] | sets["insecure"]) == 77
     assert len(set(REPRESENTATIVES.values())) == 3
 
-    # 5. Write canonical compact binary fixtures under src/testdata/halo-key-*.bin.
+    # 5. Write canonical compact binary fixtures under src/params/halo2/halo-key-*.bin.
     srs_bytes = pack_points(coefficients + instances + [BLIND_GENERATOR, IPA_GENERATOR])
     assert len(srs_bytes) == (DOMAIN_N + INSTANCE_COUNT + 2) * 32
     srs_path = out_dir / "halo-key-srs.bin"

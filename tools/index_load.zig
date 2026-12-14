@@ -1,10 +1,10 @@
 //! Opt-in capacity check for one production-size state index (about 11 GiB).
-//! tools/zig run -O ReleaseSafe --dep index -Mroot=tools/index_load.zig -Mindex=src/index.zig
+//! tools/zig run -O ReleaseSafe --dep zakura -Mroot=tools/index_load.zig -Mzakura=src/root.zig
 //! The first two counts use the NU7 fixture's tree sizes. All keys are synthetic.
 //! The remaining load is a stress case. It is not a count of historical Sapling spends.
 const std = @import("std");
 const assert = std.debug.assert;
-const index = @import("index");
+const index = @import("zakura").state.index;
 const zero: index.Hash = @splat(0);
 const orchard = 50_480_873;
 const ironwood = 1_050_414;

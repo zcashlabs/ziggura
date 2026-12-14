@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-STREAM = ROOT / "src/testdata/regtest-nu8.bin"
+STREAM = ROOT / "src/testdata/regtest/regtest-nu8.bin"
 MODERN_STATE = b"18243c9472229f469e21bc81df62582e90c46336cac13abb49502ba35f8305a5"
 
 

@@ -119,7 +119,7 @@ def check_blocks(stock, raw):
     stream = BytesIO(raw)
     for height in range(HEIGHT + 1):
         if height == 0:
-            body = (ROOT / "src/testdata/main-0.bin").read_bytes()
+            body = (ROOT / "src/testdata/mainnet/main-0.bin").read_bytes()
         else:
             body = take(stream, number(stream, 4))
         digest = block_id(body)[::-1].hex()

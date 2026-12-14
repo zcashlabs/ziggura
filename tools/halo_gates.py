@@ -910,7 +910,7 @@ def main() -> int:
     parser.add_argument(
         "--out",
         type=pathlib.Path,
-        default=pathlib.Path("src/testdata/halo-gate-vectors.bin"),
+        default=pathlib.Path("src/testdata/halo2/halo-gate-vectors.bin"),
         help="Output binary test vector file.",
     )
     args = parser.parse_args()

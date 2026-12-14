@@ -11,7 +11,7 @@ Reads public Zcash Groth16 verifying keys (no proving parameters, no secrets):
 
 Validates SHA-256 digests, Bellman VerifyingKey binary structure, canonical Fp/Fp2
 coordinates, BLS12-381 E1/E2 curve equations, non-identity invariants, and exact prime-order
-G1/G2 subgroup membership before writing canonical fixtures under `src/testdata/groth16-*.bin`.
+G1/G2 subgroup membership before writing canonical fixtures under `src/params/groth16-*.bin`.
 """
 
 from __future__ import annotations
@@ -42,21 +42,21 @@ KEYS = (
     (
         "sapling-spend",
         "../common/crates/sapling-crypto/src/circuit/bundled/spend.vk",
-        "src/testdata/groth16-sapling-spend.bin",
+        "src/params/groth16-sapling-spend.bin",
         8,
         "e0e847a3937ce78989e3416e908439a1d853287863645095d5e2bbadeeec9869",
     ),
     (
         "sapling-output",
         "../common/crates/sapling-crypto/src/circuit/bundled/output.vk",
-        "src/testdata/groth16-sapling-output.bin",
+        "src/params/groth16-sapling-output.bin",
         6,
         "d7a655f6f58745f17bf5344682d25d15967e39b575d072335e14ace0a871bd0c",
     ),
     (
         "sprout",
         "../zakura/crates/zakura-consensus/src/primitives/groth16/sprout-groth16.vk",
-        "src/testdata/groth16-sprout.bin",
+        "src/params/groth16-sprout.bin",
         10,
         "4f8894d5456596e912d8a55c138c155f338131ea4ec747847b5dd6dba5efabdc",
     ),
