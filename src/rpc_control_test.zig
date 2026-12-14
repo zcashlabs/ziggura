@@ -24,6 +24,7 @@ const ledger = @import("ledger.zig");
 const node = @import("node.zig");
 const journal = @import("journal.zig");
 const tx_lookup = @import("tx_lookup.zig");
+const tx_archive = @import("tx_archive.zig");
 const txpool = @import("txpool.zig");
 const v7 = @import("v7.zig");
 const v7_pq = @import("v7_ledger_pq.zig");
@@ -1208,4 +1209,399 @@ test "two-bank tx_lookup.Window getblockstats and getchaintxstats across bank ro
     const ct7 = try ctrl.compute_chain_tx_stats_window(&cat, &win, .{ .nblocks = 4 });
     try testing.expectEqual(@as(u64, 11), ct7.txcount);
     try testing.expectEqual(@as(u64, 7), ct7.window_tx_count.?);
+
+    // Full-catalog tx_archive.Archive resolves evicted height-1 prevout in block 6 AND matches
+    // full tx_lookup.Index and two-bank Window byte-for-byte on block 7 and getchaintxstats!
+    const arch_limits: tx_archive.Limits = .{ .buckets = 64, .entries = 256, .blocks = 32 };
+    const arch_bytes = try testing.allocator.alloc(u8, try tx_archive.needed_bytes(arch_limits));
+    defer testing.allocator.free(arch_bytes);
+    var arch = try tx_archive.Archive.init(try tx_archive.bind(arch_bytes, arch_limits), 0x7a);
+    try arch.rebuild_from_catalog(&cat);
+
+    const lkp_mem = try testing.allocator.create(SmallLookupMem);
+    defer testing.allocator.destroy(lkp_mem);
+    var full_lkp = lkp_mem.init(0x55);
+    try full_lkp.rebuild_from_catalog(&cat);
+
+    // Block 6 spends cb1:0 (height 1, evicted from Window) -> Archive resolves exact 15_000!
+    var j6_arch_buf: [4096]u8 = undefined;
+    var j6_full_buf: [4096]u8 = undefined;
+    const j6_arch = try ctrl.encode_block_stats_archive(
+        work,
+        &cat,
+        &head,
+        &arch,
+        .{ .target = .{ .height = 6 } },
+        &j6_arch_buf,
+    );
+    const j6_full = try ctrl.encode_block_stats(
+        work,
+        &cat,
+        &head,
+        &full_lkp,
+        .{ .target = .{ .height = 6 } },
+        &j6_full_buf,
+    );
+    try testing.expectEqualStrings(j6_full, j6_arch);
+    const s6_arch = try ctrl.compute_block_stats_archive(
+        work,
+        &cat,
+        &head,
+        &arch,
+        .{ .height = 6 },
+    );
+    try testing.expect(s6_arch.fees_available);
+    try testing.expectEqual(@as(u64, 15_000), s6_arch.totalfee);
+
+    // Block 7 matches two-bank Window and full Index byte-for-byte.
+    var j7_arch_buf: [4096]u8 = undefined;
+    var j7_win_buf: [4096]u8 = undefined;
+    const j7_arch = try ctrl.encode_block_stats_archive(
+        work,
+        &cat,
+        &head,
+        &arch,
+        .{ .target = .{ .height = 7 } },
+        &j7_arch_buf,
+    );
+    const j7_win = try ctrl.encode_block_stats_window(
+        work,
+        &cat,
+        &head,
+        &win,
+        .{ .target = .{ .height = 7 } },
+        &j7_win_buf,
+    );
+    try testing.expectEqualStrings(j7_win, j7_arch);
+
+    // getchaintxstats_archive matches Window and full Index byte-for-byte.
+    var ct_arch_buf: [2048]u8 = undefined;
+    var ct_win_buf: [2048]u8 = undefined;
+    const ct_arch = try ctrl.encode_chain_tx_stats_archive(
+        &cat,
+        &arch,
+        .{ .nblocks = 4 },
+        &ct_arch_buf,
+    );
+    const ct_win = try ctrl.encode_chain_tx_stats_window(
+        &cat,
+        &win,
+        .{ .nblocks = 4 },
+        &ct_win_buf,
+    );
+    try testing.expectEqualStrings(ct_win, ct_arch);
+}
+
+test "tx_archive high-height O(1) getchaintxstats, sync errors, probe cap, and prevout guard" {
+    const work = try testing.allocator.create(ctrl.Workspace);
+    defer testing.allocator.destroy(work);
+    work.init();
+    const rwork = try testing.allocator.create(regtest.Workspace);
+    defer testing.allocator.destroy(rwork);
+    const pool_mem = try testing.allocator.create(SmallPoolMem);
+    defer testing.allocator.destroy(pool_mem);
+
+    // Part A: High-height (> max_txstats_window = 16_384) O(1) getchaintxstats via Archive.
+    const hi_tip: u32 = ctrl.max_txstats_window + 500;
+    const hi_entries = try testing.allocator.alloc(catalog.Entry, hi_tip + 1);
+    defer testing.allocator.free(hi_entries);
+    var hi_bodies: [16_384]u8 = undefined;
+    var hi_cat = try catalog.Catalog.init(.mainnet, hi_entries, &hi_bodies);
+
+    const m1 = @embedFile("testdata/main-1.bin");
+    const m3 = @embedFile("testdata/main-3.bin");
+    const m1_p = try block.Parsed.parse(m1, .mainnet);
+    const m3_p = try block.Parsed.parse(m3, .mainnet);
+
+    const off1: u64 = hi_cat.used;
+    @memcpy(hi_bodies[@intCast(off1)..][0..m1.len], m1);
+    hi_cat.used += m1.len;
+    const off3: u64 = hi_cat.used;
+    @memcpy(hi_bodies[@intCast(off3)..][0..m3.len], m3);
+    hi_cat.used += m3.len;
+
+    const start_h: u32 = hi_tip - 100;
+    const def_start_h: u32 = hi_tip - ctrl.default_txstats_window;
+    hi_cat.entries[def_start_h] = .{
+        .hash = m1_p.header.hash,
+        .start = off1,
+        .len = @intCast(m1.len),
+        .header_len = @intCast(m1_p.header.raw.len),
+    };
+    hi_cat.entries[start_h] = hi_cat.entries[def_start_h];
+    hi_cat.entries[hi_tip] = .{
+        .hash = m3_p.header.hash,
+        .start = off3,
+        .len = @intCast(m3.len),
+        .header_len = @intCast(m3_p.header.raw.len),
+    };
+    hi_cat.height = hi_tip;
+
+    // Bind a compact Archive matching hi_cat with exact cumulative counts at sampled heights.
+    const hi_limits: tx_archive.Limits = .{
+        .buckets = 16,
+        .entries = hi_tip + 5_000,
+        .blocks = hi_tip + 1,
+    };
+    const hi_mem = try testing.allocator.alloc(u8, try tx_archive.needed_bytes(hi_limits));
+    defer testing.allocator.free(hi_mem);
+    var hi_arch = try tx_archive.Archive.init(try tx_archive.bind(hi_mem, hi_limits), 0xab);
+    hi_arch.network = .mainnet;
+    hi_arch.genesis_hash = hi_cat.entries[0].hash;
+    hi_arch.tip_hash_bytes = hi_cat.entries[hi_tip].hash;
+    hi_arch.block_count = hi_tip + 1;
+    hi_arch.entry_count = hi_tip + 3_000;
+    hi_arch.blocks[0] = .{
+        .tx_end = 1,
+        .hash = hi_cat.entries[0].hash,
+    };
+    hi_arch.blocks[def_start_h] = .{
+        .tx_end = def_start_h + 1_000,
+        .hash = hi_cat.entries[def_start_h].hash,
+    };
+    hi_arch.blocks[start_h] = .{
+        .tx_end = start_h + 2_600,
+        .hash = hi_cat.entries[start_h].hash,
+    };
+    hi_arch.blocks[hi_tip] = .{
+        .tx_end = hi_arch.entry_count,
+        .hash = hi_cat.entries[hi_tip].hash,
+    };
+
+    // O(1) getchaintxstats succeeds at tip > 16_384 (explicit nblocks=100 and default nblocks=null)
+    // while null lookup still fails closed with IndexOutOfSync.
+    var hi_json_buf: [2048]u8 = undefined;
+    const hi_json = try ctrl.encode_chain_tx_stats_archive(
+        &hi_cat,
+        &hi_arch,
+        .{ .nblocks = 100 },
+        &hi_json_buf,
+    );
+    var p_hi = try parse_validated_object(hi_json);
+    defer p_hi.deinit();
+    try testing.expectEqual(@as(i64, hi_tip + 3_000), p_hi.obj().get("txcount").?.integer);
+    try testing.expectEqual(@as(i64, 500), p_hi.obj().get("window_tx_count").?.integer);
+    try testing.expectEqual(
+        @as(i64, hi_tip),
+        p_hi.obj().get("window_final_block_height").?.integer,
+    );
+    const st_tip = try ctrl.compute_chain_tx_stats_archive(&hi_cat, &hi_arch, .{ .nblocks = 100 });
+    try testing.expectEqual(@as(u64, hi_tip + 3_000), st_tip.txcount);
+    try testing.expectEqual(@as(u64, 500), st_tip.window_tx_count.?);
+    try testing.expectEqual(hi_tip, st_tip.window_final_block_height);
+    const want_dt: i64 = @as(i64, m3_p.header.time) - @as(i64, m1_p.header.time);
+    try testing.expectEqual(want_dt, st_tip.window_interval.?);
+    if (want_dt > 0) {
+        try testing.expectApproxEqRel(
+            500.0 / @as(f64, @floatFromInt(want_dt)),
+            st_tip.txrate.?,
+            1e-12,
+        );
+    }
+    const st_def = try ctrl.compute_chain_tx_stats_archive(&hi_cat, &hi_arch, .{});
+    try testing.expectEqual(ctrl.default_txstats_window, st_def.window_block_count);
+    try testing.expectEqual(@as(u64, hi_tip + 3_000), st_def.txcount);
+    try testing.expectEqual(
+        @as(u64, ctrl.default_txstats_window + 2_000),
+        st_def.window_tx_count.?,
+    );
+
+    // nblocks > 16_384 still fails closed with error.WindowTooLarge even on full Archive!
+    try testing.expectError(
+        error.WindowTooLarge,
+        ctrl.compute_chain_tx_stats_archive(
+            &hi_cat,
+            &hi_arch,
+            .{ .nblocks = ctrl.max_txstats_window + 1 },
+        ),
+    );
+    try testing.expectError(
+        error.IndexOutOfSync,
+        ctrl.compute_chain_tx_stats(&hi_cat, null, .{ .nblocks = 100 }),
+    );
+
+    // Corrupt non-monotonic tx_end -> error.CorruptIndex; tampered hash -> IndexOutOfSync.
+    const saved_start = hi_arch.blocks[start_h];
+    hi_arch.blocks[start_h].tx_end = hi_arch.entry_count;
+    hi_arch.blocks[hi_tip].tx_end = hi_arch.entry_count - 1;
+    try testing.expectError(
+        error.CorruptIndex,
+        ctrl.compute_chain_tx_stats_archive(&hi_cat, &hi_arch, .{ .nblocks = 100 }),
+    );
+    hi_arch.blocks[hi_tip].tx_end = hi_arch.entry_count;
+    hi_arch.blocks[start_h] = saved_start;
+    hi_arch.blocks[start_h].hash[0] ^= 0xff;
+    try testing.expectError(
+        error.IndexOutOfSync,
+        ctrl.compute_chain_tx_stats_archive(&hi_cat, &hi_arch, .{ .nblocks = 100 }),
+    );
+    hi_arch.blocks[start_h] = saved_start;
+
+    // Part B: Empty, behind, wrong-network, forked, probe-limited, and future-prevout guards.
+    var reg_entries: [8]catalog.Entry = undefined;
+    var reg_bodies: [32_768]u8 = undefined;
+    var rcat = try catalog.Catalog.init(.regtest, &reg_entries, &reg_bodies);
+    var imem: TinyIdxMem = undefined;
+    var ridx = imem.init(rcat.tip());
+    var rhead = try ledger.State.init(.regtest, &ridx);
+    const now: u64 = std.math.maxInt(u32);
+    var b_buf: [4096]u8 = undefined;
+    var tx_buf: [256]u8 = undefined;
+
+    // Height 1: coinbase cb1;
+    // Height 2: spends tx_future (which only appears at height 3 -> rejected by the
+    //           prevout height <= block_height guard, never crediting height 3 to height 2);
+    // Height 3: includes tx_future spending cb1:0 (exact fee 10_000).
+    const rb1_raw = try regtest.candidate(&rhead, .{ .nonce = 1, .tag = 1 }, &b_buf);
+    const rb1 = try block.Parsed.parse(rb1_raw, .regtest);
+    try rhead.chain.advance(&rb1.header, now);
+    rcat.publish(&rb1, rb1_raw);
+    const rcb1 = try first_txid_of(&rb1);
+
+    var future_tx_buf: [256]u8 = undefined;
+    const future_tx = try build_v4_spend(&future_tx_buf, rcb1, 0, 624_990_000);
+    var fr = try c.Reader.init(future_tx);
+    const future_decoded = try tx.Tx.read(&fr);
+    const future_txid = @import("digest.zig").ids(&future_decoded).txid;
+
+    var p2 = pool_mem.init();
+    const early_tx = try build_v4_spend(&tx_buf, future_txid, 0, 624_980_000);
+    _ = try p2.insert_bytes(early_tx, .{ .fee = 10_000, .added_height = 1 }, 2);
+    const rb2_raw = try regtest.template(&rhead, .{ .nonce = 2, .tag = 2 }, &p2, rwork, &b_buf);
+    const rb2 = try block.Parsed.parse(rb2_raw, .regtest);
+    try rhead.chain.advance(&rb2.header, now);
+    rcat.publish(&rb2, rb2_raw);
+
+    var p3 = pool_mem.init();
+    _ = try p3.insert_bytes(future_tx, .{ .fee = 10_000, .added_height = 2 }, 3);
+    const rb3_raw = try regtest.template(&rhead, .{ .nonce = 3, .tag = 3 }, &p3, rwork, &b_buf);
+    const rb3 = try block.Parsed.parse(rb3_raw, .regtest);
+    try rhead.chain.advance(&rb3.header, now);
+    rcat.publish(&rb3, rb3_raw);
+
+    const r_limits: tx_archive.Limits = .{ .buckets = 4, .entries = 512, .blocks = 16 };
+    const r_mem = try testing.allocator.alloc(u8, try tx_archive.needed_bytes(r_limits));
+    defer testing.allocator.free(r_mem);
+    var rarch = try tx_archive.Archive.init(try tx_archive.bind(r_mem, r_limits), 0x19);
+
+    // 1) Empty Archive fails closed with error.IndexOutOfSync on both RPCs.
+    try testing.expectError(
+        error.IndexOutOfSync,
+        ctrl.compute_block_stats_archive(work, &rcat, &rhead, &rarch, .{ .height = 1 }),
+    );
+    try testing.expectError(
+        error.IndexOutOfSync,
+        ctrl.compute_chain_tx_stats_archive(&rcat, &rarch, .{}),
+    );
+
+    // 2) Behind Archive (synced only to height 2 while cat.height == 3) fails closed!
+    for (0..3) |h| try rarch.append_from_catalog(&rcat, @intCast(h));
+    try testing.expectError(
+        error.IndexOutOfSync,
+        ctrl.compute_block_stats_archive(work, &rcat, &rhead, &rarch, .{ .height = 1 }),
+    );
+    try testing.expectError(
+        error.IndexOutOfSync,
+        ctrl.compute_chain_tx_stats_archive(&rcat, &rarch, .{}),
+    );
+
+    // 3) Synced Archive: height 3 resolves exact 10_000 fee; height 2's future-height prevout
+    //    (found in Archive at height 3 > 2) is rejected so fees_available = false, never fake!
+    try rarch.append_from_catalog(&rcat, 3);
+    const s3 = try ctrl.compute_block_stats_archive(work, &rcat, &rhead, &rarch, .{ .height = 3 });
+    try testing.expect(s3.fees_available);
+    try testing.expectEqual(@as(u64, 10_000), s3.totalfee);
+
+    // Confirm Archive genuinely finds future_txid at height 3, yet getblockstats(2) rejects it.
+    const found_future = (try rarch.lookup_raw(&rcat, future_txid)).?;
+    try testing.expectEqual(@as(u32, 3), found_future.location.height);
+
+    var out_buf: [4096]u8 = undefined;
+    const j2 = try ctrl.encode_block_stats_archive(
+        work,
+        &rcat,
+        &rhead,
+        &rarch,
+        .{ .target = .{ .height = 2 } },
+        &out_buf,
+    );
+    var parsed2 = try parse_validated_object(j2);
+    defer parsed2.deinit();
+    try expect_no_fee_fields(parsed2.obj());
+    try testing.expectError(
+        error.FeeDataUnavailable,
+        ctrl.encode_block_stats_archive(
+            work,
+            &rcat,
+            &rhead,
+            &rarch,
+            .{ .target = .{ .height = 2 }, .filter_mask = ctrl.StatField.totalfee.bit() },
+            &out_buf,
+        ),
+    );
+
+    // 4) Wrong network, tampered genesis, tampered tip, tampered target height -> IndexOutOfSync.
+    rarch.network = .mainnet;
+    try testing.expectError(
+        error.IndexOutOfSync,
+        ctrl.compute_block_stats_archive(work, &rcat, &rhead, &rarch, .{ .height = 3 }),
+    );
+    rarch.network = .regtest;
+    rarch.genesis_hash[0] ^= 0xff;
+    try testing.expectError(
+        error.IndexOutOfSync,
+        ctrl.compute_block_stats_archive(work, &rcat, &rhead, &rarch, .{ .height = 3 }),
+    );
+    rarch.genesis_hash[0] ^= 0xff;
+    rarch.tip_hash_bytes[0] ^= 0xff;
+    try testing.expectError(
+        error.IndexOutOfSync,
+        ctrl.compute_chain_tx_stats_archive(&rcat, &rarch, .{}),
+    );
+    rarch.tip_hash_bytes[0] ^= 0xff;
+    rarch.blocks[2].hash[0] ^= 0xff;
+    try testing.expectError(
+        error.IndexOutOfSync,
+        ctrl.compute_block_stats_archive(work, &rcat, &rhead, &rarch, .{ .height = 2 }),
+    );
+    rarch.blocks[2].hash[0] ^= 0xff;
+
+    // 5) Archive ProbeLimit maps to fees_available = false (never fake fee or CorruptBlock).
+    const target_fp = tx_archive.fingerprint_txid(rarch.seed, &rcb1);
+    const target_b: u32 = @as(u32, @truncate(target_fp)) & rarch.bucket_mask;
+    const saved_head = rarch.heads[target_b];
+    const saved_entries = rarch.entry_count;
+    var cur_head = saved_head;
+    for (0..tx_archive.max_chain_probes + 1) |_| {
+        const slot_idx = rarch.entry_count;
+        rarch.entries[slot_idx] = .{
+            .fingerprint = target_fp ^ (@as(u64, 1) << 63),
+            .height = 0,
+            .next = cur_head,
+        };
+        cur_head = slot_idx + 1;
+        rarch.entry_count = cur_head;
+    }
+    rarch.heads[target_b] = cur_head;
+    const s3_probe = try ctrl.compute_block_stats_archive(
+        work,
+        &rcat,
+        &rhead,
+        &rarch,
+        .{ .height = 3 },
+    );
+    try testing.expect(!s3_probe.fees_available);
+    try testing.expectError(
+        error.FeeDataUnavailable,
+        ctrl.encode_block_stats_archive(
+            work,
+            &rcat,
+            &rhead,
+            &rarch,
+            .{ .target = .{ .height = 3 }, .filter_mask = ctrl.StatField.totalfee.bit() },
+            &out_buf,
+        ),
+    );
+    rarch.heads[target_b] = saved_head;
+    rarch.entry_count = saved_entries;
 }

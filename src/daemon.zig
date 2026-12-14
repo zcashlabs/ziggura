@@ -7,6 +7,7 @@ const p = std.posix;
 const net = @import("daemon_socket.zig");
 const stream = @import("daemon_clients.zig");
 const service = @import("service.zig");
+const archive = @import("tx_archive.zig");
 const clock = @import("transport.zig");
 const node = @import("node.zig");
 const rpc = @import("rpc.zig");
@@ -97,6 +98,7 @@ fn cookie_file(dir: std.fs.Dir, auth: *rpc.Cookie, buf: *[64]u8) ![]const u8 {
 const Loop = struct {
     state: service.Memory,
     owner: service.Production,
+    history: archive.Archive,
     slots: Slots,
     udp: datagram.Endpoint,
     timer: std.time.Timer,
@@ -144,7 +146,24 @@ const Loop = struct {
     }
 
     fn run(self: *Loop, host: *node.Production, dir: std.fs.Dir, config: Config) !void {
-        try self.owner.init(host, &self.state, std.crypto.random.int(u64));
+        // Reserve virtual address space once. Only bucket heads and the
+        // prefix of entries needed by the selected chain are written.
+        const bytes = try archive.needed_bytes(.{});
+        const data = try p.mmap(
+            null,
+            bytes,
+            p.PROT.READ | p.PROT.WRITE,
+            .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+            -1,
+            0,
+        );
+        defer p.munmap(data);
+        const salt = std.crypto.random.int(u64);
+        self.history = try archive.Archive.init(try archive.bind(data, .{}), salt);
+        try self.owner.init_with_history(host, &self.state, salt, &self.history);
+        if (!self.owner.indexed) {
+            std.debug.print("Transaction index unavailable. Admission is disabled.\n", .{});
+        }
         self.sync = try net.listen(config.peer_port);
         defer self.sync.deinit();
         self.rpc_server = try net.listen(config.rpc_port);

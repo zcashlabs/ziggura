@@ -13,6 +13,7 @@ const reorg = @import("txpool_reorg.zig");
 const txpool = @import("txpool.zig");
 const admission = @import("admission.zig");
 const tx_lookup = @import("tx_lookup_service.zig");
+const Archive = @import("tx_archive.zig").Archive;
 const regtest = @import("regtest.zig");
 
 pub const Error = node.Error || tx_lookup.Error || regtest.Error || admission.Error ||
@@ -48,6 +49,18 @@ pub fn Service(comptime Host: type) type {
         replay_failures: u64,
 
         pub fn init(self: *Self, host: *Host, memory: *Memory, seed: u64) Error!void {
+            try self.init_with_history(host, memory, seed, null);
+            assert(self.lookup.full == null);
+            assert(self.pending.pool.count == 0);
+        }
+
+        pub fn init_with_history(
+            self: *Self,
+            host: *Host,
+            memory: *Memory,
+            seed: u64,
+            full: ?*Archive,
+        ) Error!void {
             if (host.stopped) return error.RecoveryRequired;
             self.host = host;
             self.memory = memory;
@@ -62,6 +75,7 @@ pub fn Service(comptime Host: type) type {
                 host.index.stamp,
             );
             self.lookup = memory.lookup.init(seed);
+            self.lookup.full = full;
             self.rebuild();
             assert(self.pending.pool.count == 0);
             assert(self.pending.stamp.same(host.index.stamp));
@@ -71,15 +85,19 @@ pub fn Service(comptime Host: type) type {
             assert(!self.host.stopped);
             self.indexed = false;
             self.lookup.rebuild_from_catalog(&self.host.catalog) catch return;
-            // The archive filter can exclude old confirmations without a chain
-            // scan during admission. Fill it once from the verified catalog.
-            const remaining = self.lookup.seed_archive_step(
-                &self.host.catalog,
-                self.lookup.base_height(),
-            ) catch return;
-            if (remaining != 0) return;
+            if (self.lookup.full) |full| {
+                _ = full.sync_from_catalog(&self.host.catalog) catch return;
+                assert(full.tip_height().? == self.host.catalog.height);
+                assert(std.mem.eql(u8, &full.tip_hash().?, &self.host.catalog.tip()));
+            } else {
+                const remaining = self.lookup.seed_archive_step(
+                    &self.host.catalog,
+                    self.lookup.base_height(),
+                ) catch return;
+                if (remaining != 0) return;
+                assert(self.lookup.archive_covers_prefix());
+            }
             self.indexed = true;
-            assert(self.lookup.archive_covers_prefix());
             assert(self.lookup.tip_height().? == self.host.catalog.height);
         }
 
@@ -100,12 +118,23 @@ pub fn Service(comptime Host: type) type {
             if (!linear) {
                 self.rebuild();
             } else if (self.indexed) {
-                self.lookup.append_from_catalog(&h.catalog, height) catch {
+                self.append_index(height) catch {
                     self.indexed = false;
                 };
             }
             assert(self.pending.stamp.same(h.index.stamp));
             assert(!self.indexed or self.lookup.tip_height().? == height);
+        }
+
+        fn append_index(self: *Self, height: u32) tx_lookup.Error!void {
+            const cat = &self.host.catalog;
+            assert(self.indexed and height == cat.height);
+            try self.lookup.append_from_catalog(cat, height);
+            if (self.lookup.full) |full| {
+                try full.append_from_window(cat, &self.lookup.window, height);
+                assert(full.tip_height().? == height);
+            }
+            assert(self.lookup.tip_height().? == height);
         }
 
         /// One publish per admission. Borrow expires at the next submission or refresh.
@@ -136,7 +165,7 @@ pub fn Service(comptime Host: type) type {
             const h = self.host;
             if (!self.indexed) return error.QueryIndexUnavailable;
             const t = try bridge.LedgerTx.decode(bytes);
-            try self.lookup.ensure_not_confirmed(t.ids().txid);
+            try self.lookup.require_unconfirmed(&h.catalog, t.ids().txid);
             const receipt: admission.Receipt = if (t == .legacy)
                 try self.memory.validation.submit(
                     &self.pending.pool,
@@ -260,3 +289,53 @@ pub fn Service(comptime Host: type) type {
 
 pub const Production = Service(node.Production);
 pub const Trial = Service(node.Trial);
+
+test "a full transaction archive cannot roll back a publication or admit a stale transaction" {
+    const testing = std.testing;
+    const journal = @import("journal.zig");
+    const archive = @import("tx_archive.zig");
+    const alloc = testing.allocator;
+    const memory = try alloc.create(node.Trial.Memory);
+    defer alloc.destroy(memory);
+    const data = try alloc.create(Memory);
+    defer alloc.destroy(data);
+    var raw: [2 * 65536]u8 = undefined;
+    var disk = journal.FaultStore.init(raw[0..65536], raw[65536..]);
+    var host: node.Trial = undefined;
+    const now = 1_900_000_000;
+    try host.open(memory, &disk, .regtest, @splat(1), now);
+    var backing: [1024]u8 = undefined;
+    const storage = try archive.bind(&backing, .{ .buckets = 8, .entries = 4, .blocks = 8 });
+    var history = try Archive.init(storage, 65);
+    var owner: Trial = undefined;
+    try owner.init_with_history(&host, data, 66, &history);
+    _ = try owner.generate(3, now);
+    try testing.expect(owner.indexed);
+    try testing.expectEqual(@as(?u32, 3), history.tip_height());
+    const txid = owner.lookup.block_entry(3, 0).?.txid;
+    const coin = try owner.lookup.lookup_with_block(&host.catalog, txid, null);
+    try testing.expectError(error.AlreadyConfirmed, owner.submit(coin.bytes, now));
+
+    _ = try owner.generate(1, now);
+    try testing.expect(!owner.indexed);
+    try testing.expectEqual(@as(u32, 4), host.log.tip().height);
+    try testing.expectEqual(@as(?u32, 3), history.tip_height());
+    try testing.expectError(error.CatalogMismatch, history.lookup_raw(&host.catalog, txid));
+    try testing.expectError(error.QueryIndexUnavailable, owner.submit(coin.bytes, now));
+
+    disk.crash_drop_unflushed();
+    try host.open(memory, &disk, .regtest, @splat(2), now);
+    try testing.expectEqual(@as(u32, 4), host.head.chain.height);
+    try owner.init_with_history(&host, data, 77, &history);
+    try testing.expect(!owner.indexed);
+    try host.rollback(1, now);
+    try owner.refresh();
+    try testing.expect(owner.indexed);
+    try testing.expectEqual(@as(?u32, 1), history.tip_height());
+    try testing.expect(try history.lookup_raw(&host.catalog, txid) == null);
+    _ = try owner.generate(2, now);
+    try testing.expect(owner.indexed);
+    try testing.expectEqual(host.catalog.tip(), history.tip_hash().?);
+    try testing.expect(try history.lookup_raw(&host.catalog, txid) == null);
+    history.check_invariants();
+}

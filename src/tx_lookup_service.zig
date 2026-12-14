@@ -1,34 +1,11 @@
-//! Drop-in service storage wrapper replacing `tx_lookup.Index` inside `service.zig` and
-//! supporting RPC `getrawtransaction` (`rpc_query.zig` / `rpc.zig`) on arbitrarily long chains.
+//! Recent transactions and spend locations use two bounded index banks.
+//! The daemon maintains an exact transaction archive alongside these banks.
+//! A lookup tries the window first, then verifies matches in the original block.
+//! Admission checks the full archive before validating a pending transaction.
 //!
-//! Architecture (zero duplication of `tx_lookup.Window`):
-//! - Composes `tx_lookup.Window` (two-generation bounded sliding window on newest blocks) with
-//!   a bounded, zero-heap conservative `ArchiveFilter` (fixed-size Bloom filter covering evicted
-//!   historical blocks `0 ..< window.base_height()`).
-//! - Full historical mode when in bounds (`base_height == 0`): 100% exact O(1) lookups with zero
-//!   false positives, preserving full parity with `tx_lookup.Index`.
-//! - Bounded sliding-window mode on longer chains (`base_height > 0`):
-//!   * Incremental `append_from_catalog` / `append_block` absorbs the evicted `older` bank's
-//!     already-hashed `txid`s into `ArchiveFilter` in RAM right before rotation (O(bank_entries)
-//!     once per full bank, zero disk re-reads, zero O(chain) work).
-//!   * `rebuild_from_catalog` degrades gracefully to `Window.rebuild_tail_from_catalog` in
-//!     O(window) time and clears `ArchiveFilter` (no O(chain) startup stall, no false negatives);
-//!     callers may optionally advance `seed_archive_step(cat, max_blocks)` in bounded batches.
-//!   * `sync_from_catalog` handles linear appends, rotations, shallow reorgs (preserving the
-//!     archive filter when `ancestor >= base_height`), and deep reorgs (clearing stale archive).
-//!   * Admission duplicate-txid exclusion (`check_confirmed` / `ensure_not_confirmed`):
-//!     - Window hit -> `.confirmed` (`error.AlreadyConfirmed`).
-//!     - Complete window miss OR complete `ArchiveFilter` miss -> `.absent` (proven absent in
-//!       O(1), zero false negatives, zero O(height) DoS on untrusted transactions).
-//!     - Partial window miss with filter hit or incomplete/disabled filter ->
-//!       `.cannot_exclude_history` (`error.CannotExcludeHistory`, fail closed).
-//!   * RPC `lookup_with_block(cat, txid, block_hash)`:
-//!     - Manual `block_hash` supplied -> O(1) window fast path when covered, unrestricted
-//!       single-block `cat.at(height)` fallback for any older historical block `0 ..< base_height`.
-//!     - `block_hash == null` -> O(1) window + archive filter only; never scans O(height) for
-//!       untrusted requests, returning `error.CannotExcludeHistory` if history is not excluded.
-//! - Fault-atomic capacity boundaries: oversized single blocks fail before modifying either bank
-//!   or the archive filter; any rotation error still preserves `archive.covered_until <= base`.
+//! Without the full archive, a Bloom filter records evicted transaction IDs.
+//! A negative filter result proves absence only if it covers the entire prefix.
+//! Other misses require an explicit block hash or report unavailable history.
 //!
 //! Provenance and licensing:
 //! - Double-hashed Bloom filter (`h1 + i * h2` with odd `h2` over power-of-two bit array):
@@ -46,6 +23,7 @@ const block = @import("block.zig");
 const catalog = @import("catalog.zig");
 const block_tx = @import("v7_block_tx.zig");
 const tx_lookup = @import("tx_lookup.zig");
+const exact = @import("tx_archive.zig");
 
 const Location = tx_lookup.Location;
 const RawTx = tx_lookup.RawTx;
@@ -53,7 +31,7 @@ const SpendLocation = tx_lookup.SpendLocation;
 const BlockSource = tx_lookup.BlockSource;
 
 /// Explicit fail-closed error set combining `tx_lookup.Error` with service/RPC lookup errors.
-pub const Error = tx_lookup.Error || error{
+pub const Error = exact.Error || error{
     AlreadyConfirmed,
     CannotExcludeHistory,
     IndexOutOfSync,
@@ -217,10 +195,13 @@ pub const ArchiveFilter = struct {
     }
 };
 
-/// Drop-in service storage wrapper replacing `tx_lookup.Index` in `service.zig`.
+/// The service owns the lifetime and synchronization of the attached archive.
 pub const QueryIndex = struct {
     window: tx_lookup.Window,
     archive: ArchiveFilter,
+    // The persistent owner maintains this index at the catalog tip. Small
+    // embedded users can keep only the window and conservative Bloom filter.
+    full: ?*exact.Archive = null,
 
     pub fn init(cfg: Config) Error!QueryIndex {
         const win = try tx_lookup.Window.init(cfg.window);
@@ -518,6 +499,19 @@ pub const QueryIndex = struct {
         }
     }
 
+    /// Unconfirmed admission must never depend on a probabilistic hit. An
+    /// exact full index validates its tip and rechecks the ID in the block.
+    pub fn require_unconfirmed(
+        self: *const QueryIndex,
+        cat: *const catalog.Catalog,
+        txid: c.Hash,
+    ) Error!void {
+        const history = self.full orelse return self.ensure_not_confirmed(txid);
+        assert(cat.height < cat.entries.len);
+        if (try history.lookup_raw(cat, txid) != null) return error.AlreadyConfirmed;
+        assert(history.tip_height().? == cat.height);
+    }
+
     /// Drop-in equivalent of `tx_lookup.Index.lookup` (returns window hit or null).
     pub fn lookup(self: *const QueryIndex, txid: c.Hash) ?Location {
         assert(self.archive.covered_until <= self.base_height());
@@ -662,6 +656,9 @@ pub const QueryIndex = struct {
             },
             .absent => error.TransactionNotFound,
             .outside_window => {
+                if (self.full) |history| {
+                    return try history.lookup_raw(cat, txid) orelse error.TransactionNotFound;
+                }
                 if (self.archive_covers_prefix() and !self.archive.may_contain(&txid)) {
                     return error.TransactionNotFound;
                 }
@@ -705,7 +702,7 @@ pub const QueryIndex = struct {
         }
 
         const evicted: u64 = other.block_count;
-        if (other.block_count > 0) {
+        if (other.block_count > 0 and self.full == null) {
             self.absorb_bank_into_archive(other);
         }
         other.clear();

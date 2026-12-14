@@ -40,6 +40,7 @@ const ledger = @import("ledger.zig");
 const peer = @import("peer.zig");
 const wire = @import("wire.zig");
 const tx_lookup = @import("tx_lookup.zig");
+const tx_archive = @import("tx_archive.zig");
 const txpool = @import("txpool.zig");
 const modern_regtest = @import("modern_regtest.zig");
 const block_tx = @import("v7_block_tx.zig");
@@ -568,6 +569,19 @@ pub fn compute_block_stats_window(
     return compute_block_stats_view(work, cat, head, LookupView.from_window(lookup), target);
 }
 
+/// Computes deterministic per-block statistics using a full-catalog `tx_archive.Archive`.
+/// Verifies archive tip/height/hash sync against `cat` and resolves exact historical prevouts
+/// without copying; fails closed if the archive is empty, unsynced, or probe-limited.
+pub fn compute_block_stats_archive(
+    work: *Workspace,
+    cat: *const catalog.Catalog,
+    head: *const ledger.State,
+    lookup: *const tx_archive.Archive,
+    target: rpc.BlockRef,
+) Error!BlockStats {
+    return compute_block_stats_view(work, cat, head, LookupView.from_archive(lookup), target);
+}
+
 fn compute_block_stats_view(
     work: *Workspace,
     cat: *const catalog.Catalog,
@@ -914,6 +928,19 @@ pub fn encode_block_stats_window(
     return encode_computed_block_stats(&stats, params.filter_mask, dst);
 }
 
+/// Encodes `getblockstats` (full-catalog `tx_archive.Archive`) as canonical server JSON into `dst`.
+pub fn encode_block_stats_archive(
+    work: *Workspace,
+    cat: *const catalog.Catalog,
+    head: *const ledger.State,
+    lookup: *const tx_archive.Archive,
+    params: GetBlockStatsParams,
+    dst: []u8,
+) Error![]const u8 {
+    const stats = try compute_block_stats_archive(work, cat, head, lookup, params.target);
+    return encode_computed_block_stats(&stats, params.filter_mask, dst);
+}
+
 fn encode_computed_block_stats(
     stats: *const BlockStats,
     filter_mask: u64,
@@ -1191,6 +1218,17 @@ pub fn compute_chain_tx_stats_window(
     return compute_chain_tx_stats_view(cat, LookupView.from_window(lookup), params);
 }
 
+/// Computes exact chain transaction counts using a full-catalog `tx_archive.Archive` in O(1).
+/// Supports historical `final_height` beyond `max_txstats_window` (while keeping `nblocks`
+/// bounded by `max_txstats_window`); fails closed on empty, stale, or mismatched archives.
+pub fn compute_chain_tx_stats_archive(
+    cat: *const catalog.Catalog,
+    lookup: *const tx_archive.Archive,
+    params: GetChainTxStatsParams,
+) Error!ChainTxStats {
+    return compute_chain_tx_stats_view(cat, LookupView.from_archive(lookup), params);
+}
+
 fn compute_chain_tx_stats_view(
     cat: *const catalog.Catalog,
     lookup: LookupView,
@@ -1280,6 +1318,17 @@ pub fn encode_chain_tx_stats_window(
     dst: []u8,
 ) Error![]const u8 {
     const stats = try compute_chain_tx_stats_window(cat, lookup, params);
+    return encode_computed_chain_tx_stats(&stats, dst);
+}
+
+/// Encodes `getchaintxstats` (full `tx_archive.Archive`) as canonical server JSON into `dst`.
+pub fn encode_chain_tx_stats_archive(
+    cat: *const catalog.Catalog,
+    lookup: *const tx_archive.Archive,
+    params: GetChainTxStatsParams,
+    dst: []u8,
+) Error![]const u8 {
+    const stats = try compute_chain_tx_stats_archive(cat, lookup, params);
     return encode_computed_chain_tx_stats(&stats, dst);
 }
 
@@ -1512,6 +1561,7 @@ const LookupView = union(enum) {
     none,
     single: *const tx_lookup.Index,
     window: *const tx_lookup.Window,
+    archive: *const tx_archive.Archive,
 
     fn from_index(opt: ?*const tx_lookup.Index) LookupView {
         const view: LookupView = if (opt) |p| .{ .single = p } else .none;
@@ -1525,24 +1575,46 @@ const LookupView = union(enum) {
         return view;
     }
 
+    fn from_archive(arch: *const tx_archive.Archive) LookupView {
+        const view: LookupView = .{ .archive = arch };
+        assert(view == .archive);
+        assert(view.archive == arch);
+        return view;
+    }
+
     fn check_sync(self: LookupView, cat: *const catalog.Catalog) Error!void {
         assert(cat.height < cat.entries.len);
         switch (self) {
             .none => {},
             .single => |idx_ref| try check_lookup_sync(cat, idx_ref),
             .window => |win_ref| try check_window_sync(cat, win_ref),
+            .archive => |arch_ref| try check_archive_sync(cat, arch_ref),
         }
     }
 
     fn check_height_hash(self: LookupView, cat: *const catalog.Catalog, height: u32) Error!void {
         assert(height <= cat.height);
-        const maybe_hash: ?c.Hash = switch (self) {
-            .none => null,
-            .single => |idx_ref| idx_ref.block_hash_at(height),
-            .window => |win_ref| win_ref.block_hash_at(height),
-        };
-        if (maybe_hash) |h| {
-            if (!std.mem.eql(u8, &h, &cat.entries[height].hash)) return error.IndexOutOfSync;
+        switch (self) {
+            .none => {},
+            .single => |idx_ref| {
+                if (idx_ref.block_hash_at(height)) |h| {
+                    if (!std.mem.eql(u8, &h, &cat.entries[height].hash)) {
+                        return error.IndexOutOfSync;
+                    }
+                }
+            },
+            .window => |win_ref| {
+                if (win_ref.block_hash_at(height)) |h| {
+                    if (!std.mem.eql(u8, &h, &cat.entries[height].hash)) {
+                        return error.IndexOutOfSync;
+                    }
+                }
+            },
+            .archive => |arch_ref| {
+                if (!archive_hash_matches(arch_ref, height, &cat.entries[height].hash)) {
+                    return error.IndexOutOfSync;
+                }
+            },
         }
     }
 
@@ -1572,6 +1644,13 @@ const LookupView = union(enum) {
                     .absent, .outside_window => null,
                 };
             },
+            .archive => |arch_ref| arch_ref.lookup_raw(cat, txid) catch |err| {
+                return switch (err) {
+                    error.EmptyIndex, error.CatalogMismatch => error.IndexOutOfSync,
+                    error.ProbeLimit => null,
+                    else => error.CorruptBlock,
+                };
+            },
         };
     }
 
@@ -1586,9 +1665,83 @@ const LookupView = union(enum) {
             .none => null,
             .single => |idx_ref| single_cumulative_counts(cat, idx_ref, final_height, start_height),
             .window => |win_ref| window_cumulative_counts(cat, win_ref, final_height, start_height),
+            .archive => |arch_ref| try archive_cumulative_counts(
+                cat,
+                arch_ref,
+                final_height,
+                start_height,
+            ),
         };
     }
 };
+
+fn archive_hash_matches(
+    archive: *const tx_archive.Archive,
+    height: u32,
+    expected: *const c.Hash,
+) bool {
+    assert(height < archive.block_count);
+    assert(archive.block_count <= archive.blocks.len);
+    comptime assert(@TypeOf(archive.blocks[0].hash) == c.Hash);
+    return std.mem.eql(u8, expected, &archive.blocks[height].hash);
+}
+
+fn check_archive_sync(cat: *const catalog.Catalog, archive: *const tx_archive.Archive) Error!void {
+    assert(cat.height < cat.entries.len);
+    if (archive.block_count == 0) return error.IndexOutOfSync;
+    if (archive.block_count > archive.blocks.len) return error.CorruptIndex;
+    if (archive.entry_count > archive.entries.len) return error.CorruptIndex;
+    if (archive.entry_count < archive.block_count) return error.CorruptIndex;
+    const net = archive.network orelse return error.CorruptIndex;
+    if (net != cat.network) return error.IndexOutOfSync;
+    const tip_h = archive.tip_height().?;
+    if (tip_h != cat.height) return error.IndexOutOfSync;
+    if (!std.mem.eql(u8, &archive.genesis_hash, &cat.entries[0].hash)) {
+        return error.IndexOutOfSync;
+    }
+    if (!std.mem.eql(u8, &archive.tip_hash_bytes, &cat.entries[tip_h].hash)) {
+        return error.IndexOutOfSync;
+    }
+    if (!archive_hash_matches(archive, 0, &cat.entries[0].hash) or
+        !archive_hash_matches(archive, tip_h, &cat.entries[tip_h].hash))
+    {
+        return error.IndexOutOfSync;
+    }
+    assert(tip_h == cat.height);
+}
+
+fn archive_cumulative_counts(
+    cat: *const catalog.Catalog,
+    archive: *const tx_archive.Archive,
+    final_height: u32,
+    start_height: u32,
+) Error!TxCountPair {
+    assert(start_height <= final_height);
+    assert(final_height <= cat.height);
+    const total = try archive_cumulative_at(cat, archive, final_height);
+    const prior = try archive_cumulative_at(cat, archive, start_height);
+    if (total < prior) return error.CorruptIndex;
+    return .{ .total_txs = total, .window_txs = total - prior };
+}
+
+fn archive_cumulative_at(
+    cat: *const catalog.Catalog,
+    archive: *const tx_archive.Archive,
+    height: u32,
+) Error!u64 {
+    assert(height <= cat.height);
+    assert(archive.block_count == cat.height + 1);
+    if (!archive_hash_matches(archive, height, &cat.entries[height].hash)) {
+        return error.IndexOutOfSync;
+    }
+    const meta = archive.blocks[height];
+    if (meta.tx_end < height + 1 or meta.tx_end > archive.entry_count) {
+        return error.CorruptIndex;
+    }
+    const end = archive.cumulative_tx_count(height) orelse return error.IndexOutOfSync;
+    assert(end == meta.tx_end);
+    return end;
+}
 
 fn single_cumulative_counts(
     cat: *const catalog.Catalog,

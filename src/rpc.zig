@@ -197,6 +197,8 @@ pub const Workspace = struct {
         const head = &owner.host.head;
         const cat = &owner.host.catalog;
         const win = if (owner.indexed) &owner.lookup.window else null;
+        const full = if (owner.indexed) owner.lookup.full else null;
+        const dst = &self.response_json;
         return switch (call.*) {
             .getdifficulty => blk: {
                 const diff = control.difficulty_value(head) catch |err|
@@ -204,23 +206,20 @@ pub const Workspace = struct {
                 break :blk .{ .value = .{ .difficulty = diff } };
             },
             .getblockstats => |params| blk: {
-                const out = control.encode_block_stats_window(
-                    &self.control_work,
-                    cat,
-                    head,
-                    win,
-                    params,
-                    &self.response_json,
-                ) catch |err| break :blk .{ .failure = control.to_rpc_error(err) };
+                const work = &self.control_work;
+                const result = if (full) |archive|
+                    control.encode_block_stats_archive(work, cat, head, archive, params, dst)
+                else
+                    control.encode_block_stats_window(work, cat, head, win, params, dst);
+                const out = result catch |err| break :blk .{ .failure = control.to_rpc_error(err) };
                 break :blk .{ .value = .{ .block_stats = out } };
             },
             .getchaintxstats => |params| blk: {
-                const out = control.encode_chain_tx_stats_window(
-                    cat,
-                    win,
-                    params,
-                    &self.response_json,
-                ) catch |err| break :blk .{ .failure = control.to_rpc_error(err) };
+                const result = if (full) |archive|
+                    control.encode_chain_tx_stats_archive(cat, archive, params, dst)
+                else
+                    control.encode_chain_tx_stats_window(cat, win, params, dst);
+                const out = result catch |err| break :blk .{ .failure = control.to_rpc_error(err) };
                 break :blk .{ .value = .{ .chain_tx_stats = out } };
             },
             .getmempoolinfo => blk: {
