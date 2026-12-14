@@ -10,7 +10,7 @@
 //!   (`nu7_difficulty_vectors_match_expected_nbits`,
 //!   `nu7_testnet_minimum_difficulty_gap_is_strictly_above_450_seconds`).
 //! - Real Mainnet fixtures loaded at runtime IN TESTS ONLY: `fixtures/nu7.zref` via
-//!   `src/reference.zig` and `fixtures/main-400.bin`.
+//!   `src/reference.zig` and the three Mainnet recordings up to height 1,200.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -433,47 +433,57 @@ test "real Mainnet fixtures/nu7.zref (401 blocks crossing NU7 3,543,405) matches
     try testing.expectEqual(reference.last, chain.?.height);
 }
 
-test "real Mainnet fixtures/main-400.bin (heights 1..400) matches model and headers.Chain" {
-    const data = try std.fs.cwd().readFileAlloc(
-        testing.allocator,
-        "fixtures/main-400.bin",
-        2 * 1024 * 1024,
-    );
-    defer testing.allocator.free(data);
-
+test "real Mainnet heights 1 through 1200 match the header model and headers.Chain" {
+    const paths = [_][]const u8{
+        "fixtures/main-400.bin", "fixtures/main-401-800.bin", "fixtures/main-801-1200.bin",
+    };
+    const hashes = [_][]const u8{
+        "0000009761546757b8cfb247829029e4fced863b39d54208a7f4238f23508192",
+        "00000003d45d644c0bb4c12cdda2f1c697ec21840ab806fb119ea93350d7b21c",
+        "00000009a3826143f06c460c2ef739934ca382be65210fab93d44160af5582cd",
+    };
     var chain = try headers.Chain.init(.mainnet);
     var model_work_total = chain.work;
-    var pos: usize = 0;
     var count: u32 = 0;
+    var digest = std.crypto.hash.sha2.Sha256.init(.{});
+    for (paths, hashes, 1..) |path, checkpoint, part| {
+        const data = try std.fs.cwd().readFileAlloc(testing.allocator, path, 5 << 20);
+        defer testing.allocator.free(data);
+        digest.update(data);
+        var pos: usize = 0;
+        while (pos < data.len) {
+            try testing.expect(pos + 4 <= data.len);
+            const len: usize = std.mem.readInt(u32, data[pos..][0..4], .little);
+            pos += 4;
+            try testing.expect(pos + len <= data.len);
+            const parsed = try block.Parsed.parse(data[pos .. pos + len], .mainnet);
+            pos += len;
+            count += 1;
 
-    while (pos < data.len) {
-        try testing.expect(pos + 4 <= data.len);
-        const len: usize = std.mem.readInt(u32, data[pos..][0..4], .little);
-        pos += 4;
-        try testing.expect(pos + len <= data.len);
-        const parsed = try block.Parsed.parse(data[pos .. pos + len], .mainnet);
-        pos += len;
-        count += 1;
+            const hdr = &parsed.header;
+            const hist = chain.samples[0..chain.count];
+            const mod_b = hm.model_expected_bits(.mainnet, count, hdr.time, hist);
+            const mod_t = hm.model_check_time(.mainnet, count, hdr.time, hdr.time, hist);
+            try testing.expect(mod_b == .ok and mod_b.ok == hdr.bits);
+            try testing.expectEqual(hm.TimeOutcome.ok_now, mod_t.outcome);
+            try testing.expect(
+                hm.model_check_hash(hdr.hash, hdr.bits, hm.model_target_limit(.mainnet)),
+            );
 
-        const hdr = &parsed.header;
-        const hist = chain.samples[0..chain.count];
-        const mod_b = hm.model_expected_bits(.mainnet, count, hdr.time, hist);
-        const mod_t = hm.model_check_time(.mainnet, count, hdr.time, hdr.time, hist);
-        try testing.expect(mod_b == .ok and mod_b.ok == hdr.bits);
-        try testing.expectEqual(hm.TimeOutcome.ok_now, mod_t.outcome);
-        try testing.expect(
-            hm.model_check_hash(hdr.hash, hdr.bits, hm.model_target_limit(.mainnet)),
-        );
+            try chain.check_context(hdr, hdr.time);
+            const w = hm.model_work_for_bits(hdr.bits).?;
+            try testing.expectEqual(w, pow.work(try pow.decode_target(hdr.bits)));
+            try chain.extend_recording(hdr, w);
+            model_work_total += w;
+            try testing.expectEqual(model_work_total, chain.work);
+        }
 
-        try chain.check_context(hdr, hdr.time);
-        const w = hm.model_work_for_bits(hdr.bits).?;
-        try testing.expectEqual(w, pow.work(try pow.decode_target(hdr.bits)));
-        try chain.extend_recording(hdr, w);
-        model_work_total += w;
-        try testing.expectEqual(model_work_total, chain.work);
+        try testing.expectEqual(400 * part, count);
+        try testing.expectEqual(count, chain.height);
+        try testing.expectEqual(try c.parse_hash(checkpoint), chain.tip);
     }
-    try testing.expectEqual(@as(u32, 400), count);
-    try testing.expectEqual(@as(u32, 400), chain.height);
+    const hash_hex = "0b17d624386922cbb58c8375e46229c70c4a89efbec37e07016243ec50dae210";
+    try testing.expectEqualStrings(hash_hex, &std.fmt.bytesToHex(digest.finalResult(), .lower));
 }
 
 test "header_model.run is deterministic, single-alloc, and rejects bad case counts" {

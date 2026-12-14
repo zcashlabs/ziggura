@@ -35,9 +35,9 @@ def run(binary, command, chain, *args, check=True, network="regtest"):
 
 
 class Rpc:
-    def __init__(self, process, chain):
+    def __init__(self, process, chain, startup_limit=LIMIT):
         self.process = process
-        if not select.select([process.stdout], [], [], LIMIT)[0]:
+        if not select.select([process.stdout], [], [], startup_limit)[0]:
             raise TimeoutError("no announcement")
         line = process.stdout.readline().strip()
         match = READY.fullmatch(line)
@@ -88,15 +88,19 @@ class Rpc:
 
 
 @contextlib.contextmanager
-def serve(binary, chain, upstream=0, network="regtest", seeds=(), port=0, discover=False):
-    command = [binary, "daemon", network, chain, str(port), "0", "0", str(upstream), *seeds]
+def serve(binary, chain, upstream=0, network="regtest", seeds=(), port=0, discover=False,
+          *, workers=None, startup_limit=LIMIT):
+    command = [binary]
+    if workers is not None:
+        command.extend(["--workers", str(workers)])
+    command.extend(["daemon", network, chain, str(port), "0", "0", str(upstream), *seeds])
     if discover:
         command.append("--discover")
     node = None
     with subprocess.Popen(command, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True) as process:
         try:
-            node = Rpc(process, chain)
+            node = Rpc(process, chain, startup_limit)
             yield node
         finally:
             if process.poll() is None:
