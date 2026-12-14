@@ -123,7 +123,7 @@ def main():
         raise RuntimeError("Run with Python assertions enabled")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, default=BINARY)
-    parser.add_argument("--workers", type=int, default=4, choices=range(1, 9))
+    parser.add_argument("--workers", type=int, default=4, choices=range(1, 33))
     args = parser.parse_args()
     binary = args.bin.resolve(strict=True)
     raw = recording(HEIGHT)

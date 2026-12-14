@@ -123,10 +123,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--zakurad", type=Path, required=True)
     parser.add_argument("--payments", type=Path, required=True)
-    parser.add_argument("--bin", type=Path, default=Path("zig-out/bin/zakura-zig"))
+    parser.add_argument("--bin", type=Path, default=Path("zig-out/bin/ziggura"))
     parser.add_argument("--count", type=int, default=1, choices=range(1, 17), metavar="N",
                         help="transactions per kind and direction")
-    parser.add_argument("--workers", type=int, default=4, choices=range(1, 9))
+    parser.add_argument("--workers", type=int, default=4, choices=range(1, 33))
     args = parser.parse_args()
     if not __debug__:
         parser.error("run without -O so validation checks remain enabled")

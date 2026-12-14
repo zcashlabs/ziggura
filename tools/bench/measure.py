@@ -37,7 +37,7 @@ def main():
     parser.add_argument("--trials", type=int, default=6, choices=range(2, 13))
     parser.add_argument("--cpu", type=int, action="append", help="repeat to use a CPU set")
     parser.add_argument("--early-journal", type=Path, help="reopen a test Mainnet journal at 1200")
-    parser.add_argument("--candidate-workers", type=int, choices=range(1, 9))
+    parser.add_argument("--candidate-workers", type=int, choices=range(1, 33))
     args = parser.parse_args()
     if args.cpu is not None:
         if not set(args.cpu) <= os.sched_getaffinity(0):

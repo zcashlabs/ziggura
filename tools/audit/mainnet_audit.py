@@ -247,7 +247,7 @@ def main():
     parser.add_argument("--journal", type=Path, required=True)
     parser.add_argument("--through", type=int, required=True)
     parser.add_argument("--checkpoints", type=Path, required=True, help="main-checkpoints.txt")
-    parser.add_argument("--workers", type=int, choices=range(1, 9), default=4)
+    parser.add_argument("--workers", type=int, choices=range(1, 33), default=4)
     parser.add_argument("--replay-timeout", type=int, default=7 * 86400,
                         help="maximum seconds for each full replay")
     parser.add_argument("--resume", action="store_true")

@@ -185,7 +185,7 @@ def main():
     parser.add_argument("--zakurad", type=Path, required=True)
     parser.add_argument("--checkpoints", type=Path,
                         help="also audit stock RPC history using main-checkpoints.txt")
-    parser.add_argument("--workers", type=int, default=4, choices=range(1, 9))
+    parser.add_argument("--workers", type=int, default=4, choices=range(1, 33))
     args = parser.parse_args()
     require_loopback()
     binary, path = args.bin.resolve(strict=True), args.zakurad.resolve(strict=True)
