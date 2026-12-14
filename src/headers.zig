@@ -93,8 +93,16 @@ pub const Chain = struct {
         const height = try self.next_height();
         const history = self.samples[0..self.count];
         if (!std.mem.eql(u8, &header.parent, &self.tip)) return error.WrongParent;
-        const expected = try difficulty.expected_bits(net, height, header.time, history);
-        if (header.bits != expected) return error.WrongDifficulty;
+        if (net == .regtest) {
+            // With proof of work disabled, Zakura still requires a positive
+            // in-range target. Count its actual work in advance(), even when
+            // the miner chose a harder target than the default template.
+            const target = pow.decode_target(header.bits) catch return error.WrongDifficulty;
+            if (target > difficulty.pow_limit(net)) return error.WrongDifficulty;
+        } else {
+            const expected = try difficulty.expected_bits(net, height, header.time, history);
+            if (header.bits != expected) return error.WrongDifficulty;
+        }
         switch (try difficulty.check_time(net, height, header.time, now, history)) {
             .now => {},
             .retry_at => return error.FutureBlock,

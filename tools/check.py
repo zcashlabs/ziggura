@@ -276,6 +276,8 @@ def main(argv=None):
             print("\n=== Stock Zakura Disposable Interop Modes ===", flush=True)
             for cmd in stock_commands(rel_bin, args.stock):
                 run_checked(cmd)
+            run_checked([sys.executable, "-B", ROOT / "tools/stock_work_test.py",
+                         "--bin", rel_bin, "--zakurad", args.stock])
             if args.payments is not None:
                 run_checked([sys.executable, "-B", ROOT / "tools/stock_bridge_test.py",
                              "--bin", rel_bin, "--zakurad", args.stock,

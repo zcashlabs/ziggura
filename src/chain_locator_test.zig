@@ -494,7 +494,7 @@ test "adversarial header pages: wrong difficulty, broken linkage, lower locator,
     const raw_next = make_regtest_block(&blk_buf, cat.tip(), genesis_time + 50, 999);
     var hdr_bad_bits: [177]u8 = undefined;
     @memcpy(&hdr_bad_bits, raw_next[0..177]);
-    std.mem.writeInt(u32, hdr_bad_bits[104..108], difficulty.pow_limit_bits_mainnet, .little);
+    std.mem.writeInt(u32, hdr_bad_bits[104..108], difficulty.pow_limit_bits_regtest + 1, .little);
     const bad_bits_hash = codec_chain.sha256d(&hdr_bad_bits);
 
     var planner = try locator.Planner.init(&cat, .{});

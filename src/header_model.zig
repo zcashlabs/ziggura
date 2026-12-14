@@ -1373,8 +1373,11 @@ fn apply_fork_step(
     const mod_parent_ok = std.mem.eql(u8, &hdr.parent, &md.tip);
     const mod_bits_v = model_expected_bits(md.network, next_h, hdr.time, hist);
     const mod_time_v = model_check_time(md.network, next_h, hdr.time, now, hist);
-    const mod_ok = mod_parent_ok and mod_bits_v == .ok and mod_bits_v.ok == hdr.bits and
-        mod_time_v.outcome == .ok_now;
+    const bits_ok = if (md.network == .regtest)
+        model_regtest_accepts_bits(hdr.bits)
+    else
+        mod_bits_v == .ok and mod_bits_v.ok == hdr.bits;
+    const mod_ok = mod_parent_ok and bits_ok and mod_time_v.outcome == .ok_now;
 
     const snap = ch.*;
     const impl_ok = if (md.network == .regtest)

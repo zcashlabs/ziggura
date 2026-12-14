@@ -287,9 +287,8 @@ test "independent Python-verified signed truncation and 102x Testnet PoWLimit ve
     try expect_bits_match(.testnet, 4_465_026, 1_900_000_018, &hist, 0x2007_7109);
 }
 
-test "documented stock zakura divergences: Regtest bits policy and Testnet short history" {
-    // 1. Regtest contextual bits: stock zakura (`validate.rs:77-83`) accepts any valid
-    //    target <= limit (e.g. 0x1f07_ffff), while `headers.Chain` pins Regtest to 0x200f_0f0f.
+test "stock target rules for Regtest and Testnet with incomplete history" {
+    // Regtest checks the encoded work and limit with proof of work disabled.
     try testing.expect(hm.model_regtest_accepts_bits(0x1f07_ffff));
     try testing.expect(!hm.model_regtest_accepts_bits(0x200f_0f10));
     var reg_chain = try headers.Chain.init(.regtest);
@@ -304,23 +303,30 @@ test "documented stock zakura divergences: Regtest bits policy and Testnet short
         .bits = 0x1f07_ffff,
         .solution = &sol,
     };
-    try testing.expectError(
-        error.WrongDifficulty,
-        reg_chain.check_context(&harder_hdr, harder_hdr.time),
-    );
+    try reg_chain.check_context(&harder_hdr, harder_hdr.time);
+    var candidate = harder_hdr;
+    for ([_]u32{ 0, 0x0180_0000, 0x2301_0000, 0x200f_0f10 }) |bits| {
+        candidate.bits = bits;
+        try testing.expect(!hm.model_regtest_accepts_bits(bits));
+        try testing.expectError(
+            error.WrongDifficulty,
+            reg_chain.advance(&candidate, candidate.time),
+        );
+    }
+    const before = reg_chain.work;
+    try reg_chain.advance(&harder_hdr, harder_hdr.time);
+    try testing.expectEqual(before + 8192, reg_chain.work);
 
-    // 2. Testnet min-difficulty short-history: stock zakura (`adjusted_difficulty.rs:130-135`)
-    //    requires full 28/113 context before min-difficulty; `difficulty.expected_bits` returns
-    //    PoWLimit as soon as history.len >= 1 when `time - parent.time > gap`.
+    // Check the context span before testing the Testnet delay exception.
     const short_hist = [1]hm.Sample{.{ .time = 1_600_000_000, .bits = 0x1e0b_4000 }};
     const mod_short = hm.model_expected_bits(.testnet, 300_000, 1_600_000_901, &short_hist);
     try testing.expect(mod_short == .err and mod_short.err == .invalid_history);
-    try testing.expectEqual(
-        @as(u32, 0x2007_ffff),
-        try difficulty.expected_bits(.testnet, 300_000, 1_600_000_901, &short_hist),
+    try testing.expectError(
+        error.InsufficientHistory,
+        difficulty.expected_bits(.testnet, 300_000, 1_600_000_901, &short_hist),
     );
 
-    // 3. Chain HeightOverflow and WorkOverflow boundaries.
+    // Chain HeightOverflow and WorkOverflow boundaries.
     const max_hdr = block.Header{
         .raw = &.{},
         .hash = c.sha256d("max-h"),

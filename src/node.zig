@@ -1169,3 +1169,42 @@ test "offline grouped mapping capacity, sync failures and rollback into a group"
     try testing.expectEqual(chosen, node.catalog.tip());
     try expect_mapped(&node, &disk);
 }
+
+test "Regtest picks more work even at lower height and rejects the longer return fork" {
+    const mem = try testing.allocator.create(Trial.Memory);
+    defer testing.allocator.destroy(mem);
+    var volatile_bytes: [32768]u8 = undefined;
+    var stable: [32768]u8 = undefined;
+    var disk = journal.FaultStore.init(&volatile_bytes, &stable);
+    var node: Trial = undefined;
+    try node.open(mem, &disk, .regtest, known_id, never);
+    const genesis_work = node.head.chain.work;
+    _ = try node.accept(reg1, never);
+    _ = try node.accept(reg2, never);
+    _ = try node.accept(reg3, never);
+    try testing.expectEqual(genesis_work + 3 * 17, node.head.chain.work);
+
+    // Stock Zakura accepts this alternate target at height one on Regtest.
+    var harder: [reg1.len]u8 = reg1.*;
+    std.mem.writeInt(u32, harder[104..108], 0x1f07_ffff, .little);
+    const lease = try node.open_fork(0, never);
+    try node.extend_fork(lease, &harder, never);
+    try testing.expectEqual(3, try node.select_fork(lease));
+    try testing.expectEqual(1, node.catalog.height);
+    try testing.expectEqual(genesis_work + 8192, node.head.chain.work);
+    const tip = node.catalog.tip();
+    const generation = node.log.generation();
+    const back = try node.open_fork(0, never);
+    try node.extend_fork(back, reg1, never);
+    try node.extend_fork(back, reg2, never);
+    try node.extend_fork(back, reg3, never);
+    try testing.expectError(error.InsufficientWork, node.select_fork(back));
+    try testing.expectEqual(generation, node.log.generation());
+    try testing.expectEqual(tip, node.catalog.tip());
+
+    disk.crash_drop_unflushed();
+    try node.open(mem, &disk, .regtest, @splat(75), never);
+    try testing.expectEqual(tip, node.catalog.tip());
+    try testing.expectEqual(genesis_work + 8192, node.head.chain.work);
+    try testing.expectEqualSlices(u8, &harder, try node.catalog.at(1));
+}

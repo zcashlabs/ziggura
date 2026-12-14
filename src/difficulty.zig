@@ -253,23 +253,19 @@ pub fn expected_bits(
         return pow_limit_bits(network);
     }
 
-    if (network == .testnet) {
-        if (height >= testnet_min_difficulty_start_height) {
-            if (history.len == 0) {
-                return error.InsufficientHistory;
-            }
-            if (is_testnet_min_difficulty(height, time, history[0].time)) {
-                return pow_limit_bits(.testnet);
-            }
-        }
-    }
-
     const old_span: u32 = @min(height - window, median_block_span);
     const required: u32 = window + old_span;
     assert(old_span >= 1);
     assert(required <= need_history);
     if (history.len < required) {
         return error.InsufficientHistory;
+    }
+
+    // A long gap alone cannot make an incomplete ancestor context usable.
+    if (network == .testnet and height >= testnet_min_difficulty_start_height and
+        is_testnet_min_difficulty(height, time, history[0].time))
+    {
+        return pow_limit_bits(.testnet);
     }
 
     const mtp_new = median_sample_time(history[0..median_block_span]);
@@ -822,6 +818,12 @@ test "NU7 activation cross-check: Testnet 4465026 window and min-difficulty" {
         error.InsufficientHistory,
         expected_bits(.testnet, t_nu7, hist_t[0].time + 25, hist_t[0 .. need_history - 1]),
     );
+    for (pre_nu7_need_history..need_history) |n| {
+        try testing.expectError(
+            error.InsufficientHistory,
+            expected_bits(.testnet, t_nu7, hist_t[0].time + 451, hist_t[0..n]),
+        );
+    }
     try testing.expectEqual(
         @as(u32, 0x1f02_6ea3),
         try expected_bits(.testnet, t_nu7, hist_t[0].time + 450, &hist_t),
@@ -899,7 +901,17 @@ test "real testnet minimum-difficulty vectors at ZIP 205 activation" {
     hist[0] = block_299188;
     try testing.expectEqual(
         block_299189.bits,
-        try expected_bits(.testnet, 299_189, block_299189.time, hist[0..1]),
+        try expected_bits(.testnet, 299_189, block_299189.time, &hist),
+    );
+    for (1..pre_nu7_need_history) |n| {
+        try testing.expectError(
+            error.InsufficientHistory,
+            expected_bits(.testnet, 299_189, block_299189.time, hist[0..n]),
+        );
+    }
+    try testing.expectError(
+        error.InsufficientHistory,
+        expected_bits(.testnet, testnet_nu7_activation_height, block_299189.time, &hist),
     );
 }
 
@@ -1028,7 +1040,7 @@ test "post-activation time limits and delayed time eligibility" {
     try check_consensus_time(.mainnet, 100, std.math.maxInt(u32), &high_hist);
 }
 
-test "regtest fixed limit and timestamp rules" {
+test "Regtest template target and timestamp rules" {
     try testing.expectEqual(pow_limit_bits_regtest, try expected_bits(.regtest, 0, 1000, &.{}));
     try testing.expectEqual(pow_limit_bits_regtest, try expected_bits(.regtest, 100, 1000, &.{}));
 
