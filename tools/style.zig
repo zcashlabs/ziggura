@@ -4,6 +4,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const Ast = std.zig.Ast;
+const discipline = @import("discipline.zig");
 const eql = std.mem.eql;
 const print = std.debug.print;
 const max_lines = 70;
@@ -59,7 +60,7 @@ const Totals = struct {
             if (ast.tokenTag(i) != .identifier or ast.tokenTag(i + 1) != .l_paren) continue;
             const symbol = ast.tokenSlice(i);
             if (eql(u8, symbol, "assert")) self.assertions += 1;
-            if (eql(u8, symbol, name) and ast.tokenTag(i - 1) != .period) {
+            if (discipline.direct(ast, i, name)) {
                 print("{s} {s} contains a direct self-call\n", .{ path, name });
                 self.problems += 1;
             }
@@ -81,6 +82,14 @@ const Totals = struct {
         try self.widths(path, data);
         const ast = try Ast.parse(allocator, data, .zig);
         if (ast.errors.len != 0) return error.InvalidSyntax;
+        for (0..ast.tokens.len) |i| {
+            const token: Ast.TokenIndex = @intCast(i);
+            if (discipline.violation(&ast, path, token)) |issue| {
+                const line = ast.tokenLocation(0, token).line + 1;
+                print("{s}:{d} {s}\n", .{ path, line, @tagName(issue) });
+                self.problems += 1;
+            }
+        }
         for (0..ast.nodes.len) |i| {
             const node: Ast.Node.Index = @enumFromInt(i);
             if (ast.nodeTag(node) != .fn_decl) continue;

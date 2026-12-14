@@ -61,10 +61,9 @@ const Lane = struct {
 
     fn run(self: *Lane) void {
         // Exactly one wake per job and one final wake for shutdown.
-        while (true) {
-            self.start.wait();
-            const job = &self.job;
-            if (job.* == .stop) return;
+        const job = &self.job;
+        self.start.wait();
+        while (job.* != .stop) {
             assert(job.* == .legacy or job.* == .v7);
             self.result = null;
             self.execute() catch |err| {
@@ -72,6 +71,7 @@ const Lane = struct {
             };
             assert(job.* != .stop);
             self.done.post();
+            self.start.wait();
         }
     }
 };

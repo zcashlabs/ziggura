@@ -350,13 +350,13 @@ fn put_dec(buf: []u8, pos: *usize, value: u16) Error!void {
     var tmp: [5]u8 = undefined;
     var n: usize = 0;
     var v = value;
-    while (true) {
+    while (n < tmp.len) {
         tmp[n] = @intCast('0' + (v % 10));
         n += 1;
         v /= 10;
         if (v == 0) break;
     }
-    assert(n >= 1 and n <= 5);
+    assert(v == 0 and n >= 1 and n <= 5);
     var k: usize = n;
     while (k > 0) {
         k -= 1;
@@ -369,13 +369,13 @@ fn put_hex(buf: []u8, pos: *usize, value: u16) Error!void {
     var tmp: [4]u8 = undefined;
     var n: usize = 0;
     var v = value;
-    while (true) {
+    while (n < tmp.len) {
         tmp[n] = hex_digits[v & 0x0f];
         n += 1;
         v >>= 4;
         if (v == 0) break;
     }
-    assert(n >= 1 and n <= 4);
+    assert(v == 0 and n >= 1 and n <= 4);
     var k: usize = n;
     while (k > 0) {
         k -= 1;

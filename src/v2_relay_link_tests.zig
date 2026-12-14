@@ -8,6 +8,7 @@
 //! reset + `auto_reopen`.
 
 const std = @import("std");
+const test_pages = @import("test_pages.zig").allocator;
 const assert = std.debug.assert;
 const testing = std.testing;
 
@@ -116,7 +117,7 @@ const ServiceNode = struct {
 
     fn create(seed: u64) !*ServiceNode {
         assert(seed != 0);
-        const s = try std.heap.page_allocator.create(ServiceNode);
+        const s = try test_pages.create(ServiceNode);
         s.disk = journal.FaultStore.init(&s.disk_a, &s.disk_b);
         try s.host.open(&s.host_mem, &s.disk, .regtest, test_journal_id, test_wall_time);
         try s.svc.init(&s.host, &s.svc_mem, seed);
@@ -127,7 +128,7 @@ const ServiceNode = struct {
     fn destroy(self: *ServiceNode) void {
         assert(self.disk_a.len == 256 * 1024);
         assert(self.disk_b.len == 256 * 1024);
-        std.heap.page_allocator.destroy(self);
+        test_pages.destroy(self);
     }
 
     fn replicate_from(self: *ServiceNode, src: *const ServiceNode, start_h: u32, end_h: u32) !void {
@@ -261,10 +262,10 @@ test "v2_relay_link: bidirectional transfer over StreamMux with Service admissio
     try a_mux.init(.client, 16);
     try b_mux.init(.server, 16);
 
-    const a_link = try std.heap.page_allocator.create(relay_link.Trial);
-    defer std.heap.page_allocator.destroy(a_link);
-    const b_link = try std.heap.page_allocator.create(relay_link.Trial);
-    defer std.heap.page_allocator.destroy(b_link);
+    const a_link = try test_pages.create(relay_link.Trial);
+    defer test_pages.destroy(a_link);
+    const b_link = try test_pages.create(relay_link.Trial);
+    defer test_pages.destroy(b_link);
     try a_link.init(.{ .role = .initiator, .wire_id = 77 }, 1_000);
     try b_link.init(.{ .role = .responder }, 1_000);
 
@@ -451,14 +452,14 @@ test "v2_relay_link: side-by-side coexistence with v2_link on shared StreamMux" 
     try a_mux.init(.client, 16);
     try b_mux.init(.server, 16);
 
-    const link_a = try std.heap.page_allocator.create(v2_link.Link(node.Trial));
-    defer std.heap.page_allocator.destroy(link_a);
-    const link_b = try std.heap.page_allocator.create(v2_link.Link(node.Trial));
-    defer std.heap.page_allocator.destroy(link_b);
-    const relay_a = try std.heap.page_allocator.create(relay_link.Trial);
-    defer std.heap.page_allocator.destroy(relay_a);
-    const relay_b = try std.heap.page_allocator.create(relay_link.Trial);
-    defer std.heap.page_allocator.destroy(relay_b);
+    const link_a = try test_pages.create(v2_link.Link(node.Trial));
+    defer test_pages.destroy(link_a);
+    const link_b = try test_pages.create(v2_link.Link(node.Trial));
+    defer test_pages.destroy(link_b);
+    const relay_a = try test_pages.create(relay_link.Trial);
+    defer test_pages.destroy(relay_a);
+    const relay_b = try test_pages.create(relay_link.Trial);
+    defer test_pages.destroy(relay_b);
     try init_coexist_links(a_node, b_node, link_a, link_b, relay_a, relay_b);
 
     var ctx = CoexistCtx(Peer){
@@ -574,10 +575,10 @@ fn pump_nu7_context_pair(
     defer testing.allocator.destroy(b_mux);
     try a_mux.init(.client, 8);
     try b_mux.init(.server, 8);
-    const a_link = try std.heap.page_allocator.create(relay_link.Trial);
-    defer std.heap.page_allocator.destroy(a_link);
-    const b_link = try std.heap.page_allocator.create(relay_link.Trial);
-    defer std.heap.page_allocator.destroy(b_link);
+    const a_link = try test_pages.create(relay_link.Trial);
+    defer test_pages.destroy(a_link);
+    const b_link = try test_pages.create(relay_link.Trial);
+    defer test_pages.destroy(b_link);
     try a_link.init(.{ .role = .initiator, .wire_id = 55 }, 1_000);
     try b_link.init(.{ .role = .responder }, 1_000);
 
@@ -666,10 +667,10 @@ test "v2_relay_link: real Mainnet v5 and v6 txs from nu7.zref over StreamMux" {
 }
 
 test "v2_relay_link: init_from_negotiated gates on ALPN and cap_tx_relay" {
-    const a_link = try std.heap.page_allocator.create(relay_link.Trial);
-    defer std.heap.page_allocator.destroy(a_link);
-    const b_link = try std.heap.page_allocator.create(relay_link.Trial);
-    defer std.heap.page_allocator.destroy(b_link);
+    const a_link = try test_pages.create(relay_link.Trial);
+    defer test_pages.destroy(a_link);
+    const b_link = try test_pages.create(relay_link.Trial);
+    defer test_pages.destroy(b_link);
 
     const no_cap = try a_link.init_from_negotiated(
         .initiator,
@@ -716,8 +717,8 @@ test "v2_relay_link: init_from_negotiated gates on ALPN and cap_tx_relay" {
 test "v2_relay_link: split handoff with coalesced Hello and stream reset auto_reopen" {
     const b_node = try ServiceNode.create(0x6666);
     defer b_node.destroy();
-    const b_link = try std.heap.page_allocator.create(relay_link.Trial);
-    defer std.heap.page_allocator.destroy(b_link);
+    const b_link = try test_pages.create(relay_link.Trial);
+    defer test_pages.destroy(b_link);
     try b_link.init(.{ .role = .responder }, 1_000);
 
     const Peer = TestMuxPeer(16, 4096);
@@ -798,10 +799,10 @@ test "v2_relay_link: invalid candidate tx rejected through Service and Productio
     try a_mux.init(.client, 8);
     try b_mux.init(.server, 8);
 
-    const a_link = try std.heap.page_allocator.create(relay_link.Trial);
-    defer std.heap.page_allocator.destroy(a_link);
-    const b_link = try std.heap.page_allocator.create(relay_link.Trial);
-    defer std.heap.page_allocator.destroy(b_link);
+    const a_link = try test_pages.create(relay_link.Trial);
+    defer test_pages.destroy(a_link);
+    const b_link = try test_pages.create(relay_link.Trial);
+    defer test_pages.destroy(b_link);
     try a_link.init(.{ .role = .initiator, .wire_id = 3 }, 1_000);
     try b_link.init(.{ .role = .responder }, 1_000);
 
@@ -827,8 +828,8 @@ test "v2_relay_link: invalid candidate tx rejected through Service and Productio
     try testing.expect(b_link.stats().txs_rejected_uncached >= 1);
 
     // Production adapter initializes cleanly in startup page_allocator memory.
-    const prod = try std.heap.page_allocator.create(relay_link.Production);
-    defer std.heap.page_allocator.destroy(prod);
+    const prod = try test_pages.create(relay_link.Production);
+    defer test_pages.destroy(prod);
     try prod.init(.{ .role = .initiator, .wire_id = 1 }, 1_000);
     try testing.expect(prod.is_enabled());
     try testing.expectEqual(relay_link.Phase.opening, prod.phase());

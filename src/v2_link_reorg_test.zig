@@ -3,6 +3,7 @@
 //! (`open_fork` / `extend_fork` / `select_fork`), and crash-recovery checks.
 
 const std = @import("std");
+const test_pages = @import("test_pages.zig").allocator;
 const assert = std.debug.assert;
 const testing = std.testing;
 const c = @import("codec.zig");
@@ -172,10 +173,10 @@ fn pump_reorg_pair(
     srv_host: *node.Trial,
 ) !v2_link.Stats {
     const LinkT = v2_link.Link(node.Trial);
-    const cli_link = try std.heap.page_allocator.create(LinkT);
-    defer std.heap.page_allocator.destroy(cli_link);
-    const srv_link = try std.heap.page_allocator.create(LinkT);
-    defer std.heap.page_allocator.destroy(srv_link);
+    const cli_link = try test_pages.create(LinkT);
+    defer test_pages.destroy(cli_link);
+    const srv_link = try test_pages.create(LinkT);
+    defer test_pages.destroy(srv_link);
     try cli_link.init(cli_host, .{
         .role = .initiator,
         .mode = .{ .follow = null },
@@ -386,10 +387,10 @@ test "Link(node.Trial) syncs from genesis against restarted peer with oldest_ret
     try mine_blocks(&srv_host, peer_total, 700_000);
 
     const LinkT = v2_link.Link(node.Trial);
-    const cli_link = try std.heap.page_allocator.create(LinkT);
-    defer std.heap.page_allocator.destroy(cli_link);
-    const srv_link = try std.heap.page_allocator.create(LinkT);
-    defer std.heap.page_allocator.destroy(srv_link);
+    const cli_link = try test_pages.create(LinkT);
+    defer test_pages.destroy(cli_link);
+    const srv_link = try test_pages.create(LinkT);
+    defer test_pages.destroy(srv_link);
     try cli_link.init(&cli_host, .{
         .role = .initiator,
         .mode = .{ .follow = null },
@@ -466,10 +467,10 @@ test "Link(node.Trial) aborts cleanly on pruned Stream 6 bodies and retains abor
     try mine_blocks(&srv_host, peer_total, 800_000);
 
     const LinkT = v2_link.Link(node.Trial);
-    const cli_link = try std.heap.page_allocator.create(LinkT);
-    defer std.heap.page_allocator.destroy(cli_link);
-    const srv_link = try std.heap.page_allocator.create(LinkT);
-    defer std.heap.page_allocator.destroy(srv_link);
+    const cli_link = try test_pages.create(LinkT);
+    defer test_pages.destroy(cli_link);
+    const srv_link = try test_pages.create(LinkT);
+    defer test_pages.destroy(srv_link);
     try cli_link.init(&cli_host, .{
         .role = .initiator,
         .mode = .{ .follow = null },

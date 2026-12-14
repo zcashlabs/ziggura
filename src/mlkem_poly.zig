@@ -465,12 +465,10 @@ pub fn encode_compress_1(poly: *const Poly, out: *[poly_bytes_1]u8) void {
     var i: u32 = 0;
     while (i < 32) : (i += 1) {
         var byte: u8 = 0;
-        var bit: u3 = 0;
-        while (true) {
+        for (0..8) |shift| {
+            const bit: u3 = @intCast(shift);
             const bit_val: u8 = @intCast(compress_coeff(1, poly.coeffs[8 * i + bit]));
             byte |= bit_val << bit;
-            if (bit == 7) break;
-            bit += 1;
         }
         out[i] = byte;
     }
@@ -484,12 +482,10 @@ pub fn decode_decompress_1(msg: *const [poly_bytes_1]u8) Poly {
     var i: u32 = 0;
     while (i < 32) : (i += 1) {
         const byte = msg[i];
-        var bit: u3 = 0;
-        while (true) {
+        for (0..8) |shift| {
+            const bit: u3 = @intCast(shift);
             const bit_val: u16 = (byte >> bit) & 1;
             out.coeffs[8 * i + bit] = decompress_coeff(1, bit_val);
-            if (bit == 7) break;
-            bit += 1;
         }
     }
     assert(out.coeffs[n - 1] < q);

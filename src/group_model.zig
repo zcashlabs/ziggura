@@ -33,6 +33,7 @@ const disk_size: u32 = 128 * 1024;
 const fixed_now: u64 = std.math.maxInt(u32);
 const base_journal_id: journal.JournalId = @splat(0x5a);
 const regtest_header_bytes: u32 = 177;
+const record_size = journal.record_total_bytes(regtest_header_bytes + 1 + 192);
 
 comptime {
     assert(max_cases == 65_536);
@@ -331,6 +332,7 @@ pub fn build_regtest_block(
     try w.compact(1);
     try w.put(cb);
     assert(w.pos == regtest_header_bytes + 1 + cb.len);
+    assert(journal.record_total_bytes(w.pos) == record_size);
     return w.written();
 }
 
@@ -575,8 +577,12 @@ pub const Runner = struct {
             .nonce = op.arg,
         };
         if (op.flag) {
-            const total_w: u64 = if (limit == 1) 1536 else (@as(u64, group_n) + 1) * 1024;
-            sess.g_disk.fail_write_after_bytes = 128 + (@as(u64, op.arg) * 256) % (total_w - 128);
+            // A grouped write also persists a one-sector intent before the block records.
+            const intent: u64 = if (limit > 1) journal.sector_bytes else 0;
+            const total_w = intent + @as(u64, group_n) * record_size + journal.superblock_bytes;
+            const budget: u64 = 128 + (@as(u64, op.arg) * 256) % (total_w - 128);
+            assert(budget >= 128 and budget < total_w);
+            sess.g_disk.fail_write_after_bytes = budget;
         } else {
             const stages: u32 = if (limit == 1) 2 else 3;
             sess.g_disk.fail_sync_countdown = @as(u32, op.arg) % stages;

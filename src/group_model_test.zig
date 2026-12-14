@@ -128,6 +128,25 @@ test "group_model.run is deterministic, zero-hot-path-alloc, and validates case 
     try testing.expect(!std.mem.eql(u8, &r1.digest, &r3.digest));
 }
 
+test "single-block write faults stop inside the operation" {
+    const runner = try testing.allocator.create(gm.Runner);
+    defer testing.allocator.destroy(runner);
+    runner.fault = .none;
+    for ([_]bool{ false, true }) |mapped| {
+        for (0..8) |arg| {
+            var p = gm.Program{ .mapped = mapped, .len = 1 };
+            p.ops[0] = .{
+                .kind = .append_disk_fault,
+                .limit = 0,
+                .avail = 5,
+                .arg = @intCast(arg),
+                .flag = true,
+            };
+            try testing.expectEqual(gm.FailureClass.none, runner.eval(&p));
+        }
+    }
+}
+
 test "class-preserving shrinking minimizes injected bugs and replays via failure.seed" {
     for ([_]struct { seed: u64, fault: gm.Fault }{
         .{ .seed = 10, .fault = .partial_eof_bug },

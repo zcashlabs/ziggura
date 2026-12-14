@@ -1,0 +1,90 @@
+$ simulate 1 4
+Seed 1 cases 4 blocks 60 injected failures 4 restarts 8
+Checked 176 frames in 1885 fragments. Transcript 5ba4258bddfc06e3a0043a859e381137d5032e53c5c2111065d4ad4a85a708f5
+Index model published 1626 rejected 2470 reversed 422. Digest 7ea60a9a2d9586d6bc141cbef04795eb2a8f0747dcdfd059e743fce46f2546a3
+$ powercut 1 64
+Seed 1 steps 64 faults 19 restarts 23 rollbacks 9 short I/O steps 24
+Reordered crashes 19, dropped writes 9, recovered tails 18. Digest fa9af9ed74d2aaeebb25bd80a62136bde3b768da77f4b795cfd03330da28dc4e
+$ proptest 1 8 all
+Properties seed 1 cases 8 steps 148
+Digest 086376c797e4f64a4c4d26df4d4fea5de523517bb1394b23308aa9ba9e603ef3
+Model headers
+Properties seed 1 cases 8 steps 310
+Digest 16a46d74bba42d9b1589c8322e1cae2d2adcb0382a7bcc43137357a3d8b50d0a
+Model pool
+Properties seed 1 cases 8 steps 187
+Digest 5452859b1f1ed4b924130419f3728e81494f20b128bebb5f18562882f1e868df
+Model v7
+Properties seed 1 cases 8 steps 103
+Digest 3b2cf37da1dced9780c2e566bf5c3c7a3758509e618dd69796700dfaa5c28599
+Model forks
+Properties seed 1 cases 8 steps 156
+Digest ae658e21a2d3a8f6074a3108441dfae9fd8db21e0aa40fce9531d941e7306885
+Model bp
+Properties seed 1 cases 8 steps 42
+Digest a2453c5d45b130d5d7a4a0922191e09aa51c8fa4d63bebbddcdb55d4530c5bf4
+Model groups
+Properties seed 1 cases 8 steps 87
+Digest 96bef5dcb3ab6e0b547d8fdb631fb894ab5960713a0272c6aa2482d79207cbb5
+$ chaos 1 4
+QUIC seed 1 cases 4 handshakes 4 blocks 27 restarts 4
+Cases retried 0, reconnects 0, previously committed blocks 0
+Packets 279 dropped 36 duplicated 31 corrupt 19 reordered 248 old 21
+Digest 7706b9131b743aa29ad2e9f2089fce303fcd4090a355622d199c75afceda5f7f
+$ swarm 1 4
+Swarm seed 1 cases 4 peers 8 blocks 58 restarts 12
+Reconnects 4 resumed blocks 23 faulty peers 4 expired 4
+Hub clean closes 8 late closes 0 expired slots 8
+Packets 942 dropped 155 duplicates 101 corrupt 59 reordered 762
+Digest e99e7552f148d6d2081d614aa7a8f607ebafe22c2713b0bf69fc93bc2b2c6a1b
+$ propagate 1 4
+Propagation seed 1 cases 4 expected 14 accepted 14
+BPv1 accepted 11 recovered 0 fallbacks 1 part requests 4 parts 32
+Sync accepted 3 superseded 0 relayed 8 signed peers 8
+Sent 586 dropped 291 reordered 128 duplicated 39 probes 0
+Digest 5879bc3cf96f5281eee08df54111e95a094b8a55924ac768520c0d861701acee
+$ simulate 18446744073709551614 4
+Seed 18446744073709551614 cases 4 blocks 108 injected failures 3 restarts 7
+Checked 264 frames in 2970 fragments. Transcript 6fed86fa5ff00c734cf7388fc8f3e41affa4f1a0816eca909e196936f27a6a80
+Index model published 1648 rejected 2448 reversed 403. Digest 1e2501b3fa62e1ab2335219c7f45dbbc776a9ee5e780957f6d89bb3b123000a8
+$ powercut 18446744073709551614 64
+Seed 18446744073709551614 steps 64 faults 29 restarts 32 rollbacks 7 short I/O steps 31
+Reordered crashes 25, dropped writes 12, recovered tails 24. Digest b79ce51dc6ecccfb784667761b262cf1cb9ba98be9ff3b99d56e5267d8764dc3
+$ proptest 18446744073709551614 8 all
+Properties seed 18446744073709551614 cases 8 steps 187
+Digest f6fd1850c849c66f8a42358cc8f4c912d8ebe69458673e3d4967acecd8b8a9b4
+Model headers
+Properties seed 18446744073709551614 cases 8 steps 318
+Digest c4c704823fe7b7fc9de118c9eea14c97e2d7b216afcbe55f79f33b000068f541
+Model pool
+Properties seed 18446744073709551614 cases 8 steps 212
+Digest d518c40a63c7af919b2af75808f38c4058acde482b92239741c8a0de2972a907
+Model v7
+Properties seed 18446744073709551614 cases 8 steps 101
+Digest 789a1f13c4ae00343dda853fcd0a708bef46260c71ba5ea5f6f0253ee2d6162f
+Model forks
+Properties seed 18446744073709551614 cases 8 steps 134
+Digest 9c0ecf4a7e5f55467b9c677e1274590fba0566ee9aa1b9b7e3bf17433042129f
+Model bp
+Properties seed 18446744073709551614 cases 8 steps 42
+Digest 5bbef304be92f8fe5a7c18a81d9386e0f9c6b68047113f4ad538c8403b929ab9
+Model groups
+Properties seed 18446744073709551614 cases 8 steps 97
+Digest 47595497f63f9f68194745707fe79c0f111b25ea2306d9bd7210ca810dda5307
+$ chaos 18446744073709551614 4
+QUIC seed 18446744073709551614 cases 4 handshakes 4 blocks 42 restarts 4
+Cases retried 0, reconnects 0, previously committed blocks 0
+Packets 202 dropped 11 duplicated 9 corrupt 5 reordered 107 old 2
+Digest 463036a9cfb2210096066d72ad17a340ef56ec3baec663259471821458bc44f3
+$ swarm 18446744073709551614 4
+Swarm seed 18446744073709551614 cases 4 peers 8 blocks 56 restarts 12
+Reconnects 4 resumed blocks 20 faulty peers 4 expired 4
+Hub clean closes 8 late closes 0 expired slots 8
+Packets 877 dropped 127 duplicates 84 corrupt 62 reordered 671
+Digest 300046677ed8e2a39d8a4a2ff1562b986a4a7e81b24dfc0116ccce3191218e6a
+$ propagate 18446744073709551614 4
+Propagation seed 18446744073709551614 cases 4 expected 14 accepted 14
+BPv1 accepted 11 recovered 0 fallbacks 1 part requests 4 parts 32
+Sync accepted 3 superseded 0 relayed 8 signed peers 8
+Sent 655 dropped 347 reordered 119 duplicated 40 probes 0
+Digest 0821a3f5edc7343bd244825659e757abed017f7f445915743cba2a2e827eda13

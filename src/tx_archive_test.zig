@@ -133,16 +133,15 @@ fn publish_regtest(cat: *catalog.Catalog, time: u32, txs: []const []const u8) !v
 }
 
 fn oracle_lookup(cat: *const catalog.Catalog, txid: c.Hash, auth_opt: ?c.Hash) !?tx_lookup.RawTx {
-    var h: u32 = cat.height;
-    while (true) {
+    for (0..cat.height + 1) |i| {
+        const h = cat.height - @as(u32, @intCast(i));
         const hit = if (auth_opt) |auth|
             try tx_lookup.scan_block_for_wtx(cat, h, txid, auth)
         else
             try tx_lookup.scan_block_for_tx(cat, h, txid);
         if (hit) |found| return found;
-        if (h == 0) return null;
-        h -= 1;
     }
+    return null;
 }
 
 test "tx_archive: production layout math, bind validation, overlap checks, and zero-RSS tails" {

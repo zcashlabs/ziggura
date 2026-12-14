@@ -1,6 +1,7 @@
 //! Differential tests against the independent variable-base Vesta implementation.
 
 const std = @import("std");
+const test_pages = @import("test_pages.zig").allocator;
 const assert = std.debug.assert;
 const testing = std.testing;
 const pallas = @import("pallas.zig");
@@ -18,7 +19,7 @@ const fixture_post_4 = @embedFile("testdata/halo-proof-post-nu6-3-4.bin");
 const Fp = vf.Fp;
 const Fq = vf.Fq;
 const Point = vf.Point;
-const page_alloc = std.heap.page_allocator;
+const page_alloc = test_pages;
 
 fn random_fp(rng: *seed_rng.Random) Fp {
     var wide: [64]u8 = undefined;

@@ -7,6 +7,7 @@
 //! and seeded packet-loss/duplicate simulation. Zero OS sockets, zero OS RNG, zero file I/O.
 
 const std = @import("std");
+const test_pages = @import("test_pages.zig").allocator;
 const assert = std.debug.assert;
 const testing = std.testing;
 const c = @import("codec.zig");
@@ -31,7 +32,7 @@ const TrialHost = node.Trial;
 const TrialService = service.Trial;
 const TrialHub = udp_hub.Core(TrialHost);
 const TrialDial = udp_dial.Core(TrialHost);
-const page_alloc = std.heap.page_allocator;
+const page_alloc = test_pages;
 const test_wall_sec: u64 = 1_800_000_000;
 const client_udp_port: u16 = 49_001;
 

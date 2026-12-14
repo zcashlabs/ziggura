@@ -16,9 +16,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(node);
-    const simulation = b.addRunArtifact(node);
-    simulation.addArgs(&.{ "simulate", "0", "33" });
-    b.step("sim", "Run the deterministic network and crash simulator").dependOn(&simulation.step);
+    deterministic(b, node);
     const audit = b.addRunArtifact(node);
     audit.addArg("audit");
     b.step("audit", "Run the pinned NU7 differential replay").dependOn(&audit.step);
@@ -34,12 +32,20 @@ pub fn build(b: *std.Build) void {
             .target = b.graph.host,
         }),
     });
+    const lint_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/discipline.zig"),
+            .optimize = .Debug,
+            .target = b.graph.host,
+        }),
+    });
     const check_style = b.addRunArtifact(lint);
     const fmt = b.addFmt(.{
         .check = true,
-        .paths = &.{ "build.zig", "src", "tools/style.zig" },
+        .paths = &.{ "build.zig", "src", "tools/style.zig", "tools/discipline.zig" },
     });
-    const style = b.step("style", "Check format, function size, columns and assertions");
+    const style = b.step("style", "Check TigerStyle, ambient resources and imports");
+    style.dependOn(&b.addRunArtifact(lint_tests).step);
     style.dependOn(&check_style.step);
     style.dependOn(&fmt.step);
 
@@ -56,4 +62,93 @@ pub fn build(b: *std.Build) void {
     verify.dependOn(style);
     verify.dependOn(&check.step);
     verify.dependOn(&audit.step);
+    verify.dependOn(traces(b, node));
+}
+
+const Suite = enum { core, headers, pool, v7, forks, bp, groups, all };
+
+fn deterministic(b: *std.Build, node: *std.Build.Step.Compile) void {
+    const seed = b.option(u64, "seed", "First deterministic case seed") orelse 0;
+    const cases = b.option(u32, "cases", "Number of cases per model (1..65536)") orelse 33;
+    const steps = b.option(u32, "steps", "Journal fault model steps (1..2048)") orelse 64;
+    const suite = b.option(Suite, "suite", "Select one property model or all of them") orelse .all;
+    if (cases < 1 or cases > 65536) @panic("-Dcases must be in 1..65536");
+    if (steps < 1 or steps > 2048) @panic("-Dsteps must be in 1..2048");
+    const start = b.fmt("{d}", .{seed});
+    const count = b.fmt("{d}", .{cases});
+    const all = b.step("exercise", "Run the selected models and all deterministic simulators");
+    const programs = [_]struct {
+        name: []const u8,
+        description: []const u8,
+        args: []const []const u8,
+    }{
+        .{
+            .name = "proptest",
+            .description = "Check stateful models and minimize failing programs",
+            .args = &.{ "proptest", start, count, @tagName(suite) },
+        },
+        .{
+            .name = "sim",
+            .description = "Run the deterministic network and crash simulator",
+            .args = &.{ "simulate", start, count },
+        },
+        .{
+            .name = "powercut",
+            .description = "Reorder journal writes and interrupt disk operations",
+            .args = &.{ "powercut", start, b.fmt("{d}", .{steps}) },
+        },
+        .{
+            .name = "chaos",
+            .description = "Replay a QUIC connection through packet loss and restarts",
+            .args = &.{ "chaos", start, count },
+        },
+        .{
+            .name = "swarm",
+            .description = "Replay simultaneous QUIC clients and an isolated faulty peer",
+            .args = &.{ "swarm", start, count },
+        },
+        .{
+            .name = "propagate",
+            .description = "Race coded propagation, block downloads and transaction relay",
+            .args = &.{ "propagate", start, count },
+        },
+    };
+    // Preserve report order and keep peak memory at one simulator per invocation.
+    var previous: ?*std.Build.Step = null;
+    for (programs) |program| {
+        const single = b.addRunArtifact(node);
+        single.addArgs(program.args);
+        b.step(program.name, program.description).dependOn(&single.step);
+        const chained = b.addRunArtifact(node);
+        chained.addArgs(program.args);
+        if (previous) |step| chained.step.dependOn(step);
+        previous = &chained.step;
+    }
+    all.dependOn(previous.?);
+}
+
+// Pin complete reports across revisions. Generate each expected report from
+// matching Debug and ReleaseSafe runs. Review any change with its replay seed.
+fn traces(b: *std.Build, node: *std.Build.Step.Compile) *std.Build.Step {
+    const step = b.step("traces", "Check seeded simulation and property reports byte for byte");
+    var records = std.mem.tokenizeSequence(u8, @embedFile("tools/traces.txt"), "$ ");
+    var previous: ?*std.Build.Step = null;
+    var count: u32 = 0;
+    while (records.next()) |record| {
+        const end = std.mem.indexOfScalar(u8, record, '\n') orelse @panic("missing command");
+        const args = record[0..end];
+        const expected = record[end + 1 ..];
+        if (expected.len == 0) @panic("missing trace");
+        const check = b.addRunArtifact(node);
+        check.setName(b.fmt("trace {s}", .{args}));
+        var tokens = std.mem.tokenizeScalar(u8, args, ' ');
+        while (tokens.next()) |arg| check.addArg(arg);
+        check.expectStdOutEqual(expected);
+        if (previous) |prev| check.step.dependOn(prev);
+        previous = &check.step;
+        count += 1;
+    }
+    if (count != 12) @panic("expected six programs with two seeds each");
+    step.dependOn(previous.?);
+    return step;
 }

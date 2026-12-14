@@ -231,16 +231,12 @@ pub fn build_probe_locators(cat: *const catalog.Catalog, lo: u32, hi: u32) Locat
     var out: LocatorSet = .{};
     const span = hi - lo;
     if (span < max_locators) {
-        var idx: u8 = 0;
-        var h = hi;
-        while (true) {
-            out.heights[idx] = h;
-            out.hashes[idx] = cat.entries[h].hash;
-            idx += 1;
-            if (h == lo) break;
-            h -= 1;
+        for (0..span + 1) |i| {
+            const h = hi - @as(u32, @intCast(i));
+            out.heights[i] = h;
+            out.hashes[i] = cat.entries[h].hash;
         }
-        out.count = idx;
+        out.count = @intCast(span + 1);
     } else {
         // Pin hi, hi-1, hi-2 for exact shallow reorg hits, then interpolate 10 steps to lo.
         const fixed = [_]u32{ hi, hi - 1, hi - 2 };

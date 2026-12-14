@@ -18,6 +18,7 @@
 //! - Public input slot ordering & Pallas encoding: Zcash Protocol Spec §4.17.4, §5.4.9.6.
 
 const std = @import("std");
+const test_pages = @import("test_pages.zig").allocator;
 const assert = std.debug.assert;
 const pallas = @import("pallas.zig");
 const halo = @import("halo.zig");
@@ -196,7 +197,7 @@ const transaction = @import("transaction.zig");
 const orchard_auth = @import("orchard_auth.zig");
 const reference = @import("reference.zig");
 
-const page_alloc = std.heap.page_allocator;
+const page_alloc = test_pages;
 
 const fixture_insecure_2 = @embedFile("testdata/halo-proof-insecure-2.bin");
 const fixture_post_2 = @embedFile("testdata/halo-proof-post-nu6-3-2.bin");

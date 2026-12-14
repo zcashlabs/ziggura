@@ -11,6 +11,7 @@
 //!   non-owning memory invariant (`@sizeOf(Link(node.Production)) < 8 MiB`).
 
 const std = @import("std");
+const test_pages = @import("test_pages.zig").allocator;
 const assert = std.debug.assert;
 const testing = std.testing;
 
@@ -117,7 +118,7 @@ const NodeEnv = struct {
 
     fn create(seed: u64, modern: bool) !*NodeEnv {
         assert(seed != 0);
-        const env = try std.heap.page_allocator.create(NodeEnv);
+        const env = try test_pages.create(NodeEnv);
         env.disk = journal.FaultStore.init(&env.disk_a, &env.disk_b);
         try env.host.open_profile(
             &env.host_mem,
@@ -135,7 +136,7 @@ const NodeEnv = struct {
     fn destroy(self: *NodeEnv) void {
         assert(self.disk_a.len == 256 * 1024);
         assert(self.disk_b.len == 256 * 1024);
-        std.heap.page_allocator.destroy(self);
+        test_pages.destroy(self);
     }
 
     fn seed_op_true_utxos(self: *NodeEnv, txid: c.Hash, count: u32, amount: u64) !void {

@@ -11,6 +11,7 @@
 //! MIT / Apache-2.0) over RFC 9000 QUIC streams (`src/quic_streams.zig`, IETF Simplified BSD).
 
 const std = @import("std");
+const test_pages = @import("test_pages.zig").allocator;
 const assert = std.debug.assert;
 const quic_streams = @import("quic_streams.zig");
 const rules = @import("rules.zig");
@@ -1482,10 +1483,10 @@ fn run_trial_pair(
 
     const id_init = if (init_lower_id) [_]u8{0x11} ** 32 else [_]u8{0x22} ** 32;
     const id_resp = if (init_lower_id) [_]u8{0x22} ** 32 else [_]u8{0x11} ** 32;
-    const link_init = try std.heap.page_allocator.create(Link(node.Trial));
-    defer std.heap.page_allocator.destroy(link_init);
-    const link_resp = try std.heap.page_allocator.create(Link(node.Trial));
-    defer std.heap.page_allocator.destroy(link_resp);
+    const link_init = try test_pages.create(Link(node.Trial));
+    defer test_pages.destroy(link_init);
+    const link_resp = try test_pages.create(Link(node.Trial));
+    defer test_pages.destroy(link_resp);
     try link_init.init(&host_init, .{
         .role = .initiator,
         .mode = if (init_is_follower) .{ .follow = follow_target } else .serve,
@@ -1572,10 +1573,10 @@ test "Link safely rejects optional stock-peer bidi & uni streams without hanging
     try open_trial_host(&cli_host, mem_a, &d_a, 0);
     try open_trial_host(&srv_host, mem_b, &d_b, 1);
 
-    const cli_link = try std.heap.page_allocator.create(Link(node.Trial));
-    defer std.heap.page_allocator.destroy(cli_link);
-    const srv_link = try std.heap.page_allocator.create(Link(node.Trial));
-    defer std.heap.page_allocator.destroy(srv_link);
+    const cli_link = try test_pages.create(Link(node.Trial));
+    defer test_pages.destroy(cli_link);
+    const srv_link = try test_pages.create(Link(node.Trial));
+    defer test_pages.destroy(srv_link);
     try cli_link.init(&cli_host, .{
         .role = .initiator,
         .mode = .{ .follow = 1 },
@@ -1723,10 +1724,10 @@ test "Link(Nu7Host) syncs real Mainnet NU7 activation blocks over StreamMux with
 
     var cli_host = Nu7Host{ .records = &records, .count = 1 };
     var srv_host = Nu7Host{ .records = &records, .count = 6 };
-    const cli_link = try std.heap.page_allocator.create(Link(Nu7Host));
-    defer std.heap.page_allocator.destroy(cli_link);
-    const srv_link = try std.heap.page_allocator.create(Link(Nu7Host));
-    defer std.heap.page_allocator.destroy(srv_link);
+    const cli_link = try test_pages.create(Link(Nu7Host));
+    defer test_pages.destroy(cli_link);
+    const srv_link = try test_pages.create(Link(Nu7Host));
+    defer test_pages.destroy(srv_link);
 
     const target_h = records[5].height;
     try cli_link.init(&cli_host, .{
@@ -1779,8 +1780,8 @@ test "Link negative checks: bad ALPN, role mismatch, tampered block via StreamMu
     var host: node.Trial = undefined;
     try host.open(mem, &disk, .regtest, test_journal_id, test_wall_time);
 
-    const link = try std.heap.page_allocator.create(Link(node.Trial));
-    defer std.heap.page_allocator.destroy(link);
+    const link = try test_pages.create(Link(node.Trial));
+    defer test_pages.destroy(link);
 
     // Unsupported ALPN fails closed in init.
     try testing.expectError(error.IncompatibleProtocol, link.init(&host, .{
@@ -1858,8 +1859,8 @@ test "Link rejects tampered block over StreamMux via node.Trial.accept and handl
     var host: node.Trial = undefined;
     try open_trial_host(&host, mem, &disk, 0);
 
-    const cli_link = try std.heap.page_allocator.create(Link(node.Trial));
-    defer std.heap.page_allocator.destroy(cli_link);
+    const cli_link = try test_pages.create(Link(node.Trial));
+    defer test_pages.destroy(cli_link);
     try cli_link.init(&host, .{
         .role = .initiator,
         .mode = .{ .follow = 1 },
@@ -2029,10 +2030,10 @@ fn run_long_sync_phase(
     srv_host: *LongChainHost,
     target: ?u32,
 ) !Stats {
-    const cli_link = try std.heap.page_allocator.create(Link(LongChainHost));
-    defer std.heap.page_allocator.destroy(cli_link);
-    const srv_link = try std.heap.page_allocator.create(Link(LongChainHost));
-    defer std.heap.page_allocator.destroy(srv_link);
+    const cli_link = try test_pages.create(Link(LongChainHost));
+    defer test_pages.destroy(cli_link);
+    const srv_link = try test_pages.create(Link(LongChainHost));
+    defer test_pages.destroy(srv_link);
     try cli_link.init(cli_host, .{
         .role = .initiator,
         .mode = .{ .follow = target },
