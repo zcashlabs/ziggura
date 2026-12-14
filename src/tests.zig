@@ -7,6 +7,7 @@ test {
     _ = @import("rpc_wire.zig");
     _ = @import("rpc.zig");
     _ = @import("relay_driver.zig");
+    _ = @import("driver_race_test.zig");
     _ = @import("daemon.zig");
     _ = @import("identity_store.zig");
     _ = @import("udp_hub.zig");

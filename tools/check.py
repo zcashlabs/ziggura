@@ -47,6 +47,7 @@ SOCKET_SUITES = (
     ("discovery_test.py", ((),)),
     ("signed_discovery_test.py", ((),)),
     ("endpoint_test.py", ((),)),
+    ("mixed_sync_test.py", ((),)),
     ("lookup_test.py", ((),)),
     ("propagation_test.py", ((), ("--discover",))),
     ("propagation_mesh_test.py", ((), ("--discover",))),

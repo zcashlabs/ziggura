@@ -73,6 +73,27 @@ pub fn start_at(
     return .{ .parent = catalog.height, .payload = out[0..1] };
 }
 
+/// Validate the framing of a response to an obsolete locator. A concurrent
+/// fork may have removed its parent, so never select a branch from this page.
+pub fn drain_headers(catalog: *const Catalog, payload: []const u8) Error!void {
+    if (payload.len > response_bytes) return error.HeaderLimit;
+    var reader = try c.Reader.init(payload);
+    const count = try reader.compact();
+    if (count > header_limit) return error.HeaderLimit;
+    var prior: ?c.Hash = null;
+    for (0..@intCast(count)) |_| {
+        const h = try block.Header.read(&reader, catalog.network);
+        if (try reader.compact() != 0) return error.NonzeroCount;
+        if (prior) |id| {
+            if (!std.mem.eql(u8, &id, &h.parent)) return error.WrongParent;
+        }
+        prior = h.hash;
+    }
+    if (reader.left() != 0) return error.TrailingData;
+    assert((prior != null) == (count > 0));
+    assert(reader.pos == payload.len);
+}
+
 pub const Download = struct {
     phase: enum { idle, headers, body, complete } = .idle,
     expected: [header_limit]c.Hash = undefined,
