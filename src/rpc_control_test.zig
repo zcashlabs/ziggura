@@ -315,8 +315,21 @@ test "getdifficulty matches Mainnet, Regtest, and real Mainnet NU7 blocks from f
     var reader = try reference.Reader.init(zref);
     const first_rec = try reader.next();
     const parsed = try block.Parsed.parse(first_rec.bytes, .mainnet);
-    main_head.chain.samples[0].bits = parsed.header.bits;
+    main_head.chain = headers.Chain.seed(.mainnet, first_rec.height, &parsed.header, 1);
+    // Build the entire NU7 lookback. The next header is an independent known answer.
+    for (1..reference.activation - reference.first) |_| {
+        const rec = try reader.next();
+        const item = try block.Parsed.parse(rec.bytes, .mainnet);
+        try main_head.chain.extend_recording(&item.header, 1);
+    }
+    const candidate = try reader.next();
+    try testing.expectEqual(reference.activation, candidate.height);
+    const actual = try block.Parsed.parse(candidate.bytes, .mainnet);
     const nu7_diff = try ctrl.difficulty_value(&main_head);
+    try testing.expectEqual(
+        try @import("rpc_difficulty.zig").from_bits(.mainnet, actual.header.bits),
+        nu7_diff,
+    );
     try testing.expect(nu7_diff > 1_000_000.0);
     const diff_json = try ctrl.encode_difficulty(&main_head, &buf);
     const parsed_f = try std.fmt.parseFloat(f64, diff_json);

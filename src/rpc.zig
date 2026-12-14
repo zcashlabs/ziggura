@@ -132,7 +132,7 @@ pub const Workspace = struct {
         assert(owner.pending.stamp.same(owner.host.index.stamp));
         assert(!owner.host.stopped);
         return switch (call.*) {
-            .control => |*ctrl_call| self.dispatch_control(owner, ctrl_call, peers),
+            .control => |*ctrl_call| self.dispatch_control(owner, ctrl_call, now, peers),
             .core => |*core_call| self.dispatch_core(owner, core_call, now, peers),
         };
     }
@@ -184,7 +184,7 @@ pub const Workspace = struct {
                 };
                 return .{ .value = .{ .generate = ids } };
             },
-            else => return self.read(owner, call, peers),
+            else => return self.read(owner, call, now, peers),
         }
     }
 
@@ -211,6 +211,7 @@ pub const Workspace = struct {
         self: *Workspace,
         owner: anytype,
         call: *const rpc.ControlCall,
+        now: u32,
         peers: []const rpc.PeerInfo,
     ) Response {
         assert(owner.pending.stamp.same(owner.host.index.stamp));
@@ -226,7 +227,7 @@ pub const Workspace = struct {
             .z_getsubtreesbyindex,
             => self.dispatch_state(owner, call),
             .getdifficulty => blk: {
-                const diff = control.difficulty_value(head) catch |err|
+                const diff = control.difficulty_at(head, now) catch |err|
                     break :blk .{ .failure = control.to_rpc_error(err) };
                 break :blk .{ .value = .{ .difficulty = diff } };
             },
@@ -349,6 +350,7 @@ pub const Workspace = struct {
         self: *Workspace,
         owner: anytype,
         call: *const rpc.Call,
+        now: u32,
         peers: []const rpc.PeerInfo,
     ) Response {
         assert(owner.pending.stamp.same(owner.host.index.stamp));
@@ -375,7 +377,7 @@ pub const Workspace = struct {
         if (!owner.indexed and call.* == .getrawtransaction) {
             return reject(.database, "Transaction index is unavailable");
         }
-        var result = query.query(&self.reader, owner.host, &owner.lookup, call) catch |err|
+        var result = query.query_at(&self.reader, owner.host, &owner.lookup, call, now) catch |err|
             return .{ .failure = query.to_rpc_error(err) };
         if (result == .node_info) result.node_info.connections = @intCast(peers.len);
         return .{ .value = result };

@@ -246,7 +246,7 @@ pub fn info_with_meta(
     if (meta.current_block_size > c.max_block) return error.BlockTooLarge;
     if (meta.current_block_tx > max_template_txs) return error.TooManyTransactions;
 
-    const diff = try bits_to_difficulty(parent.chain.network, parent.chain.samples[0].bits);
+    const diff = try @import("rpc_difficulty.zig").next(&parent.chain, null);
     const next_height = parent.chain.height + 1;
     const active_next = parent.epoch(next_height);
     const next_bits = difficulty.pow_limit_bits(.regtest);
@@ -996,41 +996,6 @@ fn write_mining_info_json(
 // =============================================================================
 // Low-Level Helpers & Error Mapping
 // =============================================================================
-
-fn bits_to_difficulty(network: rules.Network, bits: u32) Error!f64 {
-    _ = pow.decode_target(bits) catch return error.InvalidTarget;
-    const net: difficulty.Network = @enumFromInt(@intFromEnum(network));
-    const limit_bits = difficulty.pow_limit_bits(net);
-    const limit_shift: i32 = @intCast((limit_bits >> 24) & 0xff);
-    const limit_mant: u32 = limit_bits & 0x007f_ffff;
-    assert(limit_shift >= 3);
-    assert(limit_mant > 0);
-
-    const raw_shift: u8 = @intCast((bits >> 24) & 0xff);
-    const raw_mant: u32 = bits & 0x007f_ffff;
-    const eff_shift: i32 = if (raw_shift <= 3) 3 else @intCast(raw_shift);
-    const eff_mant: u32 = if (raw_shift <= 3)
-        raw_mant >> @intCast(8 * (3 - raw_shift))
-    else
-        raw_mant;
-    assert(eff_mant > 0);
-
-    var diff: f64 = @as(f64, @floatFromInt(limit_mant)) / @as(f64, @floatFromInt(eff_mant));
-    var shift = eff_shift;
-    for (0..35) |_| {
-        if (shift == limit_shift) break;
-        if (shift < limit_shift) {
-            diff *= 256.0;
-            shift += 1;
-        } else {
-            diff /= 256.0;
-            shift -= 1;
-        }
-    }
-    assert(shift == limit_shift);
-    assert(std.math.isFinite(diff));
-    return diff;
-}
 
 fn estimate_network_solps(chain: *const headers.Chain) Error!u64 {
     assert(chain.count >= 1);

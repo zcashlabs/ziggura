@@ -31,7 +31,7 @@ const c = @import("codec.zig");
 const tx = @import("transaction.zig");
 const rules = @import("rules.zig");
 const block = @import("block.zig");
-const pow = @import("pow.zig");
+const rpc_diff = @import("rpc_difficulty.zig");
 const difficulty = @import("difficulty.zig");
 const funding = @import("funding.zig");
 const catalog = @import("catalog.zig");
@@ -268,10 +268,18 @@ pub fn to_http_status(err: Error) rpc.HttpStatus {
 // 1. getdifficulty
 // =============================================================================
 
-/// Computes exact floating-point Zcash difficulty at the current chain tip (`PoWLimit / target`).
+/// Returns the expected difficulty at the tip timestamp for offline callers.
 pub fn difficulty_value(head: *const ledger.State) Error!f64 {
     try check_head_state(head);
-    const diff = try bits_to_difficulty(head.chain.network, head.chain.samples[0].bits);
+    const diff = try rpc_diff.next(&head.chain, null);
+    assert(std.math.isFinite(diff));
+    assert(diff > 0.0);
+    return diff;
+}
+
+pub fn difficulty_at(head: *const ledger.State, now: u32) Error!f64 {
+    try check_head_state(head);
+    const diff = try rpc_diff.next(&head.chain, now);
     assert(std.math.isFinite(diff));
     assert(diff > 0.0);
     return diff;
@@ -1908,41 +1916,6 @@ fn compute_block_subsidy(head: *const ledger.State, height: u32) Error!u64 {
     const sub = funding.scheduled_subsidy(net, height) catch return error.HeightOutOfRange;
     assert(sub <= funding.subsidy.max_block_subsidy);
     return sub;
-}
-
-fn bits_to_difficulty(network: rules.Network, bits: u32) Error!f64 {
-    _ = pow.decode_target(bits) catch return error.InvalidTarget;
-    const net: difficulty.Network = @enumFromInt(@intFromEnum(network));
-    const limit_bits = difficulty.pow_limit_bits(net);
-    const limit_shift: i32 = @intCast((limit_bits >> 24) & 0xff);
-    const limit_mant: u32 = limit_bits & 0x007f_ffff;
-    assert(limit_shift >= 3);
-    assert(limit_mant > 0);
-
-    const raw_shift: u8 = @intCast((bits >> 24) & 0xff);
-    const raw_mant: u32 = bits & 0x007f_ffff;
-    const eff_shift: i32 = if (raw_shift <= 3) 3 else @intCast(raw_shift);
-    const eff_mant: u32 = if (raw_shift <= 3)
-        raw_mant >> @intCast(8 * (3 - raw_shift))
-    else
-        raw_mant;
-    assert(eff_mant > 0);
-
-    var diff: f64 = @as(f64, @floatFromInt(limit_mant)) / @as(f64, @floatFromInt(eff_mant));
-    var shift = eff_shift;
-    for (0..35) |_| {
-        if (shift == limit_shift) break;
-        if (shift < limit_shift) {
-            diff *= 256.0;
-            shift += 1;
-        } else {
-            diff /= 256.0;
-            shift -= 1;
-        }
-    }
-    assert(shift == limit_shift);
-    assert(std.math.isFinite(diff));
-    return diff;
 }
 
 fn parse_hash_span(span: json.Span) Error!c.Hash {

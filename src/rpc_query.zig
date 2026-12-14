@@ -37,7 +37,7 @@ const tx = @import("transaction.zig");
 const rules = @import("rules.zig");
 const block = @import("block.zig");
 const headers = @import("headers.zig");
-const pow = @import("pow.zig");
+const rpc_diff = @import("rpc_difficulty.zig");
 const difficulty = @import("difficulty.zig");
 const catalog = @import("catalog.zig");
 const idx = @import("index.zig");
@@ -281,38 +281,9 @@ pub fn to_http_status(err: Error) rpc.HttpStatus {
 /// Computes Zcash floating-point difficulty relative to the network `PoWLimit` compact target
 /// (minimum difficulty `1.0` at `PoWLimit`). Fails closed on invalid compact target encodings.
 pub fn bits_to_difficulty(network: rules.Network, bits: u32) Error!f64 {
-    _ = pow.decode_target(bits) catch return error.InvalidDifficulty;
-    const net: difficulty.Network = @enumFromInt(@intFromEnum(network));
-    const limit_bits = difficulty.pow_limit_bits(net);
-    const limit_shift: i32 = @intCast((limit_bits >> 24) & 0xff);
-    const limit_mant: u32 = limit_bits & 0x007f_ffff;
-    assert(limit_shift >= 3);
-    assert(limit_mant > 0);
-
-    const raw_shift: u8 = @intCast((bits >> 24) & 0xff);
-    const raw_mant: u32 = bits & 0x007f_ffff;
-    const eff_shift: i32 = if (raw_shift <= 3) 3 else @intCast(raw_shift);
-    const eff_mant: u32 = if (raw_shift <= 3)
-        raw_mant >> @intCast(8 * (3 - raw_shift))
-    else
-        raw_mant;
-    assert(eff_mant > 0);
-
-    var diff: f64 = @as(f64, @floatFromInt(limit_mant)) / @as(f64, @floatFromInt(eff_mant));
-    var shift = eff_shift;
-    for (0..35) |_| {
-        if (shift == limit_shift) break;
-        if (shift < limit_shift) {
-            diff *= 256.0;
-            shift += 1;
-        } else {
-            diff /= 256.0;
-            shift -= 1;
-        }
-    }
-    assert(shift == limit_shift);
+    const diff = rpc_diff.from_bits(network, bits) catch return error.InvalidDifficulty;
     assert(std.math.isFinite(diff));
-    assert(diff > 0.0);
+    assert(diff > 0);
     return diff;
 }
 
@@ -325,7 +296,21 @@ pub fn query(
     call: *const rpc.Call,
 ) Error!rpc.Reply {
     const view = try extract_view(host);
-    return dispatch(work, &view, lookup, call);
+    return dispatch(work, &view, lookup, call, null);
+}
+
+/// Supply the daemon clock explicitly for Testnet's long block intervals.
+pub fn query_at(
+    work: *Workspace,
+    host: anytype,
+    lookup: *const tx_lookup.QueryIndex,
+    call: *const rpc.Call,
+    now: u32,
+) Error!rpc.Reply {
+    const view = try extract_view(host);
+    assert(view.chain.count > 0);
+    assert(view.chain.height == view.catalog.height);
+    return dispatch(work, &view, lookup, call, now);
 }
 
 fn extract_view(host: anytype) Error!HostView {
@@ -380,6 +365,7 @@ fn dispatch(
     view: *const HostView,
     lookup: *const tx_lookup.QueryIndex,
     call: *const rpc.Call,
+    now: ?u32,
 ) Error!rpc.Reply {
     assert(view.catalog.height == view.chain.height);
     assert(view.chain.count >= 1);
@@ -389,8 +375,8 @@ fn dispatch(
         .getblockhash => |p| handle_getblockhash(view, p),
         .getblockheader => |p| handle_getblockheader(view, p),
         .getblock => |p| handle_getblock(work, view, p),
-        .getblockchaininfo => handle_getblockchaininfo(work, view),
-        .getinfo => handle_getinfo(view),
+        .getblockchaininfo => handle_getblockchaininfo(work, view, now),
+        .getinfo => handle_getinfo(view, now),
         .z_gettreestate => |p| handle_z_gettreestate(work, view, p),
         .getrawtransaction => |p| handle_getrawtransaction(work, view, lookup, p),
         .getpeerinfo,
@@ -547,11 +533,15 @@ fn check_block_txs(parsed: *const block.Parsed, active: rules.Epoch) Error!void 
     assert(r.left() == 0);
 }
 
-fn handle_getblockchaininfo(work: *Workspace, view: *const HostView) Error!rpc.Reply {
+fn handle_getblockchaininfo(
+    work: *Workspace,
+    view: *const HostView,
+    now: ?u32,
+) Error!rpc.Reply {
     const tip_height = view.catalog.height;
     const active = v7_profile.active_epoch(view.network, view.modern, tip_height);
     const next_epoch = try v7_profile.next_epoch(view.network, view.modern, tip_height);
-    const diff = try bits_to_difficulty(view.network, view.chain.samples[0].bits);
+    const diff = rpc_diff.next(view.chain, now) catch return error.InvalidDifficulty;
     const supply = try populate_value_pools(work, &view.balances, view.fdldf);
     const reserve = try nsm_balance(view.reserve, next_epoch);
     const upgrades = populate_upgrades(work, view.network, view.modern, tip_height);
@@ -672,9 +662,9 @@ fn chain_name(network: rules.Network) []const u8 {
     return name;
 }
 
-fn handle_getinfo(view: *const HostView) Error!rpc.Reply {
+fn handle_getinfo(view: *const HostView, now: ?u32) Error!rpc.Reply {
     const tip_height = view.catalog.height;
-    const diff = try bits_to_difficulty(view.network, view.chain.samples[0].bits);
+    const diff = rpc_diff.next(view.chain, now) catch return error.InvalidDifficulty;
     const next_height = tip_height +| 1;
     const relay_fee = v7_profile.relay_fee_per_kb(view.network, view.modern, next_height);
     assert(relay_fee <= @as(u64, @intCast(c.max_money)));

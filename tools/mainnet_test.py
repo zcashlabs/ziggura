@@ -138,6 +138,13 @@ def check_pools(zig, stock, stats):
     for field in ("chain", "blocks", "headers", "bestblockhash", "consensus",
                   "chainSupply", "valuePools", "nsmValueBalance", "nsmValueBalanceZat"):
         assert expected[field] == actual[field], (field, expected[field], actual[field])
+    expected_diff = stock.call("getdifficulty")
+    assert expected_diff == expected["difficulty"] == actual["difficulty"]
+    assert zig.call("getdifficulty") == zig.call("getinfo")["difficulty"] == expected_diff
+    tip = ANCHORS[HEIGHT]
+    historical = zig.call("getblockheader", tip, True)["difficulty"]
+    assert historical == zig.call("getblock", tip, 1)["difficulty"]
+    assert historical == 41205.91139205592 and expected_diff == 41586.59053520854
     pools = {p["id"]: p["chainValueZat"] for p in actual["valuePools"]}
     assert len(pools) == 7
     assert pools["transparent"] == stats["transparent"] and pools["sprout"] == stats["sprout"]
