@@ -5,6 +5,9 @@ on:
     branches:
       - main
   pull_request:
+  schedule:
+    # Nightly soak run (03:00 UTC)
+    - cron: "0 3 * * *"
   workflow_dispatch:
     inputs:
       long:
@@ -16,8 +19,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'schedule' && 'nightly' || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.event_name != 'schedule' }}
 
 jobs:
   check:
@@ -40,6 +43,9 @@ jobs:
       - name: Run Zig build check
         run: tools/zig build check -Doptimize=ReleaseSafe -j4 --summary all
 
+      - name: Verify aarch64-linux-gnu cross-compile (ReleaseSafe)
+        run: tools/zig build -Dtarget=aarch64-linux-gnu -Doptimize=ReleaseSafe -j4
+
       - name: Run verification driver (stack check and determinism)
         run: python3 tools/check.py --jobs 4
 
@@ -49,10 +55,10 @@ jobs:
           python3 -B -m tools.tests.node.daemon_test --bin .lab/check-release/bin/ziggura
           python3 -B -m tools.tests.network.pin_test --bin .lab/check-release/bin/ziggura
 
-  # Manual soak run: trigger via Actions -> CI -> Run workflow (long=true).
+  # Nightly or manual soak run: nightly schedule (03:00 UTC) or Actions -> CI -> Run workflow (long=true).
   soak:
     name: Long Soak (65536 cases)
-    if: github.event_name == 'workflow_dispatch' && inputs.long
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.long)
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
