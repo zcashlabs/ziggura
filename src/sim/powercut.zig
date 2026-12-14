@@ -135,7 +135,8 @@ pub fn run_with_memory(
     if (staged.len != durable.len or staged.len < min_disk) return error.BufferTooSmall;
     if (staged.len % journal.sector_bytes != 0) return error.BufferTooSmall;
 
-    var env: Harness = undefined;
+    var env_storage: Harness = undefined;
+    const env = &env_storage;
     try env.init(memory, staged, durable, seed);
     for (0..steps) |step_idx| {
         try env.step(@intCast(step_idx));
@@ -575,40 +576,41 @@ const Harness = struct {
         const rec_bytes = journal.record_total_bytes(0);
         const writes_before = self.disk.write_calls;
 
+        const host = &self.host;
         const plan = self.arm_fault(rec_bytes, true);
         if (plan == .none) {
-            const gen_before = self.host.index.stamp.generation;
-            try self.host.rollback(target_h, valid_now);
-            if (self.host.index.stamp.generation <= gen_before) return error.OracleMismatch;
+            const gen_before = host.index.stamp.generation;
+            try host.rollback(target_h, valid_now);
+            if (host.index.stamp.generation <= gen_before) return error.OracleMismatch;
             self.stats.rollbacks += 1;
             self.ack_height = target_h;
-            self.ack_gen = self.host.log.generation();
-            try self.oracle.verify_node(&self.host, target_h, self.id);
+            self.ack_gen = host.log.generation();
+            try self.oracle.verify_node(host, target_h, self.id);
             self.fold_digest(step_idx, 5, 0, target_h);
             return;
         }
 
-        if (self.host.rollback(target_h, valid_now)) |_| {
+        if (host.rollback(target_h, valid_now)) |_| {
             // Read fault countdown may exceed actual read calls; then rollback cleanly succeeded.
             if (plan != .read_fault) return error.UnexpectedSuccess;
             self.stats.rollbacks += 1;
             self.ack_height = target_h;
-            self.ack_gen = self.host.log.generation();
-            try self.oracle.verify_node(&self.host, target_h, self.id);
+            self.ack_gen = host.log.generation();
+            try self.oracle.verify_node(host, target_h, self.id);
             self.fold_digest(step_idx, 5, @intFromEnum(plan), target_h);
             return;
         } else |err| {
             if (err != error.IoError and err != error.NoSpace) return err;
         }
 
-        if (plan == .read_fault and !self.host.stopped) {
+        if (plan == .read_fault and !host.stopped) {
             if (self.disk.write_calls != writes_before) return error.UnexpectedDiskWrite;
-            try self.oracle.verify_node(&self.host, prev_h, self.id);
+            try self.oracle.verify_node(host, prev_h, self.id);
             self.fold_digest(step_idx, 6, @intFromEnum(plan), prev_h);
             return;
         }
 
-        if (!self.host.stopped) return error.ExpectedStopped;
+        if (!host.stopped) return error.ExpectedStopped;
         _ = try self.crash_and_reopen_after_fault(plan, prev_h, target_h);
         self.fold_digest(step_idx, 6, @intFromEnum(plan), self.ack_height);
     }

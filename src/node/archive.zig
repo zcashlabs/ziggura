@@ -74,11 +74,12 @@ fn fast_sync_step(host: *Host, input: File, file_size: u64, offset: u64, limit: 
         return limit;
     }
     const next_h = host.catalog.height + 1;
-    if (!host.checkpoint_window.covers(host.network, next_h)) {
+    const win = &host.memory.checkpoint_window;
+    if (!win.covers(host.network, next_h)) {
         try authenticate_archive(host, input, file_size, offset);
     }
-    if (!host.checkpoint_window.covers(host.network, next_h)) return limit;
-    const end_h = host.checkpoint_window.base_height + host.checkpoint_window.len;
+    if (!win.covers(host.network, next_h)) return limit;
+    const end_h = win.base_height + win.len;
     assert(end_h >= next_h);
     return @min(limit, end_h - host.catalog.height);
 }

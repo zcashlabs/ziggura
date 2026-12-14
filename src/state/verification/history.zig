@@ -84,7 +84,7 @@ pub fn Replay(
             work.init();
             self.failed = false;
             self.fast_sync = false;
-            self.checkpoint_window = .{};
+            self.checkpoint_window.reset();
             self.verified = 0;
             try self.queue.init_with_entropy(allocator, workers, entropy);
             assert(self.head.chain.height == 0);
@@ -124,20 +124,22 @@ pub fn Replay(
 
         fn prepare_trees(self: *Self, tasks: []const preflight.Task) bool {
             assert(tasks.len > 0 and tasks.len <= limit);
-            if (self.queue.count <= 1) return false;
+            const queue = &self.queue;
+            if (queue.count <= 1) return false;
             self.window.wait_all();
-            const reduce = self.trees.prepare_reductions(&self.head.notes, tasks);
+            const tree_win = &self.trees;
+            const reduce = tree_win.prepare_reductions(&self.head.notes, tasks);
             if (reduce.len == 0) return false;
-            self.queue.run_trees(reduce);
-            const roots = self.trees.merge_and_prepare_roots(
+            queue.run_trees(reduce);
+            const roots = tree_win.merge_and_prepare_roots(
                 &self.head.notes,
                 @intCast(reduce.len),
             );
             if (roots.len > 0) {
-                self.queue.run_trees(roots);
-                self.trees.finish_roots(&self.head.notes, @intCast(roots.len));
+                queue.run_trees(roots);
+                tree_win.finish_roots(&self.head.notes, @intCast(roots.len));
             }
-            assert(self.trees.ready_len <= tasks.len);
+            assert(tree_win.ready_len <= tasks.len);
             return true;
         }
 

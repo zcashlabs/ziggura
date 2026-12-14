@@ -102,6 +102,14 @@ pub const Window = struct {
     len: u32 = 0,
     hashes: [max_window]c.Hash = undefined,
 
+    pub fn reset(self: *Window) void {
+        self.network = .mainnet;
+        self.base_height = 0;
+        self.len = 0;
+        assert(self.len == 0);
+        assert(self.base_height == 0);
+    }
+
     pub fn clear(self: *Window) void {
         assert(self.len <= max_window);
         self.len = 0;

@@ -289,14 +289,12 @@ pub const Window = struct {
     pub fn finish_roots(self: *Window, base: *const pools.Trees, root_count: u32) void {
         assert(root_count <= max_tasks);
         for (self.tasks[0..root_count]) |*task| task.done.wait();
+        const states = &self.states;
+        const dirty = &self.dirty;
         for (0..self.ready_len) |b| {
+            const prev = if (b == 0) base else &states[b - 1];
             for (0..3) |p| {
-                if (!self.dirty[b][p]) {
-                    self.states[b].roots[p] = if (b == 0)
-                        base.roots[p]
-                    else
-                        self.states[b - 1].roots[p];
-                }
+                if (!dirty[b][p]) states[b].roots[p] = prev.roots[p];
             }
         }
         assert(self.ready_len <= self.valid_len);

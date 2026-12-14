@@ -90,6 +90,7 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             subtrees: subtrees.Store(limits.blocks),
             scratch: [c.max_block]u8,
             work: ledger.Workspace,
+            checkpoint_window: checkpoints.Window,
         };
 
         memory: *Memory,
@@ -98,7 +99,6 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
         network: rules.Network,
         modern: bool,
         fast_sync: bool,
-        checkpoint_window: checkpoints.Window,
         catalog: book.Catalog,
         index: idx.Index,
         head: ledger.State,
@@ -198,7 +198,6 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             self.mapping = mapping;
             self.modern = modern;
             self.fast_sync = fast_sync and checkpoints.max_height(network) > 0;
-            self.checkpoint_window = .{};
             self.stopped = true;
             self.memory = memory;
             // The caller supplies a unique nonce for this open. For a new file
@@ -210,6 +209,7 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             self.fork_replays = 0;
             memory.work.init();
             memory.work.workers = workers;
+            memory.checkpoint_window.reset();
             self.network = network;
             const net: journal.Network = switch (network) {
                 .mainnet => .mainnet,
@@ -242,7 +242,7 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             assert(parents.len == hashes.len);
             assert(hashes.len <= checkpoints.max_window);
             if (!self.fast_sync) return 0;
-            return self.checkpoint_window.authenticate(
+            return self.memory.checkpoint_window.authenticate(
                 self.network,
                 base_height,
                 base_hash,
@@ -255,7 +255,7 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             assert(height > 0);
             if (!self.fast_sync) return false;
             try checkpoints.check(self.network, height, hash);
-            const ok = self.checkpoint_window.is_authenticated(self.network, height, hash);
+            const ok = self.memory.checkpoint_window.is_authenticated(self.network, height, hash);
             assert(!ok or height <= checkpoints.max_height(self.network));
             return ok;
         }
@@ -331,12 +331,12 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
         fn replay_selected(self: *Self, positions: []const u64, now: u64) Error!void {
             assert(self.stopped and !self.competing);
             assert(self.catalog.height == 0);
-            self.checkpoint_window.clear();
             const mem = self.memory;
+            mem.checkpoint_window.clear();
             for (positions, 0..) |position, i| {
                 const next_h: u32 = @intCast(i + 1);
                 if (self.fast_sync and next_h <= checkpoints.max_height(self.network) and
-                    !self.checkpoint_window.covers(self.network, next_h))
+                    !mem.checkpoint_window.covers(self.network, next_h))
                 {
                     try self.authenticate_recovery_span(positions, i);
                 }
@@ -349,7 +349,7 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
                 try self.prepare(&parsed, raw.len, position, now);
                 self.publish(&parsed, raw);
             }
-            self.checkpoint_window.clear();
+            mem.checkpoint_window.clear();
             assert(self.catalog.height == positions.len);
         }
 
