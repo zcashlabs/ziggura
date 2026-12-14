@@ -2,7 +2,7 @@
 //! vector builders for Zcash v4 (ZIP 243) and v5/v6 (ZIP 244 / ZIP 229).
 //!
 //! Test-only utility: derives ephemeral keys strictly from in-process labels via
-//! SHA-256 and `std.crypto.sign.ecdsa.EcdsaSecp256k1Sha256`. Zero heap, zero IO.
+//! SHA-256 and Zig ECDSA with public fixture scalars. Zero heap, zero IO.
 //!
 //! Provenance and licenses:
 //! - Standard transparent scripts (P2PKH, P2SH, M-of-N CHECKMULTISIG, BIP 66
@@ -24,7 +24,7 @@ const secp = @import("transparent_crypto.zig");
 const block_tx = @import("v7_block_tx.zig");
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
-const Ecdsa = std.crypto.sign.ecdsa.EcdsaSecp256k1Sha256;
+const Ecdsa = std.crypto.sign.ecdsa.Ecdsa(FixtureCurve, Sha256);
 const Secp256k1 = std.crypto.ecc.Secp256k1;
 const Op = script.Op;
 
@@ -49,7 +49,41 @@ const secp_order: u256 = Secp256k1.scalar.field_order;
 const secp_half_order: u256 = secp_order >> 1;
 const key_domain = "zakura-zig-test-key-v1:";
 
+// Preserve the standard library's deterministic labels, nonce derivation, and signing equation.
+// The test keys and nonces are public. Use the same portable multiplication for both of them.
+const FixtureCurve = struct {
+    inner: Secp256k1,
+    pub const scalar = Secp256k1.scalar;
+    pub const Fe = Secp256k1.Fe;
+    pub const basePoint = Base{};
+
+    const Base = struct {
+        pub fn mul(
+            _: Base,
+            bytes: [32]u8,
+            endian: std.builtin.Endian,
+        ) std.crypto.errors.IdentityElementError!FixtureCurve {
+            if (std.mem.allEqual(u8, &bytes, 0)) return error.IdentityElement;
+            const p = @import("secp_fixture.zig").point(bytes, endian);
+            assert(!p.z.isZero());
+            return .{ .inner = p };
+        }
+    };
+
+    pub fn toCompressedSec1(self: FixtureCurve) [33]u8 {
+        const bytes = self.inner.toCompressedSec1();
+        assert(bytes[0] == 2 or bytes[0] == 3);
+        return bytes;
+    }
+
+    pub fn affineCoordinates(self: FixtureCurve) @TypeOf(Secp256k1.basePoint.affineCoordinates()) {
+        assert(!self.inner.z.isZero());
+        return self.inner.affineCoordinates();
+    }
+};
+
 comptime {
+    if (!@import("builtin").is_test) @compileError("public test signatures only");
     assert(p2pkh_lock_len == 25 and p2sh_lock_len == 23);
     assert(max_sig_len == 72 + 1);
     assert(max_redeem_len == 1 + max_multisig_keys * 34 + 2);

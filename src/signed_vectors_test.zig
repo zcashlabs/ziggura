@@ -303,6 +303,25 @@ fn verify_nu7_reference_spends(alloc: std.mem.Allocator, auth_work: *auth.Worksp
     try testing.expect(verified_txs >= 5 and verified_inputs >= 5 and negative_checked);
 }
 
+test "signed_vectors: reproducible public label and low-S signature in either byte order" {
+    // Independent Python HMAC-SHA256 and affine double-and-add using the public label below.
+    // The digest is ZIP 244 vector 0. The expected bytes include SIGHASH_ALL.
+    const msg = hex32("2d4ebf4d424238ad0bc2469970347eaf767ff906958e35107fd22c1dc536e459");
+    const public_hex = "021fa90e9a42ef3c0a1f1b884c0f4dcce54c76c0fd12c514758b8ce77470c617ca";
+    const signature_hex = "30440220018b85f6ab8f602803cb4817155b4e12e16d4eaff46822e1cc5be01a" ++
+        "805794f00220665fa4b0e25df733c19e247b2f099fb30d5225d7abc37691f3f3f58708d6558f01";
+    var expected_key: [33]u8 = undefined;
+    var expected_sig: [71]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&expected_key, public_hex);
+    _ = try std.fmt.hexToBytes(&expected_sig, signature_hex);
+
+    const k = try sv.Key.derive("zip244-smoke");
+    try testing.expectEqual(expected_key, k.pubkey);
+    var buf: [sv.max_sig_len]u8 = undefined;
+    const sig = try k.sign_der(msg, sighash.all, &buf);
+    try testing.expectEqualSlices(u8, &expected_sig, sig);
+}
+
 test "signed_vectors: published ZIP 243/244 vectors and Mainnet nu7.zref authorization" {
     const auth_work = try testing.allocator.create(auth.Workspace);
     defer testing.allocator.destroy(auth_work);
