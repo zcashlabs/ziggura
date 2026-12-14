@@ -31,6 +31,7 @@ test {
     _ = @import("header_model.zig");
     _ = @import("txpool_model.zig");
     _ = @import("v7_model.zig");
+    _ = @import("fork_model.zig");
     _ = @import("v7_admission.zig");
     _ = @import("nu8_funding.zig");
     _ = @import("tx_lookup.zig");
