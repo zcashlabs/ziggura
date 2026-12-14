@@ -799,6 +799,8 @@ fn stream_tx_corpus_over_quic(lab: *Lab, payload: []const u8, rx_out: []u8) !usi
 fn pump_tx_stream(lab: *Lab, st: *CaseState, payload: []const u8, rx_out: []u8) !usize {
     assert(payload.len > 0 and rx_out.len >= payload.len);
     const a = lab.arena;
+    const client = &a.client.transport;
+    const server = &a.server.transport;
     var trace = c.hash_init("ZigQuicLabTx0001".*);
     var stream_id: ?u64 = null;
     var tx_pos: usize = 0;
@@ -807,18 +809,18 @@ fn pump_tx_stream(lab: *Lab, st: *CaseState, payload: []const u8, rx_out: []u8) 
     var rx_done = false;
     var step: u32 = 0;
     while (step < max_steps_per_case and st.now_us <= max_sim_us and !rx_done) : (step += 1) {
-        const ready = a.client.transport.confirmed and
-            st.server_started and a.server.transport.confirmed;
+        const ready = client.confirmed and
+            st.server_started and server.confirmed;
         if (ready) {
-            if (stream_id == null) stream_id = try a.client.transport.mux.open_stream(.bidi);
+            if (stream_id == null) stream_id = try client.mux.open_stream(.bidi);
             const sid = stream_id.?;
             if (tx_pos < payload.len) {
-                tx_pos += try a.client.transport.mux.write_stream(sid, payload[tx_pos..]);
+                tx_pos += try client.mux.write_stream(sid, payload[tx_pos..]);
             } else if (!fin_sent) {
-                try a.client.transport.mux.finish_stream(sid);
+                try client.mux.finish_stream(sid);
                 fin_sent = true;
             }
-            if (a.server.transport.mux.read_stream(sid, rx_out[rx_pos..])) |res| {
+            if (server.mux.read_stream(sid, rx_out[rx_pos..])) |res| {
                 rx_pos += res.bytes;
                 if (res.fin) rx_done = true;
             } else |err| if (err != error.StreamNotFound) return err;
@@ -831,11 +833,11 @@ fn pump_tx_stream(lab: *Lab, st: *CaseState, payload: []const u8, rx_out: []u8) 
         st.now_us = next_wakeup_us(
             st.now_us,
             &a.net,
-            &a.client.transport,
-            if (st.server_started) &a.server.transport else null,
+            client,
+            if (st.server_started) server else null,
         );
-        try a.client.transport.tick(st.now_us);
-        if (st.server_started) try a.server.transport.tick(st.now_us);
+        try client.tick(st.now_us);
+        if (st.server_started) try server.tick(st.now_us);
     }
     if (!rx_done) return error.SyncTimeout;
     assert(rx_pos == payload.len);

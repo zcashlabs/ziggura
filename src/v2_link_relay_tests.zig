@@ -493,7 +493,8 @@ test "v2_link_relay: relay protocol fault closes parent Link with exact QUIC err
     try testing.expect(pair.init_env.link.relay_active() and pair.resp_env.link.relay_active());
 
     // Forge a duplicate `Hello` on Initiator's State stream (triggers `relay-close-4`, code 2).
-    const state_sid = pair.init_env.relay.relay.state_stream_id.?;
+    const adapter = &pair.init_env.relay;
+    const state_sid = adapter.relay.state_stream_id.?;
     var hello_buf: [64]u8 = undefined;
     const dup_hello = try v2_relay.wire.encode_hello_frame(
         &hello_buf,

@@ -2061,8 +2061,8 @@ test "swarm: runtime fixtures/nu7.zref real Mainnet txs cross concurrent lossy S
         archive,
     );
     try testing.expect(net.stats.dropped > 0 or net.stats.corrupted > 0);
-    for (0..2) |k| {
-        try testing.expectEqual(corpus.framed_len, eps[k].rx_pos);
+    for (eps, 0..) |*e, k| {
+        try testing.expectEqual(corpus.framed_len, e.rx_pos);
         var pos: usize = 0;
         var i: u32 = 0;
         while (i < corpus.count) : (i += 1) {

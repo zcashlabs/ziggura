@@ -161,26 +161,30 @@ fn verify_confirmed_and_reorg(
     ids: [3]c.Hash,
     duplicate_raw: []const u8,
 ) !void {
-    _ = try chain.svc.generate(1, never);
-    try testing.expectEqual(0, chain.svc.pending.pool.count);
-    for (ids) |id| try testing.expectEqual(102, chain.svc.lookup.lookup(id).?.height);
-    try testing.expectError(error.AlreadyConfirmed, chain.svc.submit(duplicate_raw, never));
+    const svc = &chain.svc;
+    const pending = &svc.pending;
+    const host = &chain.host;
+    const replay = &svc.memory.replay;
+    _ = try svc.generate(1, never);
+    try testing.expectEqual(0, pending.pool.count);
+    for (ids) |id| try testing.expectEqual(102, svc.lookup.lookup(id).?.height);
+    try testing.expectError(error.AlreadyConfirmed, svc.submit(duplicate_raw, never));
 
     try testing.expectEqual(1, try chain.reorg_and_replay(101, 2, never));
-    try testing.expectEqual(103, chain.host.catalog.height);
-    try testing.expectEqual(3, chain.svc.memory.replay.report.admitted);
-    try testing.expectEqual(3, chain.svc.pending.pool.count);
-    for (ids) |id| try testing.expect(chain.svc.lookup.lookup(id) == null);
+    try testing.expectEqual(103, host.catalog.height);
+    try testing.expectEqual(3, replay.report.admitted);
+    try testing.expectEqual(3, pending.pool.count);
+    for (ids) |id| try testing.expect(svc.lookup.lookup(id) == null);
 
-    _ = try chain.svc.generate(1, never);
-    try testing.expectEqual(0, chain.svc.pending.pool.count);
-    for (ids) |id| try testing.expectEqual(104, chain.svc.lookup.lookup(id).?.height);
+    _ = try svc.generate(1, never);
+    try testing.expectEqual(0, pending.pool.count);
+    for (ids) |id| try testing.expectEqual(104, svc.lookup.lookup(id).?.height);
 
     // Direct durable journal rollback + service refresh clears block 104 confirmation.
-    try chain.host.rollback(103, never);
-    try chain.svc.refresh();
-    try testing.expectEqual(103, chain.host.catalog.height);
-    for (ids) |id| try testing.expect(chain.svc.lookup.lookup(id) == null);
+    try host.rollback(103, never);
+    try svc.refresh();
+    try testing.expectEqual(103, host.catalog.height);
+    for (ids) |id| try testing.expect(svc.lookup.lookup(id) == null);
 }
 
 fn verify_published_vectors(auth_work: *auth.Workspace) !void {

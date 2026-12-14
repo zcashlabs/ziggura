@@ -426,7 +426,8 @@ fn trace_event(trace: *c.Blake, tag: u8, dir: Dir, when_us: u64, len: u16) void 
 }
 
 test "deterministic bounded network scheduler reorders, drops, duplicates, corrupts, replays old" {
-    var net: Net = .{};
+    const net = try std.testing.allocator.create(Net);
+    defer std.testing.allocator.destroy(net);
     var archive: OldArchive = .{};
     archive.reset();
     net.reset(.corrupt_and_old);

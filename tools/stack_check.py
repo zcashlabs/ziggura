@@ -37,22 +37,29 @@ def frames(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable", type=Path)
-    parser.add_argument("--limit", type=int, default=512 * 1024)
-    parser.add_argument("--project-limit", type=int, default=192 * 1024)
+    parser.add_argument("--tests", action="store_true", help="inspect the Debug test executable")
+    parser.add_argument("--limit", type=int)
+    parser.add_argument("--project-limit", type=int)
     args = parser.parse_args()
+    # The test runner includes large independent oracles. Keep the node's stricter limits.
+    if args.limit is None:
+        args.limit = (1024 if args.tests else 512) * 1024
+    if args.project_limit is None:
+        args.project_limit = (1024 if args.tests else 192) * 1024
+    root = "tests.test" if args.tests else "main."
     with args.executable.open("rb") as binary:
         header = binary.read(20)
         if header[:6] != b"\x7fELF\x02\x01" or header[18:] != b"\x3e\x00":
             parser.error("this check requires an ELF x86-64 Debug executable")
     entries = sorted(frames(args.executable), reverse=True)
-    if not entries or not any(name.startswith("main.") for _, name in entries):
-        parser.error("no application frames found, supply the unstripped Debug binary")
+    if not entries or not any(name.startswith(root) for _, name in entries):
+        parser.error(f"no {root} frames found, supply the matching unstripped Debug binary")
     # Zig qualifies unstripped symbols with the declaring file. Keep the general
     # limit for the standard library, including the unrolled SHA and BLAKE rounds.
     source = Path(__file__).resolve().parents[1] / "src"
     modules = {p.stem for p in source.rglob("*.zig")}
     project = [(size, name) for size, name in entries if name.partition(".")[0] in modules]
-    if not project or not any(name.startswith("main.") for _, name in project):
+    if not project or not any(name.startswith(root) for _, name in project):
         parser.error("could not identify project symbols, run from a source checkout")
     for size, name in entries[:10]:
         print(f"{size:>9} bytes  {name}")

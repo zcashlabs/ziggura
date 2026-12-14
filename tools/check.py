@@ -4,7 +4,7 @@
 Default offline stages:
   1. `tools/zig build check --summary all -Doptimize=ReleaseSafe -jN`
   2. `tools/zig build -p .lab/check-{release,debug}` for ReleaseSafe and Debug (`-jN`)
-  3. `tools/stack_check.py` on the Debug binary when running on x86_64 Linux
+  3. `tools/stack_check.py` on the Debug node and test binaries on x86_64 Linux
   4. Exact stdout equality across 2x ReleaseSafe + 1x Debug for `simulate`, `powercut`,
      `proptest ... all`, `chaos`, `swarm`, and `propagate` using smoke seeds `1` and `2^64 - 2` (u64 wrap).
 
@@ -193,7 +193,12 @@ def run_builds(jobs):
     print("\n=== Stack Frame Check (x86_64 Linux Debug) ===", flush=True)
     machine = platform.machine()
     if sys.platform == "linux" and machine in ("x86_64", "amd64"):
-        run_checked([sys.executable, ROOT / "tools/stack_check.py", dbg_bin])
+        stack = ROOT / "tools/stack_check.py"
+        run_checked([sys.executable, stack, dbg_bin])
+        debug_tests = DEBUG_PREFIX / "tests"
+        run_checked([ZIG, "test", "src/tests.zig", "-O", "Debug", jflag, "--test-no-exec",
+                     f"-femit-bin={debug_tests}"])
+        run_checked([sys.executable, stack, "--tests", debug_tests])
     else:
         print(f"SKIP stack_check.py ({sys.platform}/{machine} is not x86_64 Linux)", flush=True)
     return rel_bin, dbg_bin

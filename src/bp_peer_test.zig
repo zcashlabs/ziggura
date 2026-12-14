@@ -32,9 +32,10 @@ fn make_hash(tag: u8) [32]u8 {
 fn alloc_block(coding: profile.Coding) !*Block {
     const b = try testing.allocator.create(Block);
     b.init();
-    b.parts.coding = coding;
+    const parts = &b.parts;
+    parts.coding = coding;
     assert(b.phase == .idle);
-    assert(b.parts.coding.n == coding.n);
+    assert(parts.coding.n == coding.n);
     return b;
 }
 
