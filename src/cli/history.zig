@@ -19,8 +19,14 @@ const limits = node.production.index;
 const bank_bytes = Reservation.size(limits);
 const buffer_bytes: usize = 256 * 1024 * 1024;
 const checkpoint_stride = @import("../consensus/root.zig").checkpoints.stride;
+const reserve_flags: p.MAP = blk: {
+    var flags: p.MAP = .{ .TYPE = .PRIVATE, .ANONYMOUS = true };
+    if (@hasField(p.MAP, "NORESERVE")) flags.NORESERVE = true;
+    break :blk flags;
+};
 
 comptime {
+    assert(reserve_flags.TYPE == .PRIVATE and reserve_flags.ANONYMOUS);
     assert(bank_bytes % Reservation.alignment == 0);
     assert(buffer_bytes >= @as(usize, checkpoint_stride) * c.max_block);
     assert(Replay.limit % checkpoint_stride == 0);
@@ -214,7 +220,7 @@ pub fn run(
         null,
         2 * bank_bytes + buffer_bytes,
         p.PROT.READ | p.PROT.WRITE,
-        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+        reserve_flags,
         -1,
         0,
     );
