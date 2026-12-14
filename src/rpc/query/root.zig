@@ -32,6 +32,7 @@
 //!   `src/p2p/legacy/peer.zig`.
 
 const std = @import("std");
+const blocks = @import("../blocks.zig");
 const assert = std.debug.assert;
 const c = @import("../../common/root.zig").codec;
 const tx = @import("../../chain/root.zig").transaction;
@@ -391,42 +392,8 @@ fn dispatch(
     };
 }
 
-fn resolve_height(tip_height: u32, raw_height: i32) Error!u32 {
-    const tip: i64 = @intCast(tip_height);
-    const h: i64 = if (raw_height >= 0)
-        @as(i64, raw_height)
-    else
-        tip + 1 + @as(i64, raw_height);
-    if (h < 0 or h > tip) return error.HeightOutOfRange;
-    const resolved: u32 = @intCast(h);
-    assert(resolved <= tip_height);
-    assert(raw_height >= 0 or resolved <= tip_height);
-    return resolved;
-}
-
-fn resolve_block_ref(cat: *const catalog.Catalog, target: rpc.BlockRef) Error!u32 {
-    const height = switch (target) {
-        .hash => |h| cat.height_of(h) orelse return error.BlockNotFound,
-        .height => |raw| try resolve_height(cat.height, raw),
-    };
-    assert(height <= cat.height);
-    assert(cat.height < cat.entries.len);
-    return height;
-}
-
-fn parse_catalog_header(cat: *const catalog.Catalog, height: u32) Error!block.Header {
-    assert(height <= cat.height);
-    const raw_hdr = cat.header(height) catch return error.CorruptBlock;
-    var r = c.Reader.init(raw_hdr) catch return error.CorruptBlock;
-    const hdr = block.Header.read(&r, cat.network) catch return error.CorruptBlock;
-    if (r.left() != 0) return error.CorruptBlock;
-    if (!std.mem.eql(u8, &hdr.hash, &cat.entries[height].hash)) return error.CorruptBlock;
-    assert(hdr.raw.len == raw_hdr.len);
-    return hdr;
-}
-
 fn handle_getblockhash(view: *const HostView, p: rpc.GetBlockHashParams) Error!rpc.Reply {
-    const height = try resolve_height(view.catalog.height, p.index);
+    const height = try blocks.resolve_height(view.catalog.height, p.index);
     const hash = view.catalog.entries[height].hash;
     assert(height <= view.catalog.height);
     assert(view.catalog.height_of(hash).? == height);
@@ -440,7 +407,7 @@ fn handle_getblockheader(view: *const HostView, p: rpc.GetBlockHeaderParams) Err
         assert(raw_hdr.len == 177 or raw_hdr.len == 1487);
         return .{ .block_header = .{ .raw = raw_hdr } };
     }
-    const hdr = try parse_catalog_header(view.catalog, height);
+    const hdr = try blocks.parse_catalog_header(view.catalog, height);
     const diff = try bits_to_difficulty(view.network, hdr.bits);
     const snap = view.tree_snapshot();
     const sapling_root = trees.header_sapling_root_snapshot(
@@ -475,7 +442,7 @@ fn handle_getblock(
     p: rpc.GetBlockParams,
 ) Error!rpc.Reply {
     if (p.verbosity > 2) return error.UnsupportedVerbosity;
-    const height = try resolve_block_ref(view.catalog, p.target);
+    const height = try blocks.resolve_block_ref(view.catalog, p.target);
     const raw = view.catalog.at(height) catch return error.CorruptBlock;
     if (p.verbosity == 0) {
         assert(raw.len <= c.max_block);
@@ -694,8 +661,8 @@ fn handle_z_gettreestate(
     view: *const HostView,
     p: rpc.GetTreeStateParams,
 ) Error!rpc.Reply {
-    const height = try resolve_block_ref(view.catalog, p.target);
-    const hdr = try parse_catalog_header(view.catalog, height);
+    const height = try blocks.resolve_block_ref(view.catalog, p.target);
+    const hdr = try blocks.parse_catalog_header(view.catalog, height);
     const bufs: trees.StateBuffers = .{
         .sprout = &work.sprout_state,
         .sapling = &work.sapling_state,
@@ -747,7 +714,7 @@ fn handle_getrawtransaction(
             error.CorruptTransaction;
     };
     if (r.left() != 0) return error.CorruptTransaction;
-    const hdr = try parse_catalog_header(view.catalog, found.location.height);
+    const hdr = try blocks.parse_catalog_header(view.catalog, found.location.height);
     const confirmations: i64 = @as(i64, view.catalog.height - found.location.height) + 1;
     assert(confirmations >= 1);
     return switch (decoded) {

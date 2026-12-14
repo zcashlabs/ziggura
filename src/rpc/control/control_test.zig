@@ -1,4 +1,4 @@
-//! Verification tests for `rpc_control.zig`.
+//! Local RPC statistics and index consistency tests.
 //!
 //! Independently validates `gettxoutsetinfo`, `getblockstats`, `getdifficulty`,
 //! `getchaintxstats`, `getmempoolinfo`, and `getnetworkinfo` against:
@@ -12,28 +12,28 @@
 const std = @import("std");
 const testing = std.testing;
 const assert = std.debug.assert;
-const c = @import("../common/root.zig").codec;
-const tx = @import("../chain/root.zig").transaction;
-const rules = @import("../chain/root.zig").rules;
-const merkle = @import("../chain/root.zig").merkle;
-const block = @import("../consensus/root.zig").block;
-const headers = @import("../consensus/root.zig").headers;
-const catalog = @import("../storage/root.zig").catalog;
-const idx = @import("../state/root.zig").index;
-const ledger = @import("../state/root.zig").ledger;
-const node = @import("../node/root.zig").host;
-const journal = @import("../storage/root.zig").journal;
-const tx_lookup = @import("../storage/root.zig").tx_lookup;
-const tx_archive = @import("../storage/root.zig").tx_archive;
-const txpool = @import("../mempool/root.zig").pool;
-const v7 = @import("../chain/root.zig").v7;
-const v7_pq = @import("../state/root.zig").v7_pq;
-const block_tx = @import("../consensus/root.zig").block_transaction;
-const modern_regtest = @import("../state/root.zig").modern_regtest;
-const regtest = @import("../node/root.zig").regtest;
-const reference = @import("../testing/root.zig").reference;
-const rpc = @import("wire/root.zig");
-const ctrl = @import("control.zig");
+const c = @import("../../common/root.zig").codec;
+const tx = @import("../../chain/root.zig").transaction;
+const rules = @import("../../chain/root.zig").rules;
+const merkle = @import("../../chain/root.zig").merkle;
+const block = @import("../../consensus/root.zig").block;
+const headers = @import("../../consensus/root.zig").headers;
+const catalog = @import("../../storage/root.zig").catalog;
+const idx = @import("../../state/root.zig").index;
+const ledger = @import("../../state/root.zig").ledger;
+const node = @import("../../node/root.zig").host;
+const journal = @import("../../storage/root.zig").journal;
+const tx_lookup = @import("../../storage/root.zig").tx_lookup;
+const tx_archive = @import("../../storage/root.zig").tx_archive;
+const txpool = @import("../../mempool/root.zig").pool;
+const v7 = @import("../../chain/root.zig").v7;
+const v7_pq = @import("../../state/root.zig").v7_pq;
+const block_tx = @import("../../consensus/root.zig").block_transaction;
+const modern_regtest = @import("../../state/root.zig").modern_regtest;
+const regtest = @import("../../node/root.zig").regtest;
+const reference = @import("../../testing/root.zig").reference;
+const rpc = @import("../wire/root.zig");
+const ctrl = @import("root.zig");
 
 const TinyIdxMem = idx.Memory(.{
     .cells = 64,
@@ -327,7 +327,7 @@ test "getdifficulty matches Mainnet, Regtest, and real Mainnet NU7 blocks from f
     const actual = try block.Parsed.parse(candidate.bytes, .mainnet);
     const nu7_diff = try ctrl.difficulty_value(&main_head);
     try testing.expectEqual(
-        try @import("difficulty.zig").from_bits(.mainnet, actual.header.bits),
+        try @import("../difficulty.zig").from_bits(.mainnet, actual.header.bits),
         nu7_diff,
     );
     try testing.expect(nu7_diff > 1_000_000.0);
@@ -381,7 +381,7 @@ test "getblockstats computes exact fees, percentiles, intra-block spends, and mi
     // exact prevout lookup in catalog without any synthetic UTXO!).
     var cb1_r = try c.Reader.init(b1.transactions);
     const cb1_tx = try tx.Tx.read(&cb1_r);
-    const cb1_id = @import("../chain/root.zig").digest.ids(&cb1_tx).txid;
+    const cb1_id = @import("../../chain/root.zig").digest.ids(&cb1_tx).txid;
 
     var pool = pool_mem.init();
     var tx_a_buf: [256]u8 = undefined;
@@ -473,7 +473,7 @@ test "getblockstats on NU8 v7 explicit-fee block and real Mainnet fixtures/nu7.z
     var index = imem.init(cat.tip());
     var head = try ledger.State.init_profile(.regtest, &index, true);
 
-    const m1 = @embedFile("../testdata/regtest/modern-1.bin");
+    const m1 = @embedFile("../../testdata/regtest/modern-1.bin");
     const m1_parsed = try block.Parsed.parse(m1, .regtest);
     var tmp_blk: [65_536]u8 = undefined;
     for (1..25) |h| {
@@ -490,11 +490,11 @@ test "getblockstats on NU8 v7 explicit-fee block and real Mainnet fixtures/nu7.z
     }
 
     const m25_parsed = try block.Parsed.parse(@embedFile(
-        "../testdata/regtest/modern-25.bin",
+        "../../testdata/regtest/modern-25.bin",
     ), .regtest);
     const v7_cb = m25_parsed.transactions;
-    const v7_sh = @embedFile("../testdata/v7/v7-vec-0.bin");
-    const v7_lg = @embedFile("../testdata/v7/v7-vec-5.bin");
+    const v7_sh = @embedFile("../../testdata/v7/v7-vec-0.bin");
+    const v7_lg = @embedFile("../../testdata/v7/v7-vec-5.bin");
     const b25 = try build_nu5_plus_block(
         &tmp_blk,
         cat.tip(),
@@ -593,16 +593,16 @@ test "getchaintxstats matches Mainnet main-0..10 both with lookup and bounded ca
 
     // Load contiguous real Mainnet blocks 1..10.
     const main_blocks = [_][]const u8{
-        @embedFile("../testdata/mainnet/main-1.bin"),
-        @embedFile("../testdata/mainnet/main-2.bin"),
-        @embedFile("../testdata/mainnet/main-3.bin"),
-        @embedFile("../testdata/mainnet/main-4.bin"),
-        @embedFile("../testdata/mainnet/main-5.bin"),
-        @embedFile("../testdata/mainnet/main-6.bin"),
-        @embedFile("../testdata/mainnet/main-7.bin"),
-        @embedFile("../testdata/mainnet/main-8.bin"),
-        @embedFile("../testdata/mainnet/main-9.bin"),
-        @embedFile("../testdata/mainnet/main-10.bin"),
+        @embedFile("../../testdata/mainnet/main-1.bin"),
+        @embedFile("../../testdata/mainnet/main-2.bin"),
+        @embedFile("../../testdata/mainnet/main-3.bin"),
+        @embedFile("../../testdata/mainnet/main-4.bin"),
+        @embedFile("../../testdata/mainnet/main-5.bin"),
+        @embedFile("../../testdata/mainnet/main-6.bin"),
+        @embedFile("../../testdata/mainnet/main-7.bin"),
+        @embedFile("../../testdata/mainnet/main-8.bin"),
+        @embedFile("../../testdata/mainnet/main-9.bin"),
+        @embedFile("../../testdata/mainnet/main-10.bin"),
     };
     for (main_blocks) |raw| {
         const p = try block.Parsed.parse(raw, .mainnet);
@@ -761,7 +761,7 @@ fn first_txid_of(parsed: *const block.Parsed) !c.Hash {
     assert(parsed.transactions.len >= 10);
     var r = try c.Reader.init(parsed.transactions);
     const cb = try tx.Tx.read(&r);
-    return @import("../chain/root.zig").digest.ids(&cb).txid;
+    return @import("../../chain/root.zig").digest.ids(&cb).txid;
 }
 
 test "getblockstats with windowed tx_lookup bank handles old heights, fees, and stale index" {
@@ -954,16 +954,16 @@ test "getchaintxstats with windowed tx_lookup bank rejects stale and high out-of
     defer testing.allocator.destroy(lkp_mem);
 
     const main_blocks = [_][]const u8{
-        @embedFile("../testdata/mainnet/main-1.bin"),
-        @embedFile("../testdata/mainnet/main-2.bin"),
-        @embedFile("../testdata/mainnet/main-3.bin"),
-        @embedFile("../testdata/mainnet/main-4.bin"),
-        @embedFile("../testdata/mainnet/main-5.bin"),
-        @embedFile("../testdata/mainnet/main-6.bin"),
-        @embedFile("../testdata/mainnet/main-7.bin"),
-        @embedFile("../testdata/mainnet/main-8.bin"),
-        @embedFile("../testdata/mainnet/main-9.bin"),
-        @embedFile("../testdata/mainnet/main-10.bin"),
+        @embedFile("../../testdata/mainnet/main-1.bin"),
+        @embedFile("../../testdata/mainnet/main-2.bin"),
+        @embedFile("../../testdata/mainnet/main-3.bin"),
+        @embedFile("../../testdata/mainnet/main-4.bin"),
+        @embedFile("../../testdata/mainnet/main-5.bin"),
+        @embedFile("../../testdata/mainnet/main-6.bin"),
+        @embedFile("../../testdata/mainnet/main-7.bin"),
+        @embedFile("../../testdata/mainnet/main-8.bin"),
+        @embedFile("../../testdata/mainnet/main-9.bin"),
+        @embedFile("../../testdata/mainnet/main-10.bin"),
     };
     for (main_blocks) |raw| {
         const p = try block.Parsed.parse(raw, .mainnet);
@@ -1021,7 +1021,7 @@ test "getchaintxstats with windowed tx_lookup bank rejects stale and high out-of
     defer testing.allocator.free(hi_entries);
     var hi_bodies: [8192]u8 = undefined;
     var hi_cat = try catalog.Catalog.init(.mainnet, hi_entries, &hi_bodies);
-    const m1 = @embedFile("../testdata/mainnet/main-1.bin");
+    const m1 = @embedFile("../../testdata/mainnet/main-1.bin");
     const m1_p = try block.Parsed.parse(m1, .mainnet);
     const start_off: u64 = hi_cat.used;
     @memcpy(hi_bodies[@intCast(start_off)..][0..m1.len], m1);
@@ -1323,8 +1323,8 @@ test "tx_archive high-height O(1) getchaintxstats, sync errors, probe cap, and p
     var hi_bodies: [16_384]u8 = undefined;
     var hi_cat = try catalog.Catalog.init(.mainnet, hi_entries, &hi_bodies);
 
-    const m1 = @embedFile("../testdata/mainnet/main-1.bin");
-    const m3 = @embedFile("../testdata/mainnet/main-3.bin");
+    const m1 = @embedFile("../../testdata/mainnet/main-1.bin");
+    const m3 = @embedFile("../../testdata/mainnet/main-3.bin");
     const m1_p = try block.Parsed.parse(m1, .mainnet);
     const m3_p = try block.Parsed.parse(m3, .mainnet);
 
@@ -1477,7 +1477,7 @@ test "tx_archive high-height O(1) getchaintxstats, sync errors, probe cap, and p
     const future_tx = try build_v4_spend(&future_tx_buf, rcb1, 0, 624_990_000);
     var fr = try c.Reader.init(future_tx);
     const future_decoded = try tx.Tx.read(&fr);
-    const future_txid = @import("../chain/root.zig").digest.ids(&future_decoded).txid;
+    const future_txid = @import("../../chain/root.zig").digest.ids(&future_decoded).txid;
 
     var p2 = pool_mem.init();
     const early_tx = try build_v4_spend(&tx_buf, future_txid, 0, 624_980_000);
@@ -1619,4 +1619,52 @@ test "tx_archive high-height O(1) getchaintxstats, sync errors, probe cap, and p
     );
     rarch.heads[target_b] = saved_head;
     rarch.entry_count = saved_entries;
+}
+
+test "block statistics use identical positional arguments online and offline" {
+    const call = @import("../wire/call.zig");
+    for ([_][]const u8{
+        "[-1]",
+        "[\"12\",null]",
+        "[0,[]]",
+        "[-1,[\"height\",\"txs\",\"totalfee\",\"height\"]]",
+        "[\"0000000000000000000000000000000000000000000000000000000000000000\"]",
+    }) |raw| {
+        const online = try call.decode_control_call(.getblockstats, .{
+            .kind = .array,
+            .raw = raw,
+        });
+        const offline = try ctrl.parse_blockstats_params(raw);
+        try testing.expectEqualDeep(online.getblockstats, offline);
+    }
+    const invalid = "[0,[\"unknown\"]]";
+    try testing.expectError(error.InvalidStatName, ctrl.parse_blockstats_params(invalid));
+    try testing.expectError(error.InvalidParameter, call.decode_control_call(.getblockstats, .{
+        .kind = .array,
+        .raw = invalid,
+    }));
+    for ([_][]const u8{ "[0],[]", "[-1,{},0]", "[\"no\"]", "[0, [1]]" }) |raw| {
+        try testing.expectError(error.InvalidParams, ctrl.parse_blockstats_params(raw));
+    }
+}
+
+test "chain statistics keep the live window bound and defer offline limits to the catalog" {
+    const call = @import("../wire/call.zig");
+    for ([_][]const u8{ "[]", "[1]", "[null]", "[16384,null]" }) |raw| {
+        const online = try call.decode_control_call(.getchaintxstats, .{
+            .kind = .array,
+            .raw = raw,
+        });
+        const offline = try ctrl.parse_chaintxstats_params(raw);
+        try testing.expectEqualDeep(online.getchaintxstats, offline);
+    }
+    const wide = "[16385]";
+    try testing.expectError(error.InvalidParameter, call.decode_control_call(.getchaintxstats, .{
+        .kind = .array,
+        .raw = wide,
+    }));
+    const offline = try ctrl.parse_chaintxstats_params(wide);
+    try testing.expectEqual(@as(?u32, ctrl.max_txstats_window + 1), offline.nblocks);
+    try testing.expectError(error.InvalidWindow, ctrl.parse_chaintxstats_params("[4294967296]"));
+    try testing.expectError(error.InvalidParams, ctrl.parse_chaintxstats_params("[1,\"bad\"]"));
 }

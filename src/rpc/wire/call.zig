@@ -426,7 +426,9 @@ pub fn decode_control_call(
             break :blk .{ .getnetworkinfo = {} };
         },
         .getblockstats => .{ .getblockstats = try decode_getblockstats(&args) },
-        .getchaintxstats => .{ .getchaintxstats = try decode_getchaintxstats(&args) },
+        .getchaintxstats => .{
+            .getchaintxstats = try decode_getchaintxstats(&args, max_txstats_window),
+        },
         .gettxout => .{ .gettxout = try decode_gettxout(&args) },
         .getbestblockheightandhash => blk: {
             if (args.count != 0) return error.InvalidParams;
@@ -713,20 +715,33 @@ fn parse_blockstats_filter(span: json.Span) ParamError!u64 {
     return error.ParamsTooLarge;
 }
 
-fn decode_getchaintxstats(args: *const ArgList) ParamError!GetChainTxStatsParams {
+/// Offline queries validate the selected window against the catalog when evaluated.
+/// The endpoint enforces max_txstats_window before dispatch.
+pub fn parse_chain_stats_args(raw: []const u8) ParamError!GetChainTxStatsParams {
+    if (raw.len < 2 or raw.len > max_blockstats_params_bytes) return error.InvalidParams;
+    const args = try parse_arg_list(.{ .kind = .array, .raw = raw });
+    assert(args.count <= max_params);
+    comptime assert(max_txstats_window < std.math.maxInt(u32));
+    return decode_getchaintxstats(&args, std.math.maxInt(u32));
+}
+
+fn decode_getchaintxstats(
+    args: *const ArgList,
+    comptime limit: u32,
+) ParamError!GetChainTxStatsParams {
     assert(args.count <= max_params);
     if (args.count > 2) return error.InvalidParams;
     var out: GetChainTxStatsParams = .{};
     if (args.count >= 1 and args.items[0].kind != .null_val) {
         if (args.items[0].kind != .number) return error.InvalidParams;
         const n = json.parse_i64(args.items[0].raw) catch return error.InvalidParams;
-        if (n <= 0 or n > max_txstats_window) return error.InvalidParameter;
+        if (n <= 0 or n > limit) return error.InvalidParameter;
         out.nblocks = @intCast(n);
     }
     if (args.count == 2 and args.items[1].kind != .null_val) {
         out.block_hash = try parse_hash_arg(args.items[1]);
     }
-    assert(out.nblocks == null or out.nblocks.? <= max_txstats_window);
+    assert(out.nblocks == null or out.nblocks.? <= limit);
     return out;
 }
 
