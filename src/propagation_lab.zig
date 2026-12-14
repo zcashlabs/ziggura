@@ -106,6 +106,7 @@ pub const ReceiptCounts = struct {
     bp_parts_received: u64 = 0,
     bp_requests_sent: u64 = 0,
     sync_accepted: u64 = 0,
+    sync_drained: u64 = 0,
     txs_relayed: u64 = 0,
     discovery_hellos: u64 = 0,
     discovery_peers_learned: u64 = 0,
@@ -120,6 +121,7 @@ pub const ReceiptCounts = struct {
         self.bp_parts_received +|= other.bp_parts_received;
         self.bp_requests_sent +|= other.bp_requests_sent;
         self.sync_accepted +|= other.sync_accepted;
+        self.sync_drained +|= other.sync_drained;
         self.txs_relayed +|= other.txs_relayed;
         self.discovery_hellos +|= other.discovery_hellos;
         self.discovery_peers_learned +|= other.discovery_peers_learned;
@@ -1177,6 +1179,7 @@ fn collect_receipts(proposer: *const PeerRig, follower: *const PeerRig) Error!Re
         .bp_parts_received = f_bp.parts_received,
         .bp_requests_sent = f_bp.requests_sent,
         .sync_accepted = f_sync.blocks_accepted,
+        .sync_drained = f_sync.blocks_drained,
         .txs_relayed = @as(u64, p_relay.txs_admitted) + @as(u64, f_relay.txs_admitted),
         .discovery_hellos = @as(u64, p_disc.stats().hellos_received) +
             @as(u64, f_disc.stats().hellos_received),
@@ -1257,6 +1260,7 @@ fn build_case_report(
     hash_u64(&hasher, receipts.bp_accepted);
     hash_u64(&hasher, receipts.bp_fallbacks);
     hash_u64(&hasher, receipts.sync_accepted);
+    hash_u64(&hasher, receipts.sync_drained);
     hash_u64(&hasher, receipts.txs_relayed);
     hash_u64(&hasher, receipts.discovery_hellos);
     hash_u64(&hasher, net.packets_sent);

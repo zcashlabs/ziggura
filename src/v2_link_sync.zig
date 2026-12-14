@@ -49,6 +49,10 @@ pub const Controller = struct {
     initialized: bool = false,
     download: Download = .{},
     download_aborted: bool = false,
+    // A competing input (another peer, BPv1 or a local block) advanced the
+    // owner during a Stream 6 request. Drain its remaining frames through
+    // BlocksDone or RangeUnavailable before issuing a new range on this stream.
+    draining_blocks: bool = false,
     latest_peer_status: ?v2.header_sync.Status = null,
     settled_peer_hash: ?[32]u8 = null,
     settled_peer_height: u32 = 0,
@@ -85,6 +89,7 @@ pub const Controller = struct {
             const moved = cat.height != self.download.expected_local_height or
                 !std.mem.eql(u8, &cat.tip(), &self.download.expected_local_tip);
             if (!moved) return;
+            self.draining_blocks = true;
             self.download = .{};
             self.download_aborted = false;
             self.reset_and_reseed(cat);
@@ -95,6 +100,24 @@ pub const Controller = struct {
             self.reset_and_reseed(cat);
         }
         assert(!self.planner.is_stale(cat));
+    }
+
+    // The Stream 6 decoder already checked the outstanding request and any
+    // tracked header. An obsolete response cannot publish a block. Detect
+    // conflicting payloads for a known header even on this discard path.
+    pub fn drain_block(
+        self: *const Controller,
+        cat: *const catalog.Catalog,
+        cand: *const v2_exchange.CandidateBlock,
+    ) Error!void {
+        assert(self.initialized and self.draining_blocks);
+        assert(!self.download.active);
+        if (cand.height > cat.height) return;
+        const entry = &cat.entries[cand.height];
+        if (!std.mem.eql(u8, &entry.hash, &cand.header_hash)) return;
+        const bytes = cat.at(cand.height) catch return error.UnexpectedBlockHash;
+        if (!std.mem.eql(u8, bytes, cand.bytes)) return error.UnexpectedBlockHash;
+        assert(bytes.len == cand.bytes.len);
     }
 
     pub fn on_peer_status(
@@ -271,6 +294,14 @@ pub const Controller = struct {
     ) !void {
         assert(self.initialized);
         if (!exchange.is_established()) return;
+        if (self.draining_blocks) {
+            assert(!self.download.active);
+            if (exchange.blocks) |*bs| {
+                if (bs.has_inflight_requests()) return;
+            }
+            self.draining_blocks = false;
+        }
+
         if (self.download.active) {
             try self.pump_download_requests(exchange);
             return;

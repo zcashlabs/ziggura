@@ -532,3 +532,47 @@ test "Link(node.Trial) aborts cleanly on pruned Stream 6 bodies and retains abor
     try testing.expect(cli_link.sync_ctl.download_aborted);
     try testing.expectEqual(@as(u32, 0), cli_host.catalog.height);
 }
+
+test "superseded Stream 6 responses never report acceptance or conceal a changed body" {
+    const Controller = @import("v2_link_sync.zig").Controller;
+    const mem = try testing.allocator.create(node.Trial.Memory);
+    defer testing.allocator.destroy(mem);
+    const bytes = try testing.allocator.alloc(u8, 2 * disk_bytes);
+    defer testing.allocator.free(bytes);
+    var disk = journal.FaultStore.init(bytes[0..disk_bytes], bytes[disk_bytes..]);
+    var host: node.Trial = undefined;
+    try host.open(mem, &disk, .regtest, test_journal_id, test_wall_time);
+    const cat = &host.catalog;
+    var ctl = try Controller.init(cat);
+    ctl.download = .{
+        .active = true,
+        .next_height = 1,
+        .end_height = 2,
+        .expected_local_tip = cat.tip(),
+    };
+    try ctl.sync_local_tip(cat);
+    try testing.expect(ctl.in_download() and !ctl.draining_blocks);
+    try mine_blocks(&host, 1, 7);
+    try ctl.sync_local_tip(cat);
+    try testing.expect(!ctl.in_download() and ctl.draining_blocks);
+    const before = host.log.generation();
+    const id = cat.tip();
+    const raw = try cat.at(1);
+    var response = @import("v2_exchange.zig").CandidateBlock{
+        .height = 1,
+        .header_hash = id,
+        .parent_hash = cat.entries[0].hash,
+        .bytes = raw,
+    };
+    try ctl.drain_block(cat, &response);
+    var damaged: [512]u8 = undefined;
+    @memcpy(damaged[0..raw.len], raw);
+    damaged[raw.len - 1] ^= 0x80;
+    response.bytes = damaged[0..raw.len];
+    try testing.expectError(error.UnexpectedBlockHash, ctl.drain_block(cat, &response));
+    response.height = 2;
+    try ctl.drain_block(cat, &response);
+    try testing.expect(ctl.draining_blocks and !ctl.in_download());
+    try testing.expectEqual(before, host.log.generation());
+    try testing.expectEqual(id, cat.tip());
+}

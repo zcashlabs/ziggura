@@ -105,3 +105,16 @@ test "propagation_lab: replay seeds are consecutive and bounded across wraparoun
     try testing.expectEqual(7, lab.Runner.derive_case_seed(end, 8));
     try testing.expectError(error.TooManyCases, lab.run(testing.allocator, 42, lab.max_cases + 1));
 }
+
+test "propagation_lab: a delayed Stream 6 response cannot reapply a BPv1 winner" {
+    const runner = try lab.Runner.create(testing.allocator);
+    defer runner.destroy(testing.allocator);
+    // Opposite proposer roles, at the same tip and after another block was mined.
+    for ([_]u64{ 16908, 8658, 24744, 25142 }) |seed| {
+        const one = try runner.replay_seed(seed);
+        try testing.expectEqual(3, one.accepted);
+        try testing.expectEqual(1, one.receipts.sync_drained);
+        try testing.expectEqual(one.blocks, one.receipts.bp_accepted + one.receipts.sync_accepted);
+        try testing.expectEqual(2, one.receipts.txs_relayed);
+    }
+}

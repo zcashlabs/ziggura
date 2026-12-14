@@ -98,6 +98,7 @@ pub const Stats = struct {
     headers_received: u64 = 0,
     headers_served: u64 = 0,
     blocks_accepted: u32 = 0,
+    blocks_drained: u32 = 0,
     blocks_served: u32 = 0,
     removed: u32 = 0,
     reorgs_committed: u32 = 0,
@@ -925,6 +926,15 @@ pub fn Link(comptime Host: type) type {
         ) Error!void {
             assert(self.phase != .uninitialized);
             if (comptime supports_reorg) {
+                if (self.mode == .follow and self.sync_ctl.draining_blocks) {
+                    self.sync_ctl.drain_block(&host.catalog, cand) catch |err| {
+                        self.exchange.reject_candidate_block();
+                        self.sync_closed();
+                        return err;
+                    };
+                    self.progress.blocks_drained +|= 1;
+                    return;
+                }
                 if (self.mode == .follow and self.sync_ctl.in_download()) {
                     const res = self.sync_ctl.on_candidate_block(
                         Host,

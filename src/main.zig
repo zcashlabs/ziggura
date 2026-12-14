@@ -819,8 +819,8 @@ fn propagate(args: *std.process.ArgIterator) !void {
     try print("BPv1 accepted {d} recovered {d} fallbacks {d} part requests {d} parts {d}\n", .{
         r.bp_accepted, r.bp_recovered, r.bp_fallbacks, r.bp_requests_sent, r.bp_parts_received,
     });
-    try print("Sync accepted {d} relayed transactions {d} signed peers {d}\n", .{
-        r.sync_accepted, r.txs_relayed, r.discovery_peers_learned,
+    try print("Sync accepted {d} superseded {d} relayed {d} signed peers {d}\n", .{
+        r.sync_accepted, r.sync_drained, r.txs_relayed, r.discovery_peers_learned,
     });
     try print("Sent {d} dropped {d} reordered {d} duplicated {d} probes {d}\nDigest {x}\n", .{
         net.packets_sent, net.packets_lost, net.packets_reordered, net.packets_duplicated,
