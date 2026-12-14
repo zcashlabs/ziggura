@@ -16,10 +16,16 @@ const Reservation = @import("../state/root.zig").index.Reservation;
 const start = std.mem.alignForward(usize, @sizeOf(Memory), Reservation.alignment);
 const stride = Reservation.size(node.production.index);
 const arena_bytes = start + 3 * stride;
+const reserve_flags: p.MAP = blk: {
+    var flags: p.MAP = .{ .TYPE = .PRIVATE, .ANONYMOUS = true };
+    if (@hasField(p.MAP, "NORESERVE")) flags.NORESERVE = true;
+    break :blk flags;
+};
 
 pub const address_limit: u64 = 512 * 1024 * 1024 * 1024;
 
 comptime {
+    assert(reserve_flags.TYPE == .PRIVATE and reserve_flags.ANONYMOUS);
     assert(@bitSizeOf(usize) >= 64);
     assert(@alignOf(Memory) <= page_size_min);
     assert(address_limit % page_size_min == 0);
@@ -39,7 +45,7 @@ pub const Storage = struct {
             null,
             arena_bytes,
             p.PROT.READ | p.PROT.WRITE,
-            .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+            reserve_flags,
             -1,
             0,
         );
