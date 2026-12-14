@@ -26,6 +26,9 @@ Digest a2453c5d45b130d5d7a4a0922191e09aa51c8fa4d63bebbddcdb55d4530c5bf4
 Model groups
 Properties seed 1 cases 8 steps 87
 Digest 96bef5dcb3ab6e0b547d8fdb631fb894ab5960713a0272c6aa2482d79207cbb5
+Model utxos
+Properties seed 1 cases 8 steps 87
+Digest 958951204723f93eeb445d48f53a98b33150f946410dea55595746f3882d58cf
 $ chaos 1 4
 QUIC seed 1 cases 4 handshakes 4 blocks 27 restarts 4
 Cases retried 0, reconnects 0, previously committed blocks 0
@@ -71,6 +74,9 @@ Digest 5bbef304be92f8fe5a7c18a81d9386e0f9c6b68047113f4ad538c8403b929ab9
 Model groups
 Properties seed 18446744073709551614 cases 8 steps 97
 Digest 47595497f63f9f68194745707fe79c0f111b25ea2306d9bd7210ca810dda5307
+Model utxos
+Properties seed 18446744073709551614 cases 8 steps 97
+Digest cf27d8817f1f2d0e8967c16ed74c8ed4af20fd8bfc210e1f567a74e087911c66
 $ chaos 18446744073709551614 4
 QUIC seed 18446744073709551614 cases 4 handshakes 4 blocks 42 restarts 4
 Cases retried 0, reconnects 0, previously committed blocks 0

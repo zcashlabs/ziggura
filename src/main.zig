@@ -34,7 +34,7 @@ const help =
     \\  verify NETWORK LOG               check journal, catalog, coins, notes and balances
     \\  compare NETWORK LOG OTHER         locate the first divergent block and keys
     \\  fingerprint NETWORK LOG           hash logical state after complete recovery
-    \\  proptest SEED [CASES [MODEL]]    core, headers, pool, v7, forks, bp, groups, all
+    \\  proptest SEED [CASES [MODEL]]    core, headers, pool, v7, forks, bp, groups, utxos, all
     \\  simulate SEED [CASES]            replay selected network and crash cases
     \\  powercut SEED [STEPS]            test reordered, short and failed disk operations
     \\  daemon NETWORK LOG PORT RPC_PORT [DURATION_MS [TCP_PEER [QUIC_ID@PEER ...]]]
@@ -763,6 +763,7 @@ fn proptest(args: *std.process.ArgIterator) !void {
         .{ "forks", @import("fork_model.zig") },
         .{ "bp", @import("bp_model.zig") },
         .{ "groups", @import("group_model.zig") },
+        .{ "utxos", @import("utxo_model.zig") },
     }) |entry| {
         if (all or std.mem.eql(u8, suite_name, entry[0])) {
             try check_model(entry[1], entry[0], seed, count);

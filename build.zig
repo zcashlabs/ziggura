@@ -65,7 +65,7 @@ pub fn build(b: *std.Build) void {
     verify.dependOn(traces(b, node));
 }
 
-const Suite = enum { core, headers, pool, v7, forks, bp, groups, all };
+const Suite = enum { core, headers, pool, v7, forks, bp, groups, utxos, all };
 
 fn deterministic(b: *std.Build, node: *std.Build.Step.Compile) void {
     const seed = b.option(u64, "seed", "First deterministic case seed") orelse 0;

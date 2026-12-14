@@ -32,6 +32,7 @@ test {
     _ = @import("state_compare.zig");
     _ = @import("property.zig");
     _ = @import("group_model.zig");
+    _ = @import("utxo_model.zig");
     _ = @import("header_model.zig");
     _ = @import("txpool_model.zig");
     _ = @import("v7_model.zig");

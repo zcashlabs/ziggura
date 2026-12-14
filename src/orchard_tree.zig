@@ -966,7 +966,7 @@ fn test_collect_nu7_actions(
     o_n: *u32,
     i_sample: *[32][32]u8,
     i_n: *u32,
-) !void {
+) !struct { orchard: u32, ironwood: u32 } {
     const block = @import("block.zig");
     const tx = @import("transaction.zig");
     const codec = @import("codec.zig");
@@ -975,6 +975,8 @@ fn test_collect_nu7_actions(
 
     const parsed = try block.Parsed.parse(block_bytes, .mainnet);
     var tx_reader = try codec.Reader.init(parsed.transactions);
+    var o_added: u32 = 0;
+    var i_added: u32 = 0;
     var tx_idx: u32 = 0;
     while (tx_idx < parsed.count) : (tx_idx += 1) {
         const parsed_tx = try tx.Tx.read(&tx_reader);
@@ -988,6 +990,7 @@ fn test_collect_nu7_actions(
                 o_sample[o_n.*] = cmx;
                 o_n.* += 1;
             }
+            o_added += 1;
         }
         var ii: u32 = 0;
         while (ii < parsed_tx.ironwood.count) : (ii += 1) {
@@ -999,9 +1002,11 @@ fn test_collect_nu7_actions(
                 i_sample[i_n.*] = cmx;
                 i_n.* += 1;
             }
+            i_added += 1;
         }
     }
     assert(tx_reader.left() == 0);
+    return .{ .orchard = o_added, .ironwood = i_added };
 }
 
 test "Orchard append_tracking: empty-subtree KATs and full boundary index matrix" {
@@ -1114,6 +1119,8 @@ test "Orchard append_tracking: seeded sweep and fixtures/nu7.zref Orchard/Ironwo
     var o_plain = try Tree.from_legacy(reader.trees[1]);
     var i_track = try Tree.from_legacy(reader.trees[2]);
     var i_plain = try Tree.from_legacy(reader.trees[2]);
+    var o_root = o_track.root();
+    var i_root = i_track.root();
 
     const o_upper = try sv.extract_upper_frontier(reader.trees[1]);
     const i_upper = try sv.extract_upper_frontier(reader.trees[2]);
@@ -1128,7 +1135,7 @@ test "Orchard append_tracking: seeded sweep and fixtures/nu7.zref Orchard/Ironwo
     while (rec_idx < reference.count) : (rec_idx += 1) {
         const record = try reader.next();
         if (record.height <= reference.activation) continue;
-        try test_collect_nu7_actions(
+        const added = try test_collect_nu7_actions(
             &o_track,
             &o_plain,
             &i_track,
@@ -1139,8 +1146,10 @@ test "Orchard append_tracking: seeded sweep and fixtures/nu7.zref Orchard/Ironwo
             &i_sample,
             &i_n,
         );
-        try testing.expectEqualSlices(u8, &record.roots[1], &o_track.root());
-        try testing.expectEqualSlices(u8, &record.roots[2], &i_track.root());
+        if (added.orchard > 0) o_root = o_track.root();
+        if (added.ironwood > 0) i_root = i_track.root();
+        try testing.expectEqualSlices(u8, &record.roots[1], &o_root);
+        try testing.expectEqualSlices(u8, &record.roots[2], &i_root);
     }
     try testing.expectEqual(@as(u32, 32), o_n);
     try testing.expectEqual(@as(u32, 32), i_n);

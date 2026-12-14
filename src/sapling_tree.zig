@@ -1368,6 +1368,7 @@ test "Sapling append_tracking: seeded property sweep and fixtures/nu7.zref mainn
     var reader = try ref.Reader.init(filedata);
     var t_track = try Tree.from_legacy(reader.trees[0]);
     var t_plain = try Tree.from_legacy(reader.trees[0]);
+    var cached_root = t_track.root();
     const upper = try sv.extract_upper_frontier(reader.trees[0]);
     try std.testing.expectEqual(@as(u64, 73_994_530), upper.leaf_count);
     try std.testing.expectEqual(@as(u16, 1129), upper.sub_idx);
@@ -1381,6 +1382,7 @@ test "Sapling append_tracking: seeded property sweep and fixtures/nu7.zref mainn
         const parsed = try blk.Parsed.parse(record.bytes, .mainnet);
         var tx_reader = try codec.Reader.init(parsed.transactions);
         var tx_idx: u32 = 0;
+        var added: u32 = 0;
         while (tx_idx < parsed.count) : (tx_idx += 1) {
             const tx = try tx_mod.Tx.read(&tx_reader);
             var out_idx: u32 = 0;
@@ -1391,9 +1393,11 @@ test "Sapling append_tracking: seeded property sweep and fixtures/nu7.zref mainn
                 try std.testing.expect(std.meta.eql(t_track, t_plain));
                 if (cmu_count < real_cmus.len) real_cmus[cmu_count] = cmu;
                 cmu_count += 1;
+                added += 1;
             }
         }
-        try std.testing.expectEqualSlices(u8, &record.roots[0], &t_track.root());
+        if (added > 0) cached_root = t_track.root();
+        try std.testing.expectEqualSlices(u8, &record.roots[0], &cached_root);
     }
     try std.testing.expectEqual(@as(u32, 32), cmu_count);
 
