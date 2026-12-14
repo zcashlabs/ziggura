@@ -222,6 +222,20 @@ pub fn Driver(comptime Host: type) type {
                     when.seconds,
                     when.ms,
                 );
+                if (@hasDecl(Host, "authenticate_checkpoints") and
+                    self.download.header_count > 0)
+                {
+                    const n: usize = self.download.header_count;
+                    var parents: [sync.header_limit]c.Hash = undefined;
+                    parents[0] = host.head.chain.tip;
+                    for (1..n) |i| parents[i] = self.download.expected[i - 1];
+                    _ = try host.authenticate_checkpoints(
+                        host.head.chain.height,
+                        host.head.chain.tip,
+                        parents[0..n],
+                        self.download.expected[0..n],
+                    );
+                }
             }
             assert(self.download.phase != .headers);
         }

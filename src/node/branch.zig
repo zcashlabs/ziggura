@@ -9,7 +9,6 @@ const book = @import("../storage/root.zig").catalog;
 const ledger = @import("../state/root.zig").ledger;
 const block = @import("../consensus/root.zig").block;
 const journal = @import("../storage/root.zig").journal;
-const compact = @import("../state/root.zig").index_compact;
 const resize = @import("../state/root.zig").index_resize;
 pub const depth_max: u32 = 100;
 pub const Error = ledger.Error || book.Error || journal.Error || error{
@@ -37,14 +36,28 @@ pub fn prepare(
     buffers: anytype,
 ) Error!void {
     assert(coins.state != .preparing);
-    work.prepare(coins, head, parsed, now) catch |err| {
+    try prepare_authenticated(work, coins, head, parsed, now, buffers, false);
+    assert(coins.state == .preparing);
+}
+
+pub fn prepare_authenticated(
+    work: *ledger.Workspace,
+    coins: *index.Index,
+    head: *const ledger.State,
+    parsed: *const block.Parsed,
+    now: u64,
+    buffers: anytype,
+    skip_auth: bool,
+) Error!void {
+    assert(coins.state != .preparing);
+    work.prepare_authenticated(coins, head, parsed, now, skip_auth) catch |err| {
         if (err != error.IndexCapacity or coins.live * 8 < coins.table.len) return err;
         assert(coins.state != .preparing);
         const limit: u32 = @intCast(buffers.active.table.len);
         const cells = resize.on_probe_limit(coins, limit) orelse return err;
         try resize.resize_in_place(coins, buffers.active, buffers.spare, cells);
         buffers.undo.reset();
-        try work.prepare(coins, head, parsed, now);
+        try work.prepare_authenticated(coins, head, parsed, now, skip_auth);
     };
     assert(coins.state == .preparing);
 }
@@ -60,25 +73,12 @@ pub fn after_publish(
     assert(std.mem.eql(u8, &prior.chain.tip, &coins.prior.tip));
     buffers.undo.capture(prior, coins);
     const height = prior.chain.height + 1;
-    const free = coins.scripts.len - coins.used;
-    const size: u32 = @intCast(coins.table.len);
-    const limit: u32 = @intCast(buffers.active.table.len);
     const stamp = coins.stamp;
-    if (resize.target_cells_for_load(size, coins.live, limit)) |cells| {
-        resize.resize_in_place(coins, buffers.active, buffers.spare, cells) catch {
-            assert(coins.stamp.same(stamp));
-            return;
-        };
-    } else {
-        if (height % 4096 != 0 and free >= coins.added_scripts.len) return;
-        if (!compact.recommended(coins)) return;
-        var spare = resize.init_prefix(buffers.spare, stamp.tip, size) catch unreachable;
-        compact.compact(coins, &spare) catch {
-            assert(coins.stamp.same(stamp));
-            return;
-        };
-    }
-    buffers.undo.reset();
+    const rebuilt = resize.maintain(coins, buffers.active, buffers.spare, height) catch {
+        assert(coins.stamp.same(stamp));
+        return;
+    };
+    if (rebuilt) buffers.undo.reset();
     assert(coins.stamp.same(stamp));
 }
 
@@ -106,7 +106,7 @@ pub const Candidate = struct {
         for (1..height + 1) |h| {
             const bytes = try selected.at(@intCast(h));
             const start = if (self.catalog.is_mapped()) selected.entries[h].start else null;
-            try self.apply(work, bytes, now, start, buffers);
+            try self.apply(work, bytes, now, start, buffers, false);
         }
         assert(self.head.chain.height == height);
         assert(std.mem.eql(u8, &self.head.chain.tip, &selected.entries[height].hash));
@@ -130,7 +130,7 @@ pub const Candidate = struct {
             const old = &selected.entries[self.base + 1].hash;
             if (std.mem.eql(u8, old, &parsed.header.hash)) return error.SameChain;
         }
-        try self.apply(work, bytes, now, null, buffers);
+        try self.apply(work, bytes, now, null, buffers, false);
         assert(self.catalog.height - self.base <= journal.replacement_max);
     }
 
@@ -143,9 +143,20 @@ pub const Candidate = struct {
         now: u64,
         buffers: anytype,
     ) Error!void {
+        try self.extend_tip_authenticated(work, bytes, now, buffers, false);
+    }
+
+    pub fn extend_tip_authenticated(
+        self: *Candidate,
+        work: *ledger.Workspace,
+        bytes: []const u8,
+        now: u64,
+        buffers: anytype,
+        skip_auth: bool,
+    ) Error!void {
         assert(self.base <= self.catalog.height);
         assert(self.catalog.height - self.base < journal.replacement_max);
-        try self.apply(work, bytes, now, null, buffers);
+        try self.apply(work, bytes, now, null, buffers, skip_auth);
         assert(self.head.chain.height == self.catalog.height);
     }
 
@@ -156,13 +167,14 @@ pub const Candidate = struct {
         now: u64,
         mapped_prefix: ?u64,
         buffers: anytype,
+        skip_auth: bool,
     ) Error!void {
         const parsed = try block.Parsed.parse(bytes, self.catalog.network);
         if (mapped_prefix) |offset|
             try self.catalog.reserve_mapped(&parsed, bytes.len, offset)
         else
             try self.catalog.reserve(&parsed, bytes.len);
-        try prepare(work, &self.coins, &self.head, &parsed, now, buffers);
+        try prepare_authenticated(work, &self.coins, &self.head, &parsed, now, buffers, skip_auth);
         assert(work.next.chain.height == self.head.chain.height + 1);
         if (mapped_prefix) |offset|
             self.catalog.publish_mapped(&parsed, offset, bytes.len)

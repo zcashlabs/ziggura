@@ -4,6 +4,8 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const c = @import("../common/root.zig").codec;
+const block = @import("../consensus/root.zig").block;
+const checkpoints = @import("../consensus/root.zig").checkpoints;
 const ledger = @import("../state/root.zig").ledger;
 const journal = @import("../storage/root.zig").journal;
 const stream = @import("../storage/root.zig").chain_stream;
@@ -52,8 +54,9 @@ pub fn load_grouped(host: *Host, path: []const u8, first: u32, now: u64, limit: 
     }
     if (source.height > host.catalog.height) {
         for (0..available + 1) |_| {
-            const count = try host.append_offline(&source, limit, now);
-            if (count < limit) break;
+            const step = try fast_sync_step(host, input, meta.size, source.end, limit);
+            const count = try host.append_offline(&source, step, now);
+            if (count < step) break;
         } else return error.ArchiveSize;
     }
     try source.reader.finish();
@@ -62,6 +65,55 @@ pub fn load_grouped(host: *Host, path: []const u8, first: u32, now: u64, limit: 
     assert(report.records == source.height - first and report.bytes == meta.size);
     assert(source.height > first and source.left == 0);
     return .{ .summary = report, .first = first, .last = source.height - 1, .reused = reused };
+}
+
+fn fast_sync_step(host: *Host, input: File, file_size: u64, offset: u64, limit: u32) !u32 {
+    assert(limit > 0 and limit <= journal.replacement_max);
+    assert(offset <= file_size);
+    if (!host.fast_sync or host.catalog.height >= checkpoints.max_height(host.network)) {
+        return limit;
+    }
+    const next_h = host.catalog.height + 1;
+    if (!host.checkpoint_window.covers(host.network, next_h)) {
+        try authenticate_archive(host, input, file_size, offset);
+    }
+    if (!host.checkpoint_window.covers(host.network, next_h)) return limit;
+    const end_h = host.checkpoint_window.base_height + host.checkpoint_window.len;
+    assert(end_h >= next_h);
+    return @min(limit, end_h - host.catalog.height);
+}
+
+fn authenticate_archive(host: *Host, input: File, file_size: u64, start_offset: u64) !void {
+    assert(host.fast_sync);
+    assert(start_offset <= file_size);
+    var parents: [checkpoints.host_window]c.Hash = undefined;
+    var hashes: [checkpoints.host_window]c.Hash = undefined;
+    var hdr_buf: [1487]u8 = undefined;
+    var pos = start_offset;
+    var count: usize = 0;
+    while (count < checkpoints.host_window and
+        pos + stream.prefix_bytes <= file_size) : (count += 1)
+    {
+        var len_buf: [stream.prefix_bytes]u8 = undefined;
+        if (try input.preadAll(&len_buf, pos) != stream.prefix_bytes) break;
+        const body_len = std.mem.readInt(u32, &len_buf, .little);
+        const body_start = pos + stream.prefix_bytes;
+        if (body_len < hdr_buf.len or body_len > c.max_block) break;
+        if (body_start + body_len > file_size) break;
+        if (try input.preadAll(&hdr_buf, body_start) != hdr_buf.len) break;
+        var reader = try c.Reader.init(&hdr_buf);
+        const hdr = block.Header.read(&reader, host.network) catch break;
+        parents[count] = hdr.parent;
+        hashes[count] = hdr.hash;
+        pos = body_start + body_len;
+    }
+    if (count == 0) return;
+    _ = try host.authenticate_checkpoints(
+        host.catalog.height,
+        host.catalog.tip(),
+        parents[0..count],
+        hashes[0..count],
+    );
 }
 
 // Pull at most one record from a read-ahead buffer. The decoder owns the block

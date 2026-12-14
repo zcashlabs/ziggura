@@ -499,9 +499,11 @@ pub const Controller = struct {
                         .expected_local_tip = host.catalog.tip(),
                     };
                 } else {
+                    if (@hasDecl(Host, "authenticate_checkpoints")) {
+                        try self.authenticate_straight(Host, host);
+                    }
                     self.download = .{
                         .active = true,
-                        .is_reorg = false,
                         .ancestor_height = plan.ancestor_height,
                         .next_height = plan.start_height,
                         .end_height = dl_end,
@@ -512,6 +514,30 @@ pub const Controller = struct {
                 try self.pump_download_requests(host, exchange);
             },
         }
+    }
+
+    fn authenticate_straight(self: *const Controller, comptime Host: type, host: *Host) !void {
+        assert(self.initialized);
+        const base_h = host.catalog.height;
+        const n: usize = self.planner.retained_len;
+        if (n == 0) return;
+        var parents: [locator.max_retained_headers][32]u8 = undefined;
+        var hashes: [locator.max_retained_headers][32]u8 = undefined;
+        var count: usize = 0;
+        for (self.planner.retained[0..n]) |hdr| {
+            if (hdr.height != base_h + 1 + @as(u32, @intCast(count))) break;
+            parents[count] = hdr.parent;
+            hashes[count] = hdr.hash;
+            count += 1;
+        }
+        if (count == 0) return;
+        assert(count <= locator.max_retained_headers);
+        _ = try host.authenticate_checkpoints(
+            base_h,
+            host.catalog.tip(),
+            parents[0..count],
+            hashes[0..count],
+        );
     }
 
     fn pump_download_requests(

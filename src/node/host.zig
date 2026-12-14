@@ -9,6 +9,7 @@ const ledger = @import("../state/root.zig").ledger;
 const idx = @import("../state/root.zig").index;
 const book = @import("../storage/root.zig").catalog;
 const block = @import("../consensus/root.zig").block;
+const checkpoints = @import("../consensus/root.zig").checkpoints;
 const journal = @import("../storage/root.zig").journal;
 const branch = @import("branch.zig");
 const window = @import("undo_window.zig");
@@ -96,6 +97,8 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
         log: Journal,
         network: rules.Network,
         modern: bool,
+        fast_sync: bool,
+        checkpoint_window: checkpoints.Window,
         catalog: book.Catalog,
         index: idx.Index,
         head: ledger.State,
@@ -164,9 +167,38 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             mapping: ?[]const u8,
             workers: ?*ledger.Workers,
         ) Error!void {
+            try self.open_configured(
+                memory,
+                store,
+                network,
+                id,
+                now,
+                modern,
+                mapping,
+                workers,
+                false,
+            );
+            assert(!self.fast_sync);
+            assert(!self.stopped);
+        }
+
+        pub fn open_configured(
+            self: *Self,
+            memory: *Memory,
+            store: Store,
+            network: rules.Network,
+            id: journal.JournalId,
+            now: u64,
+            modern: bool,
+            mapping: ?[]const u8,
+            workers: ?*ledger.Workers,
+            fast_sync: bool,
+        ) Error!void {
             if (modern and network != .regtest) return error.NetworkMismatch;
             self.mapping = mapping;
             self.modern = modern;
+            self.fast_sync = fast_sync and checkpoints.max_height(network) > 0;
+            self.checkpoint_window = .{};
             self.stopped = true;
             self.memory = memory;
             // The caller supplies a unique nonce for this open. For a new file
@@ -196,6 +228,62 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             assert(self.log.network() == net);
             try self.recover(now, 0);
             assert(!self.stopped);
+        }
+
+        /// Authenticates a contiguous header window against pinned checkpoints.
+        /// No-op returning `0` when fast sync is disabled.
+        pub fn authenticate_checkpoints(
+            self: *Self,
+            base_height: u32,
+            base_hash: c.Hash,
+            parents: []const c.Hash,
+            hashes: []const c.Hash,
+        ) checkpoints.Error!u32 {
+            assert(parents.len == hashes.len);
+            assert(hashes.len <= checkpoints.max_window);
+            if (!self.fast_sync) return 0;
+            return self.checkpoint_window.authenticate(
+                self.network,
+                base_height,
+                base_hash,
+                parents,
+                hashes,
+            );
+        }
+
+        fn skip_auth_for(self: *const Self, height: u32, hash: c.Hash) Error!bool {
+            assert(height > 0);
+            if (!self.fast_sync) return false;
+            try checkpoints.check(self.network, height, hash);
+            const ok = self.checkpoint_window.is_authenticated(self.network, height, hash);
+            assert(!ok or height <= checkpoints.max_height(self.network));
+            return ok;
+        }
+
+        fn authenticate_recovery_span(
+            self: *Self,
+            positions: []const u64,
+            start: usize,
+        ) Error!void {
+            assert(self.fast_sync and start < positions.len);
+            const mem = self.memory;
+            const n = @min(positions.len - start, checkpoints.host_window);
+            var parents: [checkpoints.host_window]c.Hash = undefined;
+            var hashes: [checkpoints.host_window]c.Hash = undefined;
+            for (0..n) |i| {
+                const rec = try self.log.read_at(positions[start + i], &mem.scratch);
+                var reader = try c.Reader.init(rec.body);
+                const hdr = try block.Header.read(&reader, self.network);
+                if (!std.mem.eql(u8, &hdr.hash, &rec.meta.hash)) return error.InconsistentLog;
+                parents[i] = hdr.parent;
+                hashes[i] = hdr.hash;
+            }
+            _ = try self.authenticate_checkpoints(
+                self.head.chain.height,
+                self.head.chain.tip,
+                parents[0..n],
+                hashes[0..n],
+            );
         }
 
         fn recover(self: *Self, now: u64, generation: u64) Error!void {
@@ -228,19 +316,49 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             self.index = try resize.init_prefix(&bank.index, self.catalog.tip(), start_cells);
             self.index.stamp.generation = generation;
             self.head = try ledger.State.init_profile(self.network, &self.index, self.modern);
-            for (mem.offsets[1 .. tip.height + 1]) |position| {
-                const record = try self.log.read_at(position, &mem.scratch);
-                const parsed = try block.Parsed.parse(record.body, self.network);
-                if (!std.mem.eql(u8, &parsed.header.hash, &record.meta.hash)) {
-                    return error.InconsistentLog;
-                }
-                try self.prepare(&parsed, record.body.len, position, now);
-                self.publish(&parsed, record.body);
-            }
+            const work = &mem.work;
+            const workers = work.workers;
+            if (workers) |pool| pool.begin_group();
+            const result = self.replay_selected(mem.offsets[1 .. tip.height + 1], now);
+            if (workers) |pool| try pool.finish();
+            try result;
             if (!std.mem.eql(u8, &self.catalog.tip(), &tip.hash)) return error.InconsistentLog;
             self.stopped = false;
             self.check();
             assert(self.catalog.height == tip.height);
+        }
+
+        fn replay_selected(self: *Self, positions: []const u64, now: u64) Error!void {
+            assert(self.stopped and !self.competing);
+            assert(self.catalog.height == 0);
+            self.checkpoint_window.clear();
+            const mem = self.memory;
+            for (positions, 0..) |position, i| {
+                const next_h: u32 = @intCast(i + 1);
+                if (self.fast_sync and next_h <= checkpoints.max_height(self.network) and
+                    !self.checkpoint_window.covers(self.network, next_h))
+                {
+                    try self.authenticate_recovery_span(positions, i);
+                }
+                const record = try self.log.read_at(position, &mem.scratch);
+                const raw = try self.hold_block(record.body);
+                const parsed = try block.Parsed.parse(raw, self.network);
+                if (!std.mem.eql(u8, &parsed.header.hash, &record.meta.hash)) {
+                    return error.InconsistentLog;
+                }
+                try self.prepare(&parsed, raw.len, position, now);
+                self.publish(&parsed, raw);
+            }
+            self.checkpoint_window.clear();
+            assert(self.catalog.height == positions.len);
+        }
+
+        fn hold_block(self: *Self, raw: []const u8) Error![]const u8 {
+            assert(self.stopped);
+            assert(!self.competing);
+            const work = &self.memory.work;
+            if (work.workers) |pool| return pool.retain(raw);
+            return raw;
         }
 
         fn record_offset(self: *const Self, height: u32) u64 {
@@ -293,13 +411,18 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             assert(self.head.chain.height == self.catalog.height);
             assert(self.index.state != .preparing);
             const bank = &self.memory.banks[self.side];
-            try branch.prepare(
+            const skip_auth = try self.skip_auth_for(
+                self.head.chain.height + 1,
+                parsed.header.hash,
+            );
+            try branch.prepare_authenticated(
                 &self.memory.work,
                 &self.index,
                 &self.head,
                 parsed,
                 now,
                 self.buffers(bank),
+                skip_auth,
             );
             assert(self.index.state == .preparing);
         }
@@ -405,16 +528,14 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             assert(limit >= 2 and limit <= journal.replacement_max);
             const mem = self.memory;
             const draft = &mem.candidate;
-            const bank = &mem.banks[self.side];
-            for (0..limit) |i| {
-                const bytes = if (i == 0) first else try source.next(
-                    &draft.head,
-                    &mem.scratch,
-                ) orelse break;
-                try draft.extend_tip(&mem.work, bytes, now, self.buffers(bank));
-                assert(draft.catalog.height == draft.base + i + 1);
-                mem.subtrees.stage(@intCast(i + 1), &draft.head.notes.completed);
-            }
+            const work = &mem.work;
+            const workers = work.workers;
+            if (workers) |pool| pool.begin_group();
+            const result = self.stage_group(source, first, limit, now);
+            // Join even on a failed read or ledger error. No journal mutation
+            // and no rollback may reuse draft memory until every worker returns.
+            if (workers) |pool| try pool.finish();
+            try result;
             var records: [journal.replacement_max]journal.Replacement = undefined;
             const blocks = try draft.replacement(self.head.chain.work, &records);
             var offsets: [journal.replacement_max]u64 = undefined;
@@ -423,6 +544,39 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             try self.log.append_group(blocks);
             self.finish_records(draft, bodies);
             return @intCast(blocks.len);
+        }
+
+        fn stage_group(
+            self: *Self,
+            source: anytype,
+            first: []const u8,
+            limit: u32,
+            now: u64,
+        ) !void {
+            assert(self.stopped and !self.competing);
+            assert(limit >= 2 and limit <= journal.replacement_max);
+            const mem = self.memory;
+            const draft = &mem.candidate;
+            const bank = &mem.banks[self.side];
+            for (0..limit) |i| {
+                const bytes = if (i == 0) first else try source.next(
+                    &draft.head,
+                    &mem.scratch,
+                ) orelse break;
+                const raw = try self.hold_block(bytes);
+                var hdr_reader = try c.Reader.init(raw);
+                const hdr = try block.Header.read(&hdr_reader, self.network);
+                const skip_auth = try self.skip_auth_for(draft.head.chain.height + 1, hdr.hash);
+                try draft.extend_tip_authenticated(
+                    &mem.work,
+                    raw,
+                    now,
+                    self.buffers(bank),
+                    skip_auth,
+                );
+                assert(draft.catalog.height == draft.base + i + 1);
+                mem.subtrees.stage(@intCast(i + 1), &draft.head.notes.completed);
+            }
         }
 
         // All fallible catalog validation must precede the durable decision.
@@ -449,6 +603,11 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             self.lease += 1;
             self.competing = false;
             if (height >= self.catalog.height) return error.InvalidRollback;
+            if (self.fast_sync and
+                height < checkpoints.last_at_or_below(self.network, self.catalog.height))
+            {
+                return error.CheckpointMismatch;
+            }
             if (self.catalog.height - height > branch.depth_max) return error.ForkTooDeep;
             const source = &self.memory.banks[self.side];
             const bank = &self.memory.banks[self.side ^ 1];
@@ -1207,4 +1366,55 @@ test "Regtest picks more work even at lower height and rejects the longer return
     try testing.expectEqual(tip, node.catalog.tip());
     try testing.expectEqual(genesis_work + 8192, node.head.chain.work);
     try testing.expectEqualSlices(u8, &harder, try node.catalog.at(1));
+}
+
+test "Mainnet fast sync authenticates checkpoints, recovers, and blocks old forks" {
+    const a = testing.allocator;
+    const data = try std.fs.cwd().readFileAlloc(a, "fixtures/main-400.bin", c.max_block);
+    defer a.free(data);
+    var reader = try c.Reader.init(data);
+    var bodies: [129][]const u8 = undefined;
+    var parents: [128]c.Hash = undefined;
+    var hashes: [128]c.Hash = undefined;
+    for (&bodies, 0..) |*body, i| {
+        body.* = try reader.take(try reader.int(u32));
+        if (i < 128) {
+            var hr = try c.Reader.init(body.*);
+            const hdr = try block.Header.read(&hr, .mainnet);
+            parents[i] = hdr.parent;
+            hashes[i] = hdr.hash;
+        }
+    }
+    const mem = try a.create(Trial.Memory);
+    defer a.destroy(mem);
+    const vbuf = try a.alloc(u8, 512 * 1024);
+    defer a.free(vbuf);
+    const sbuf = try a.alloc(u8, 512 * 1024);
+    defer a.free(sbuf);
+    var disk = journal.FaultStore.init(vbuf, sbuf);
+    var node: Trial = undefined;
+    try node.open_configured(mem, &disk, .mainnet, known_id, never, false, null, null, true);
+    try testing.expect(node.fast_sync);
+    try testing.expectEqual(
+        @as(u32, 128),
+        try node.authenticate_checkpoints(0, node.catalog.tip(), &parents, &hashes),
+    );
+    for (bodies) |raw| _ = try node.accept(raw, never);
+    try testing.expectEqual(@as(u32, 129), node.catalog.height);
+    const tip = node.catalog.tip();
+    const roots = node.head.notes.roots;
+    const balances = node.head.balances;
+    try testing.expectError(error.CheckpointMismatch, node.open_fork(127, never));
+    const lease = try node.open_fork(128, never);
+    try testing.expect(node.cancel_fork(lease));
+
+    // Reopen with fast sync and with full verify; both must recover identical state.
+    try node.open_configured(mem, &disk, .mainnet, @splat(9), never, false, null, null, true);
+    try testing.expectEqual(tip, node.catalog.tip());
+    try testing.expectEqual(roots, node.head.notes.roots);
+    try testing.expectEqual(balances, node.head.balances);
+    try node.open(mem, &disk, .mainnet, @splat(10), never);
+    try testing.expectEqual(tip, node.catalog.tip());
+    try testing.expectEqual(roots, node.head.notes.roots);
+    try testing.expectEqual(balances, node.head.balances);
 }

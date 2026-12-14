@@ -98,6 +98,7 @@ pub fn drain_headers(catalog: *const Catalog, payload: []const u8) Error!void {
 pub const Download = struct {
     phase: enum { idle, headers, body, complete } = .idle,
     expected: [header_limit]c.Hash = undefined,
+    header_count: u32 = 0,
     cursor: u32 = 0,
     count: u32 = 0,
     until: u32 = std.math.maxInt(u32),
@@ -151,6 +152,7 @@ pub const Download = struct {
             self.expected[i] = header.hash;
         }
         if (r.left() != 0) return error.TrailingData;
+        self.header_count = @intCast(length);
         self.cursor = 0;
         self.count = @intCast(@min(length, self.until - parent.height));
         self.phase = if (self.count == 0) .complete else .body;
