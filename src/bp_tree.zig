@@ -433,9 +433,10 @@ pub const Tree = struct {
         assert(leaves >= 1 and leaves <= max_tree_leaves);
         assert((leaves & (leaves - 1)) == 0);
         if (leaves == 1) return;
+        const nodes = &self.nodes;
         var idx: u32 = leaves - 1;
         while (idx >= 1) : (idx -= 1) {
-            self.nodes[idx] = node_hash(self.nodes[2 * idx], self.nodes[2 * idx + 1]);
+            nodes[idx] = node_hash(nodes[2 * idx], nodes[2 * idx + 1]);
             if (idx == 1) break;
         }
     }

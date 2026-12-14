@@ -24,6 +24,7 @@ const link_mux = @import("v2_link_mux.zig");
 const link_relay = @import("v2_link_relay.zig");
 const link_sync = @import("v2_link_sync.zig");
 const discovery = @import("v2_link_discovery.zig");
+const bp = @import("v2_link_bp.zig");
 
 pub const Role = v2_exchange.Role;
 pub const CloseAction = v2_exchange.CloseAction;
@@ -147,6 +148,7 @@ pub fn Link(comptime Host: type) type {
         sync_ctl: SyncField = if (supports_reorg) .{} else {},
         relay_ctl: RelayField = if (supports_relay) .{} else {},
         discovery_ctl: discovery.Attachment = .{},
+        propagation: bp.Attachment = .{},
         discards: link_mux.DiscardSet = .{},
         pending_tx: link_mux.PendingTx = .{},
         tx_buf: [link_mux.max_tx_bytes]u8 = undefined,
@@ -177,6 +179,8 @@ pub fn Link(comptime Host: type) type {
             ex_cfg.handshake.supported_capabilities &= ~v2_relay.cap_tx_relay;
             ex_cfg.handshake.supported_capabilities &= ~discovery.capability;
             self.discovery_ctl = .{};
+            ex_cfg.handshake.supported_capabilities &= ~bp.capability;
+            self.propagation = .{};
             ex_cfg.selected_protocol = proto;
             ex_cfg.limits = config.limits;
             ex_cfg.control_timeout_ms = config.control_timeout_ms;
@@ -237,6 +241,13 @@ pub fn Link(comptime Host: type) type {
         }
 
         /// Enable signed records before either side writes the control greeting.
+        pub fn enable_propagation(self: *Self, storage: *bp.Storage, index: u32) void {
+            comptime assert(supports_relay and supports_reorg);
+            assert(self.phase == .handshaking);
+            assert(self.relay_ctl.is_attached());
+            self.propagation.enable(&self.exchange, storage, index);
+        }
+
         pub fn enable_discovery(
             self: *Self,
             book: *discovery.Book,
@@ -303,6 +314,9 @@ pub fn Link(comptime Host: type) type {
                 self.exchange.ctrl.config.prelude_timeout_ms,
             );
             if (self.discovery_ctl.session()) |s| {
+                if (s.next_wake_ms(now_ms)) |wake| next = @min(wake, next orelse wake);
+            }
+            if (self.propagation.session()) |s| {
                 if (s.next_wake_ms(now_ms)) |wake| next = @min(wake, next orelse wake);
             }
             assert(self.phase != .closed);
@@ -410,6 +424,7 @@ pub fn Link(comptime Host: type) type {
             }
             if (comptime supports_relay) self.relay_ctl.close_local();
             self.discovery_ctl.close();
+            self.propagation.close();
             self.pending_tx.clear();
             assert(self.is_closed());
         }
@@ -422,7 +437,7 @@ pub fn Link(comptime Host: type) type {
             now_ms: u64,
             now_seconds: u64,
         ) Error!void {
-            try self.check_pump_preconditions(host, mux);
+            try self.check_pump_preconditions(host, mux, now_ms);
             _ = mux.reap_closed();
 
             self.exchange.tick(now_ms) catch |err| {
@@ -447,13 +462,14 @@ pub fn Link(comptime Host: type) type {
             try self.admit_peer_bidi_streams(mux, now_ms);
             try self.pump_relay_sniffer(host, mux, now_ms, now_seconds);
             try self.check_peer_resets(mux, now_ms);
+            try self.pump_propagation(host, mux, now_ms, now_seconds);
             try self.pump_service_streams(host, mux, now_ms, now_seconds);
 
             // Step 3: plan follow requests (if applicable) and drain outbound actions.
             if (self.exchange.is_established()) {
                 self.phase = .established;
                 try self.start_services(mux.config.role, now_ms, now_seconds);
-                if (self.mode == .follow) {
+                if (self.mode == .follow and !self.claimed_tip()) {
                     if (comptime supports_reorg) {
                         self.sync_ctl.plan_step(
                             Host,
@@ -485,6 +501,7 @@ pub fn Link(comptime Host: type) type {
             self: *Self,
             host: *const Host,
             mux: *const quic_streams.StreamMux,
+            now_ms: u64,
         ) Error!void {
             if (self.phase == .uninitialized) return error.NotInitialized;
             if (self.is_closed()) return error.Closed;
@@ -499,7 +516,12 @@ pub fn Link(comptime Host: type) type {
             assert(self.exchange.header_reader.buf.ptr == (&self.header_rx).ptr);
             const cur_h = host_height(host);
             self.progress.local_height = cur_h;
-            if (cur_h != self.last_advertised_height) {
+            const defer_status = if (comptime supports_relay) blk: {
+                const session = self.propagation.session() orelse break :blk false;
+                break :blk cur_h != self.last_advertised_height and
+                    session.defer_tip(&host.head, now_ms);
+            } else false;
+            if (cur_h != self.last_advertised_height and !defer_status) {
                 self.exchange.advertise_status();
                 self.last_advertised_height = cur_h;
             }
@@ -572,7 +594,9 @@ pub fn Link(comptime Host: type) type {
                 );
                 self.seen_peer_bidi_seq += 1;
                 if (comptime supports_relay) {
-                    if (self.relay_ctl.needs_sniffing() or self.discovery_ctl.active) {
+                    if (self.relay_ctl.needs_sniffing() or
+                        self.discovery_ctl.active or self.propagation.active)
+                    {
                         if (!self.relay_ctl.sniffer.add(sid, now_ms)) {
                             self.discards.add(sid);
                             link_mux.abort_mux_stream(mux, sid, v2_exchange.control.close_resource);
@@ -1004,6 +1028,9 @@ pub fn Link(comptime Host: type) type {
         ) Error!void {
             assert(self.exchange.is_established());
             if (comptime !supports_relay) return;
+            self.propagation.activate(&self.exchange, role, now_ms) catch {
+                return self.propagation_fault();
+            };
             self.discovery_ctl.activate(
                 &self.exchange,
                 role,
@@ -1032,7 +1059,8 @@ pub fn Link(comptime Host: type) type {
         ) Error!void {
             if (comptime !supports_relay) return;
             if (self.is_closed()) return;
-            if (!self.relay_ctl.is_attached() and !self.discovery_ctl.active) return;
+            if (!self.relay_ctl.is_attached() and
+                !self.discovery_ctl.active and !self.propagation.active) return;
             const timeout_ms = self.exchange.ctrl.config.prelude_timeout_ms;
             for (0..link_relay.max_sniff_streams) |_| {
                 if (self.is_closed()) return;
@@ -1092,6 +1120,12 @@ pub fn Link(comptime Host: type) type {
             now_seconds: u64,
         ) Error!void {
             assert(es.len <= link_relay.sniff_bytes);
+            if (self.propagation.accept(
+                es.stream_id,
+                es.bytes[0..es.len],
+                es.fin,
+                now_ms,
+            ) catch return self.propagation_fault()) return;
             const handled = self.discovery_ctl.accept(
                 es.stream_id,
                 es.bytes[0..es.len],
@@ -1150,6 +1184,51 @@ pub fn Link(comptime Host: type) type {
             }
             assert(self.discards.len <= link_mux.max_discard_streams);
             assert(!ad.is_closed());
+        }
+
+        fn claimed_tip(self: *const Self) bool {
+            const session = self.propagation.session() orelse return false;
+            assert(supports_relay);
+            assert(session.stats.negotiated);
+            return session.shared.claim != null;
+        }
+
+        fn pump_propagation(
+            self: *Self,
+            host: *Host,
+            mux: *quic_streams.StreamMux,
+            now_ms: u64,
+            seconds: u64,
+        ) Error!void {
+            if (comptime !supports_relay or !supports_reorg) return;
+            const s = self.propagation.session() orelse return;
+            if (!self.can_open_relay_streams()) return;
+            const owner = self.relay_ctl.owner.?;
+            assert(owner.host == host);
+            const before = host.catalog.height;
+            const allow = !host.competing and !self.sync_ctl.in_download();
+            const now: u32 = @intCast(@min(seconds, std.math.maxInt(u32)));
+            s.pump(owner, mux, now_ms, now, allow) catch |err| {
+                if (err == error.RecoveryRequired) return error.RecoveryRequired;
+                return self.propagation_fault();
+            };
+            if (host.catalog.height != before) {
+                try self.sync_ctl.sync_local_tip(&host.catalog);
+            }
+            assert(s.stats.negotiated);
+        }
+
+        fn propagation_fault(self: *Self) error{Closed} {
+            assert(self.propagation.storage != null);
+            self.propagation.close();
+            self.close_info = .{
+                .error_code = v2_exchange.control.close_bad_prelude,
+                .reason = .stream_protocol_fault,
+            };
+            self.phase = .closed;
+            self.pending_tx.clear();
+            assert(self.is_closed());
+            return error.Closed;
         }
 
         fn pump_discovery(

@@ -28,6 +28,7 @@ pub const Endpoint = struct {
     publisher: local_record.Local,
     inbound: [Hub.max_peers]discovery.Session,
     outbound: discovery.Session,
+    propagation: @import("v2_link_bp.zig").Storage,
     pruned_at: u64,
     dial_first: bool,
     identity: tls.ZakuraIdentity,
@@ -69,6 +70,22 @@ pub const Endpoint = struct {
         self.reschedule = false;
         assert(self.port != 0);
         assert(port == 0 or self.port == port);
+    }
+
+    pub fn enable_propagation(self: *Endpoint) !void {
+        comptime assert(capacity == @import("v2_link_bp.zig").max_peers);
+        const dial = &self.dial;
+        const owner = dial.owner;
+        if (!owner.host.head.modern) return error.ModernRegtestOnly;
+        assert(self.hub.count() == 0);
+        assert(owner.publisher == null);
+        const storage = &self.propagation;
+        const identity = &self.identity;
+        storage.init(identity.node_id);
+        const shared = &storage.mesh;
+        owner.publisher = &shared.publisher;
+        self.hub.propagation = storage;
+        self.dial.propagation = storage;
     }
 
     pub fn enable_discovery(self: *Endpoint, dir: std.fs.Dir, seconds: u64) !void {
@@ -230,6 +247,7 @@ pub const Endpoint = struct {
                 .addr = addr,
                 .inbound = true,
                 .subver = "p2p-v2/5",
+                .bpv1 = link.propagation.stats(),
                 .discovery = self.discovery_info(&link.discovery_ctl),
             };
             n += 1;
@@ -244,6 +262,7 @@ pub const Endpoint = struct {
                 .addr = addr,
                 .inbound = false,
                 .subver = "p2p-v2/5",
+                .bpv1 = link.propagation.stats(),
                 .discovery = self.discovery_info(&link.discovery_ctl),
             };
             n += 1;

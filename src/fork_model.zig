@@ -765,13 +765,14 @@ pub const Runner = struct {
     }
 
     fn op_extend_fork(self: *Runner, op: Op) FailureClass {
-        if (!self.oracle.has_fork) return .none;
-        if (self.fault == .class_slide_guard and op.flag and self.oracle.fork_len == 0) {
+        const oracle = &self.oracle;
+        if (!oracle.has_fork) return .none;
+        if (self.fault == .class_slide_guard and op.flag and oracle.fork_len == 0) {
             return .injected_bug_b;
         }
-        if (self.oracle.fork_len == 0 and op.flag) {
-            const same = self.oracle.block_slice(self.oracle.fork_base + 1);
-            if (self.node_a.extend_fork(self.oracle.fork_lease, same, fixed_now)) |_| {
+        if (oracle.fork_len == 0 and op.flag) {
+            const same = oracle.block_slice(oracle.fork_base + 1);
+            if (self.node_a.extend_fork(oracle.fork_lease, same, fixed_now)) |_| {
                 return .same_chain_accepted;
             } else |err| {
                 if (err != error.SameChain) return .fork_extend_error;
@@ -781,23 +782,23 @@ pub const Runner = struct {
         const count: u32 = 1 + @as(u32, op.arg % 3);
         const digest_before = self.last_digest;
         var i: u32 = 0;
-        while (i < count and self.oracle.fork_len < max_fork_blocks and
-            self.oracle.fork_base + self.oracle.fork_len + 1 < max_chain_blocks) : (i += 1)
+        while (i < count and oracle.fork_len < max_fork_blocks and
+            oracle.fork_base + oracle.fork_len + 1 < max_chain_blocks) : (i += 1)
         {
-            const fork = self.node_a.candidate(self.oracle.fork_lease) catch
+            const fork = self.node_a.candidate(oracle.fork_lease) catch
                 return .fork_extend_error;
-            const tag: u64 = 0x8000_0000_0000_0000 | (@as(u64, op.tag) << 8) | self.oracle.fork_len;
+            const tag: u64 = 0x8000_0000_0000_0000 | (@as(u64, op.tag) << 8) | oracle.fork_len;
             const raw = self.mine_next(&fork.head, tag, op.nonce ^ 0x55aa) orelse
                 return .fork_extend_error;
             const parsed = block.Parsed.parse(raw, .regtest) catch return .fork_extend_error;
-            self.node_a.extend_fork(self.oracle.fork_lease, raw, fixed_now) catch
+            self.node_a.extend_fork(oracle.fork_lease, raw, fixed_now) catch
                 return .fork_extend_error;
-            self.oracle.push_fork_block(raw, &parsed);
+            oracle.push_fork_block(raw, &parsed);
         }
         const err = self.verify_replicas();
         if (err != .none) return err;
         if (!std.mem.eql(u8, &self.last_digest, &digest_before)) return .digest_divergence;
-        assert(self.oracle.fork_len <= max_fork_blocks);
+        assert(oracle.fork_len <= max_fork_blocks);
         return .none;
     }
 

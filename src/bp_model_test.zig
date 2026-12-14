@@ -129,9 +129,12 @@ test "bp_model: seeded property run covers loss, reorder, duplicates, corruption
 
     var fail3 = bm.Failure{};
     const r3 = try bm.run(testing.allocator, 42, 16, &fail3);
-    var fail4 = bm.Failure{};
-    const r4 = try bm.run(testing.allocator, 42, 16, &fail4);
-    try testing.expectEqualDeep(r3, r4);
+    try testing.expectEqual(@as(u64, 95), r3.steps);
+    try testing.expectEqualSlices(
+        u8,
+        "307753460256619df3704771af2134a4005b55144edd4cdc33442b064c08ab4b",
+        &std.fmt.bytesToHex(r3.digest, .lower),
+    );
     try testing.expect(!std.mem.eql(u8, &r1.digest, &r3.digest));
 }
 

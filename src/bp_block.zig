@@ -105,13 +105,14 @@ pub const Block = struct {
     }
 
     pub fn clear(self: *Block) void {
+        const parts = &self.parts;
         self.parts.clear();
         self.phase = .idle;
         self.id = c.zero;
         self.proposer = c.zero;
         self.height = 0;
         self.len = 0;
-        assert(self.parts.count == 0);
+        assert(parts.count == 0);
         assert(self.raw() == null);
     }
 
@@ -155,6 +156,7 @@ pub const Block = struct {
         binding: *const bp.CoinbaseBinding,
         proposer: c.Hash,
     ) void {
+        const parts = &self.parts;
         self.phase = .receiving;
         self.id = header.hash;
         self.history = binding.light_client_root;
@@ -165,7 +167,7 @@ pub const Block = struct {
         self.depth = @intCast(binding.txid_siblings.len);
         @memcpy(self.txids[0..self.depth], binding.txid_siblings);
         @memcpy(self.auth[0..self.depth], binding.auth_siblings);
-        const coding = self.parts.coding;
+        const coding = parts.coding;
         self.header_len = @intCast(header.raw.len);
         self.coinbase_start = self.header_len + c.compact_len(coding.tx_count);
         self.body_start = self.coinbase_start + @as(u32, @intCast(binding.coinbase.len));
@@ -175,20 +177,22 @@ pub const Block = struct {
     }
 
     pub fn accept(self: *Block, incoming: *const wire.PartView) Error!body.Outcome {
+        const parts = &self.parts;
         if (self.phase != .receiving) return error.NoMetadata;
         if (!std.mem.eql(u8, &incoming.block_id, &self.id)) return error.WrongBlockId;
         const proof = try hashes(incoming.siblings, profile.w2_max_proof_depth);
         const result = self.parts.accept(incoming.index, incoming.payload, proof) catch |err| {
-            if (self.parts.state == .failed) self.phase = .failed;
+            if (parts.state == .failed) self.phase = .failed;
             return err;
         };
         if (result == .complete) try self.assemble();
         assert((self.phase == .assembled) == (result == .complete));
-        assert(self.parts.count <= self.parts.coding.k);
+        assert(parts.count <= parts.coding.k);
         return result;
     }
 
     fn assemble(self: *Block) Error!void {
+        const parts = &self.parts;
         assert(self.phase == .receiving);
         const data = self.parts.raw().?;
         const bytes = &self.bytes;
@@ -200,7 +204,7 @@ pub const Block = struct {
         const report = try parsed.inspect_active(context, self.active);
         try report.check_commitment(&parsed.header, self.history);
         assert(std.mem.eql(u8, &parsed.header.hash, &self.id));
-        assert(parsed.count == self.parts.coding.tx_count);
+        assert(parsed.count == parts.coding.tx_count);
         self.phase = .assembled;
     }
 
@@ -213,6 +217,7 @@ pub const Block = struct {
     }
 
     pub fn metadata(self: *const Block) Error!wire.HeaderMetaView {
+        const parts = &self.parts;
         if (self.phase == .idle or self.phase == .failed) return error.NoMetadata;
         const bytes = &self.bytes;
         assert(self.coinbase_start > self.header_len);
@@ -225,16 +230,17 @@ pub const Block = struct {
                 .auth_siblings = .from_hashes(self.auth[0..self.depth]),
                 .light_client_root = self.history,
             },
-            .coding = self.parts.coding,
-            .part_root = self.parts.root,
+            .coding = parts.coding,
+            .part_root = parts.root,
             .proposer_node = self.proposer,
         };
     }
 
     pub fn part(self: *const Block, index: u32, proof: *body.Proof) Error!wire.PartView {
+        const parts = &self.parts;
         if (self.phase == .idle or self.phase == .failed) return error.NoMetadata;
         const p = try self.parts.part(index, proof);
-        assert(index < self.parts.coding.n);
+        assert(index < parts.coding.n);
         assert(p.payload.len <= body.max_part_bytes);
         return .{
             .block_id = self.id,
@@ -254,6 +260,7 @@ pub const Block = struct {
         pending: *const txpool.Pool,
         work: *regtest.Workspace,
     ) Error![]const u8 {
+        const parts = &self.parts;
         if (!parent.modern or parent.chain.network != .regtest) return error.PrivateNetworkOnly;
         if (params.bp_commitment != null) return error.UnsupportedBpCommitment;
         self.clear();
@@ -269,8 +276,8 @@ pub const Block = struct {
         try self.parts.encode(parsed.transactions[cb_len..], parsed.count);
         const fields = bp.CommitmentFields{
             .chain_id = bp.chain_id(.regtest),
-            .coding = self.parts.coding,
-            .part_root = self.parts.root,
+            .coding = parts.coding,
+            .part_root = parts.root,
             .proposer_node = proposer,
         };
         pass.bp_commitment = bp.commit_hash(fields);
@@ -310,8 +317,10 @@ pub const Publisher = struct {
         self.staging = 0;
         const slots = &self.slots;
         for (slots) |*slot| slot.init();
-        assert(slots[0].phase == .idle);
-        assert(slots[1].phase == .idle);
+        const first = &slots[0];
+        const second = &slots[1];
+        assert(first.phase == .idle);
+        assert(second.phase == .idle);
     }
 
     pub fn candidate(
@@ -339,7 +348,8 @@ pub const Publisher = struct {
             if (slot.phase != .assembled or slot.height != state.chain.height) continue;
             if (!std.mem.eql(u8, &state.chain.tip, &slot.id)) continue;
             assert(slot.network == state.chain.network);
-            assert(slot.parts.state == .ready);
+            const parts = &slot.parts;
+            assert(parts.state == .ready);
             return slot;
         }
         return null;

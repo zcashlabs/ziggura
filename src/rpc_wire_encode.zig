@@ -293,6 +293,7 @@ pub const DiscoveryInfo = struct {
 
 pub const PeerInfo = struct {
     discovery: ?DiscoveryInfo = null,
+    bpv1: ?@import("bp_mesh.zig").Stats = null,
     addr: []const u8,
     subver: ?[]const u8 = null,
     version: ?u32 = null,
@@ -1073,6 +1074,26 @@ fn write_peer_info_list(w: *json.Writer, peers: []const PeerInfo) Error!void {
     assert(w.pos <= w.bytes.len);
 }
 
+fn encode_propagation(w: *json.Writer, stats: @import("bp_mesh.zig").Stats) Error!void {
+    assert(!stats.active or stats.negotiated);
+    assert(stats.recovered <= stats.accepted);
+    try w.put_key("bpv1", false);
+    try w.put_byte('{');
+    try w.put_key("active", true);
+    try w.put_bool(stats.active);
+    try w.put_key("negotiated", false);
+    try w.put_bool(stats.negotiated);
+    inline for (.{
+        "headers_sent",      "headers_received", "parts_sent", "parts_received",
+        "recovered",         "accepted",         "fallbacks",  "requests_sent",
+        "requests_received",
+    }) |name| {
+        try w.put_key(name, false);
+        try w.put_int(u64, @field(stats, name));
+    }
+    try w.put_byte('}');
+}
+
 fn write_peer_info(w: *json.Writer, peer: *const PeerInfo) Error!void {
     const before = w.pos;
     try w.put_byte('{');
@@ -1090,6 +1111,7 @@ fn write_peer_info(w: *json.Writer, peer: *const PeerInfo) Error!void {
     try w.put_bool(peer.inbound);
     try w.put_key("startingheight", false);
     try w.put_int(i64, peer.starting_height);
+    if (peer.bpv1) |bpv1| try encode_propagation(w, bpv1);
     if (peer.discovery) |d| {
         try w.put_key("discovery", false);
         try w.put_byte('{');

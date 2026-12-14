@@ -286,8 +286,7 @@ fn run_seeded_case(runner: *Runner, case_seed: u64) CaseOutcome {
     var rng = Random{ .state = case_seed };
     const s = pick_case_shape(&rng);
     record_bucket(&runner.telemetry, s.bucket);
-    const raw_buf = &runner.raw_buf;
-    if (s.body_len > 0) fill_pattern(&rng, raw_buf[0..s.body_len]);
+    if (s.body_len > 0) fill_pattern(&rng, (&runner.raw_buf)[0..s.body_len]);
     const out = eval_loaded_body(runner, &rng, s.body_len, s.tx_count, s.mode, s.do_reset);
     assert(s.body_len <= max_body_bytes);
     return out;
@@ -391,7 +390,7 @@ fn eval_loaded_body(
         return CaseOutcome.fail(.encode_raw_mismatch, 1, "sender raw null", .{});
     };
     if (!std.mem.eql(u8, enc_raw, oracle_raw)) {
-        return CaseOutcome.fail(.encode_raw_mismatch, 1, "sender raw bytes differ", .{});
+        return CaseOutcome.fail(.encode_raw_mismatch, 1, "sender raw mismatch", .{});
     }
     if (expected.k == 0) return eval_empty_body(runner, expected, sender.root);
     return eval_nonempty_body(runner, rng, expected, sender.root, oracle_raw, mode, do_reset);
@@ -644,35 +643,20 @@ fn accept_valid_part(s: *Session, idx: u32, seen_count: u32, used_parity: bool) 
     };
     if (s.runner.fault == .premature_complete and seen_count < s.coding.k) out = .complete;
     mix_u32(&s.hasher, (idx << 8) | @intFromEnum(out));
-
+    const fail = CaseOutcome.fail;
     if (seen_count < s.coding.k) {
         if (out != .accepted) {
-            return CaseOutcome.fail(.premature_complete, s.steps, "at {d}/{d} got {s}", .{
-                seen_count, s.coding.k, @tagName(out),
-            });
+            return fail(.premature_complete, s.steps, "got {s}", .{@tagName(out)});
         }
         if (receiver.count != seen_count) {
-            return CaseOutcome.fail(.count_mismatch, s.steps, "got {d} want {d}", .{
-                receiver.count, seen_count,
-            });
+            return fail(.count_mismatch, s.steps, "{d} want {d}", .{ receiver.count, seen_count });
         }
-        if (receiver.raw() != null) {
-            return CaseOutcome.fail(.raw_before_complete, s.steps, "raw at {d}/{d}", .{
-                seen_count, s.coding.k,
-            });
-        }
+        if (receiver.raw() != null) return fail(.raw_before_complete, s.steps, "raw early", .{});
         return check_part_equal(s.runner, idx, s.steps);
     }
-
-    if (out != .complete) {
-        return CaseOutcome.fail(.missing_completion, s.steps, "at k={d} got {s}", .{
-            s.coding.k, @tagName(out),
-        });
-    }
+    if (out != .complete) return fail(.missing_completion, s.steps, "got {s}", .{@tagName(out)});
     if (receiver.count != s.coding.k) {
-        return CaseOutcome.fail(.count_mismatch, s.steps, "complete count={d} k={d}", .{
-            receiver.count, s.coding.k,
-        });
+        return fail(.count_mismatch, s.steps, "count={d} k={d}", .{ receiver.count, s.coding.k });
     }
     if (used_parity) {
         s.runner.telemetry.parity_reconstructions += 1;
@@ -693,20 +677,15 @@ fn inject_duplicate(s: *Session, dup_idx: u32, seen_count: u32) CaseOutcome {
     var out = receiver.accept(dup_idx, cp.payload, cp.siblings) catch |err| {
         return CaseOutcome.fail(.duplicate_wrong_outcome, s.steps, "err={s}", .{@errorName(err)});
     };
+    const fail = CaseOutcome.fail;
     if (s.runner.fault == .duplicate_as_accepted) out = .accepted;
     if (out != .duplicate) {
-        return CaseOutcome.fail(.duplicate_wrong_outcome, s.steps, "idx={d} got {s}", .{
-            dup_idx, @tagName(out),
-        });
+        return fail(.duplicate_wrong_outcome, s.steps, "got {s}", .{@tagName(out)});
     }
     if (receiver.count != seen_count) {
-        return CaseOutcome.fail(.count_mismatch, s.steps, "dup count={d} want {d}", .{
-            receiver.count, seen_count,
-        });
+        return fail(.count_mismatch, s.steps, "dup {d} want {d}", .{ receiver.count, seen_count });
     }
-    if (receiver.raw() != null) {
-        return CaseOutcome.fail(.raw_before_complete, s.steps, "dup revealed raw", .{});
-    }
+    if (receiver.raw() != null) return fail(.raw_before_complete, s.steps, "dup raw", .{});
     s.runner.telemetry.duplicates_checked += 1;
     mix_u32(&s.hasher, 0xD000_0000 | dup_idx);
     assert(receiver.count == seen_count);
@@ -775,23 +754,15 @@ fn inject_corruption(s: *Session, target_idx: u32, seen_count: u32) CaseOutcome 
         true
     else |_|
         false;
+    const fail = CaseOutcome.fail;
     if (accepted or s.runner.fault == .corrupt_accept) {
-        return CaseOutcome.fail(.corruption_accepted, s.steps, "kind={d} idx={d}", .{
-            kind, bad.index,
-        });
+        return fail(.corruption_accepted, s.steps, "kind={d} idx={d}", .{ kind, bad.index });
     }
-    const obs_cnt = if (s.runner.fault == .count_drift_on_corrupt)
-        seen_count + 1
-    else
-        receiver.count;
-    if (obs_cnt != seen_count) {
-        return CaseOutcome.fail(.corruption_mutated_count, s.steps, "count {d}->{d}", .{
-            seen_count, obs_cnt,
-        });
+    const obs = if (s.runner.fault == .count_drift_on_corrupt) seen_count + 1 else receiver.count;
+    if (obs != seen_count) {
+        return fail(.corruption_mutated_count, s.steps, "count {d}->{d}", .{ seen_count, obs });
     }
-    if (receiver.raw() != null) {
-        return CaseOutcome.fail(.raw_before_complete, s.steps, "corrupt revealed raw", .{});
-    }
+    if (receiver.raw() != null) return fail(.raw_before_complete, s.steps, "corrupt raw", .{});
     s.runner.telemetry.corruptions_rejected += 1;
     mix_u32(&s.hasher, 0xC000_0000 | (kind << 16) | (bad.index & 0xFFFF));
     assert(receiver.count == seen_count);

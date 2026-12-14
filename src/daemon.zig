@@ -27,6 +27,7 @@ pub const Config = struct {
     seeds: [8]Seed = undefined,
     seed_count: u8 = 0,
     discover: bool = false,
+    propagate: bool = false,
 
     pub fn parse(args: *std.process.ArgIterator) !Config {
         const peer = args.next() orelse return error.MissingPort;
@@ -38,6 +39,11 @@ pub const Config = struct {
         if (args.next()) |ms| config.duration_ms = try std.fmt.parseUnsigned(u64, ms, 10);
         if (args.next()) |port| config.upstream = try std.fmt.parseUnsigned(u16, port, 10);
         while (args.next()) |arg| {
+            if (std.mem.eql(u8, arg, "--propagate")) {
+                if (config.propagate) return error.DuplicateOption;
+                config.propagate = true;
+                continue;
+            }
             if (std.mem.eql(u8, arg, "--discover")) {
                 if (config.discover) return error.DuplicateOption;
                 config.discover = true;
@@ -172,6 +178,7 @@ const Loop = struct {
         try udp.init(&self.owner, dir, config.peer_port);
         defer udp.close();
         if (config.discover) try udp.enable_discovery(dir, try clock.seconds());
+        if (config.propagate) try udp.enable_propagation();
         for (config.seeds[0..config.seed_count]) |seed| {
             if (seed.port == udp.port) return error.SelfConnection;
             try udp.dial.add(seed.port, seed.id);

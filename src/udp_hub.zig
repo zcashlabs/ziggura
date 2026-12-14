@@ -140,6 +140,7 @@ pub fn Core(comptime Host: type) type {
         relays: ?*[max_peers]Relay,
         directory: ?*discovery.Book,
         sessions: ?*[max_peers]discovery.Session,
+        propagation: ?*@import("v2_link_bp.zig").Storage,
         wall_seconds: ?u64,
 
         /// Initializes `self` in place without copying large per-slot buffers onto the stack.
@@ -153,6 +154,7 @@ pub fn Core(comptime Host: type) type {
             self.relays = null;
             self.directory = null;
             self.sessions = null;
+            self.propagation = null;
             self.wall_seconds = null;
             self.network = host.network;
             self.active_count = 0;
@@ -533,6 +535,7 @@ pub fn Core(comptime Host: type) type {
                 const sessions = self.sessions.?;
                 peer.enable_discovery(directory, &sessions[idx]);
             }
+            if (self.propagation) |storage| peer.enable_propagation(storage, idx);
             slot.served_stamp = capture_tip_stamp(host);
             slot.stage = .serving;
         }

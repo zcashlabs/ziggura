@@ -107,6 +107,7 @@ pub fn Core(comptime Host: type) type {
         relay: Relay,
         directory: ?*discovery.Book,
         discovery_storage: ?*discovery.Session,
+        propagation: ?*@import("v2_link_bp.zig").Storage,
         inbox: [quic.max_datagram]u8,
         book: Book,
         owner: *Service,
@@ -149,6 +150,7 @@ pub fn Core(comptime Host: type) type {
             self.owner = owner;
             self.directory = null;
             self.discovery_storage = null;
+            self.propagation = null;
             self.identity = identity;
             self.network = host.network;
             self.stage = .idle;
@@ -469,6 +471,9 @@ pub fn Core(comptime Host: type) type {
             peer.enable_relay(self.owner, &self.relay);
             if (self.directory) |directory| {
                 peer.enable_discovery(directory, self.discovery_storage.?);
+            }
+            if (self.propagation) |storage| {
+                peer.enable_propagation(storage, @import("v2_link_bp.zig").max_peers - 1);
             }
             self.stage = .following;
             self.last_keepalive_us = now_us;
