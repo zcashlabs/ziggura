@@ -95,6 +95,7 @@ pub const Context = struct {
     first: bool,
     shielded_budget: ?*rules.Budget = null,
     pq_storage: PqStorage = .disabled,
+    skip_auth: bool = false,
 };
 
 /// Per-transaction ledger execution statistics returned by `apply`.
@@ -194,10 +195,12 @@ pub fn apply_in_block(
 
     // Check shielded anchors, mark nullifiers, and update note trees before heavy crypto.
     try notes.add(index, context.height, &t.standard);
-    if (workers != null and (!t.is_coinbase() or t.requirements.has_any_shielded())) {
-        workers.?.submit_v7(t, work);
-    } else {
-        try checks.verify(t, work, resolved.legacy_spent, resolved.pq_spent);
+    if (!context.skip_auth) {
+        if (workers != null and (!t.is_coinbase() or t.requirements.has_any_shielded())) {
+            workers.?.submit_v7(t, work);
+        } else {
+            try checks.verify(t, work, resolved.legacy_spent, resolved.pq_spent);
+        }
     }
     try t.account_pools(delta, resolved.legacy_total, resolved.pq_total);
 

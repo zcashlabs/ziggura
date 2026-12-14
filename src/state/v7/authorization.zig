@@ -31,14 +31,14 @@ const halo_queries = @import("../../crypto/root.zig").queries;
 const v7 = @import("../../chain/root.zig").v7;
 const bridge = @import("bridge.zig");
 
-pub const max_actions: u32 = halo_queries.max_actions;
+pub const max_actions: u32 = @import("../../chain/root.zig").rules.nu7_action_limit;
 
 const sapling_spend_len: u32 = 96;
 const sapling_output_len: u32 = 756;
 const action_len: u32 = 820;
 
 comptime {
-    assert(max_actions == 330);
+    assert(max_actions <= halo_queries.max_actions);
     assert(sapling_spend_len == 32 * 3);
     assert(sapling_output_len == 32 * 3 + 580 + 80);
     assert(action_len == 32 * 5 + 580 + 80);

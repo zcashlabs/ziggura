@@ -136,6 +136,22 @@ pub const Session = struct {
     ) Error!sprout.Summary {
         assert(index.state == .preparing);
         assert(height > 0);
+        return self.apply_tx_checked(index, mem, t, active, height, true);
+    }
+
+    /// Validates and applies one transaction's Sprout JoinSplits, optionally
+    /// skipping the Ed25519 signature check for checkpoint-authenticated blocks.
+    pub fn apply_tx_checked(
+        self: *Session,
+        index: *idx.Index,
+        mem: *WorkspaceMemory,
+        t: *const tx.Tx,
+        active: rules.Epoch,
+        height: u32,
+        verify_sig: bool,
+    ) Error!sprout.Summary {
+        assert(index.state == .preparing);
+        assert(height > 0);
         if (t.joinsplits.len == 0) {
             if ((try sprout.Bundle.from_tx(t)) != null) return error.MalformedBundle;
             return .{};
@@ -146,7 +162,14 @@ pub const Session = struct {
         const ws = &self.ws.?;
         const nf_before = ws.block_nullifier_len;
         var view_ctx = IndexView{ .index = index };
-        const summary = self.state.apply_tx(ws, view_ctx.view(), t, active, null) catch |err| {
+        const summary = self.state.apply_tx_checked(
+            ws,
+            view_ctx.view(),
+            t,
+            active,
+            null,
+            verify_sig,
+        ) catch |err| {
             if (view_ctx.failure) |f| return f;
             return err;
         };

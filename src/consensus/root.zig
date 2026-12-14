@@ -4,6 +4,7 @@ pub const authorization = @import("authorization.zig");
 pub const bctv14 = @import("proofs/bctv14.zig");
 pub const block = @import("block.zig");
 pub const block_transaction = @import("block_transaction.zig");
+pub const checkpoints = @import("checkpoints.zig");
 pub const difficulty = @import("difficulty.zig");
 pub const funding = @import("rewards/funding.zig");
 pub const groth16 = @import("proofs/groth16.zig");
@@ -26,6 +27,7 @@ pub const subsidy = @import("rewards/subsidy.zig");
 
 test {
     _ = bctv14;
+    _ = checkpoints;
     _ = funding;
     _ = sprout;
     _ = sprout_ed25519;

@@ -554,6 +554,21 @@ pub const BlockState = struct {
         active: rules.Epoch,
         sig_rule: ?Ed25519Rule,
     ) Error!Summary {
+        assert(ws.block_nullifier_len <= ws.block_nullifiers.len);
+        const summary = try self.apply_tx_checked(ws, view, t, active, sig_rule, true);
+        assert(ws.interstitial_len == 0);
+        return summary;
+    }
+
+    pub fn apply_tx_checked(
+        self: *BlockState,
+        ws: *Workspace,
+        view: StateView,
+        t: *const tx.Tx,
+        active: rules.Epoch,
+        sig_rule: ?Ed25519Rule,
+        verify_sig: bool,
+    ) Error!Summary {
         if (!active.permits(t.version)) return error.UnsupportedByEpoch;
         const bundle = (try Bundle.from_tx(t)) orelse return .{};
         assert(bundle.count > 0);
@@ -567,9 +582,11 @@ pub const BlockState = struct {
         var candidate_tree = self.tree;
         try apply_bundle_state(ws, view, &bundle, &candidate_tree);
 
-        const rule = sig_rule orelse ed25519.rule_for_epoch(active);
-        const sighash_digest = try joinsplit_sighash(t, active.branch());
-        try ed25519.verify(rule, bundle.pub_key, bundle.signature, &sighash_digest);
+        if (verify_sig) {
+            const rule = sig_rule orelse ed25519.rule_for_epoch(active);
+            const sighash_digest = try joinsplit_sighash(t, active.branch());
+            try ed25519.verify(rule, bundle.pub_key, bundle.signature, &sighash_digest);
+        }
 
         self.tree = candidate_tree;
         self.joinsplit_count += bundle.count;
