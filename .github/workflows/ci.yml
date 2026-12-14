@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      long:
+        description: "Run 65536-case soak and replay checks (tools/check.py --long)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  check:
+    name: Build, Stack, and Determinism
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache Zig 0.15.2 toolchain
+        uses: actions/cache@v4
+        with:
+          path: .toolchain
+          key: zig-0.15.2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/bootstrap') }}
+
+      - name: Install Zig 0.15.2
+        run: tools/bootstrap
+
+      - name: Run Zig build check
+        run: tools/zig build check -Doptimize=ReleaseSafe -j4 --summary all
+
+      - name: Run verification driver (stack check and determinism)
+        run: python3 tools/check.py --jobs 4
+
+      - name: Run core Python CLI and node tests
+        run: |
+          python3 -B -m tools.tests.node.early_history_test --bin .lab/check-release/bin/ziggura
+          python3 -B -m tools.tests.node.daemon_test --bin .lab/check-release/bin/ziggura
+          python3 -B -m tools.tests.network.pin_test --bin .lab/check-release/bin/ziggura
+
+  # Manual soak run: trigger via Actions -> CI -> Run workflow (long=true).
+  soak:
+    name: Long Soak (65536 cases)
+    if: github.event_name == 'workflow_dispatch' && inputs.long
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache Zig 0.15.2 toolchain
+        uses: actions/cache@v4
+        with:
+          path: .toolchain
+          key: zig-0.15.2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/bootstrap') }}
+
+      - name: Install Zig 0.15.2
+        run: tools/bootstrap
+
+      - name: Run long verification suite
+        run: python3 tools/check.py --long --jobs 4
