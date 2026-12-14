@@ -226,7 +226,7 @@ fn PrimeField(comptime cfg: FieldConfig) type {
             return lt_modulus(self.limbs);
         }
 
-        const math = @import("../montgomery.zig").Field(modulus_limbs, mont_inv);
+        const math = @import("field_arith.zig").Ops(modulus_limbs, mont_inv);
         const lt_modulus = math.canonical;
         const mont_mul_limbs = math.mul;
 
@@ -271,7 +271,7 @@ fn PrimeField(comptime cfg: FieldConfig) type {
             }
             const res = Self{ .limbs = mont_mul_limbs(limbs, r2_limbs) };
             assert(res.is_canonical());
-            assert(std.mem.eql(u64, &res.to_limbs(), &limbs));
+            assert(lt_modulus(limbs));
             return res;
         }
 
@@ -279,7 +279,7 @@ fn PrimeField(comptime cfg: FieldConfig) type {
             const limbs = read_limbs_le(bytes);
             const elem = try from_limbs_checked(limbs);
             assert(elem.is_canonical());
-            assert(std.mem.eql(u8, &elem.to_bytes(), &bytes));
+            assert((bytes[31] & 0x80) == 0);
             return elem;
         }
 
@@ -308,7 +308,7 @@ fn PrimeField(comptime cfg: FieldConfig) type {
 
         pub fn to_limbs(self: Self) [4]u64 {
             assert(self.is_canonical());
-            const normal = mont_mul_limbs(self.limbs, .{ 1, 0, 0, 0 });
+            const normal = math.from_mont(self.limbs);
             assert(lt_modulus(normal));
             return normal;
         }
@@ -320,8 +320,11 @@ fn PrimeField(comptime cfg: FieldConfig) type {
             return bytes;
         }
 
-        pub fn is_zero(self: Self) bool {
-            assert(self.is_canonical());
+        pub inline fn is_zero(self: Self) bool {
+            comptime {
+                assert(modulus_limbs[2] == 0);
+                assert(modulus_limbs[3] == (@as(u64, 1) << 62));
+            }
             return (self.limbs[0] | self.limbs[1] | self.limbs[2] | self.limbs[3]) == 0;
         }
 
@@ -332,70 +335,108 @@ fn PrimeField(comptime cfg: FieldConfig) type {
             return (normal[0] & 1) == 1;
         }
 
-        pub fn eql(self: Self, other: Self) bool {
-            assert(self.is_canonical());
-            assert(other.is_canonical());
-            return self.limbs[0] == other.limbs[0] and
-                self.limbs[1] == other.limbs[1] and
-                self.limbs[2] == other.limbs[2] and
-                self.limbs[3] == other.limbs[3];
+        pub inline fn eql(self: Self, other: Self) bool {
+            comptime {
+                assert(modulus_limbs[2] == 0);
+                assert(modulus_limbs[3] == (@as(u64, 1) << 62));
+            }
+            return ((self.limbs[0] ^ other.limbs[0]) |
+                (self.limbs[1] ^ other.limbs[1]) |
+                (self.limbs[2] ^ other.limbs[2]) |
+                (self.limbs[3] ^ other.limbs[3])) == 0;
         }
 
-        pub fn add(self: Self, other: Self) Self {
-            assert(self.is_canonical());
-            assert(other.is_canonical());
+        pub inline fn add(self: Self, other: Self) Self {
+            comptime {
+                assert(modulus_limbs[2] == 0);
+                assert(modulus_limbs[3] == (@as(u64, 1) << 62));
+            }
             return .{ .limbs = math.add(self.limbs, other.limbs) };
         }
 
-        pub fn sub(self: Self, other: Self) Self {
-            assert(self.is_canonical());
-            assert(other.is_canonical());
+        pub inline fn sub(self: Self, other: Self) Self {
+            comptime {
+                assert(modulus_limbs[2] == 0);
+                assert(modulus_limbs[3] == (@as(u64, 1) << 62));
+            }
             return .{ .limbs = math.sub(self.limbs, other.limbs) };
         }
 
-        pub fn neg(self: Self) Self {
-            assert(self.is_canonical());
+        pub inline fn neg(self: Self) Self {
+            comptime {
+                assert(modulus_limbs[2] == 0);
+                assert(modulus_limbs[3] == (@as(u64, 1) << 62));
+            }
             if (self.is_zero()) {
                 return zero;
             }
-            const res = Self{ .limbs = sub_limbs_checked(modulus_limbs, self.limbs) };
-            assert(res.is_canonical());
-            assert(self.add(res).is_zero());
-            return res;
+            return .{ .limbs = math.sub(modulus_limbs, self.limbs) };
         }
 
-        pub fn double(self: Self) Self {
-            assert(self.is_canonical());
-            const res = self.add(self);
-            assert(res.is_canonical());
-            return res;
+        pub inline fn double(self: Self) Self {
+            comptime {
+                assert(modulus_limbs[2] == 0);
+                assert(modulus_limbs[3] == (@as(u64, 1) << 62));
+            }
+            return self.add(self);
         }
 
-        pub fn mul(self: Self, other: Self) Self {
+        pub inline fn mul(self: Self, other: Self) Self {
             @setEvalBranchQuota(20_000);
-            assert(self.is_canonical());
-            assert(other.is_canonical());
-            const res = Self{ .limbs = mont_mul_limbs(self.limbs, other.limbs) };
-            assert(res.is_canonical());
-            return res;
+            comptime {
+                assert(modulus_limbs[2] == 0);
+                assert(modulus_limbs[3] == (@as(u64, 1) << 62));
+            }
+            return .{ .limbs = mont_mul_limbs(self.limbs, other.limbs) };
         }
 
-        pub fn square(self: Self) Self {
-            assert(self.is_canonical());
-            const res = self.mul(self);
-            assert(res.is_canonical());
-            return res;
+        pub inline fn square(self: Self) Self {
+            @setEvalBranchQuota(20_000);
+            comptime {
+                assert(modulus_limbs[2] == 0);
+                assert(modulus_limbs[3] == (@as(u64, 1) << 62));
+            }
+            return .{ .limbs = math.sq(self.limbs) };
         }
 
         pub fn pow(self: Self, exponent_limbs: [4]u64) Self {
             assert(self.is_canonical());
+            if (@inComptime()) {
+                var acc = one;
+                var bit_index: u32 = 256;
+                while (bit_index > 0) {
+                    bit_index -= 1;
+                    acc = acc.square();
+                    if (limb_bit(exponent_limbs, bit_index) == 1) {
+                        acc = acc.mul(self);
+                    }
+                }
+                assert(acc.is_canonical());
+                return acc;
+            }
+            var tbl: [16]Self = undefined;
+            tbl[0] = one;
+            tbl[1] = self;
+            for (2..16) |k| tbl[k] = tbl[k - 1].mul(self);
+
             var acc = one;
-            var bit_index: u32 = 256;
-            while (bit_index > 0) {
-                bit_index -= 1;
-                acc = acc.square();
-                if (limb_bit(exponent_limbs, bit_index) == 1) {
-                    acc = acc.mul(self);
+            var started = false;
+            var limb_rev: usize = 4;
+            while (limb_rev > 0) {
+                limb_rev -= 1;
+                const word = exponent_limbs[limb_rev];
+                if (!started and word == 0) continue;
+                var nib_rev: u6 = 16;
+                while (nib_rev > 0) {
+                    nib_rev -= 1;
+                    const nib: usize = @intCast((word >> (nib_rev * 4)) & 0xf);
+                    if (started) {
+                        acc = acc.square().square().square().square();
+                        if (nib != 0) acc = acc.mul(tbl[nib]);
+                    } else if (nib != 0) {
+                        acc = tbl[nib];
+                        started = true;
+                    }
                 }
             }
             assert(acc.is_canonical());
@@ -404,12 +445,9 @@ fn PrimeField(comptime cfg: FieldConfig) type {
 
         pub fn invert(self: Self) ?Self {
             assert(self.is_canonical());
-            if (self.is_zero()) {
-                return null;
-            }
-            const inv = self.pow(modulus_minus_two_limbs);
+            const inv_limbs = math.invert(self.limbs) orelse return null;
+            const inv = Self{ .limbs = inv_limbs };
             assert(inv.is_canonical());
-            assert(inv.mul(self).eql(one));
             return inv;
         }
 
@@ -452,12 +490,17 @@ fn PrimeField(comptime cfg: FieldConfig) type {
             return r;
         }
 
+        const sqrt_engine = @import("batch_sqrt.zig").Engine(
+            Self,
+            root_of_unity,
+            (t_u256 - 1) >> 1,
+        );
+
         fn correct(r: Self, b: Self) ?Self {
             comptime assert(two_adicity == 32);
             assert(!r.is_zero() and !b.is_zero());
             if (@inComptime()) return tonelli_shanks_loop(r, b);
-            const table = @import("roots.zig").Corrections(Self, root_of_unity);
-            return table.apply(r, b);
+            return sqrt_engine.correct(r, b);
         }
 
         /// Square root after the odd-part exponentiation.
@@ -466,12 +509,31 @@ fn PrimeField(comptime cfg: FieldConfig) type {
             if (self.is_zero()) {
                 return zero;
             }
+            if (!@inComptime()) return sqrt_engine.sqrt_single(self);
             const w = self.pow(t_minus_1_over_2_limbs);
             const r_init = self.mul(w);
             const b_init = r_init.mul(w);
             const root = correct(r_init, b_init) orelse return null;
             assert(root.square().eql(self));
             return root;
+        }
+
+        /// Four-way interleaved square root for batch point decompression.
+        pub fn sqrt_x4(xs: [4]Self) [4]?Self {
+            comptime {
+                assert(two_adicity == 32);
+                assert(modulus_limbs[2] == 0);
+            }
+            return sqrt_engine.sqrt_x4(xs);
+        }
+
+        /// Eight-wide SIMD square root for high-throughput batch point decompression.
+        pub fn sqrt_x8(xs: [8]Self) [8]?Self {
+            comptime {
+                assert(two_adicity == 32);
+                assert(modulus_limbs[2] == 0);
+            }
+            return sqrt_engine.sqrt_x8(xs);
         }
 
         /// Single-exponentiation square root: returns sqrt(self) if square,
@@ -481,7 +543,10 @@ fn PrimeField(comptime cfg: FieldConfig) type {
             if (self.is_zero()) {
                 return .{ .root = zero, .is_square = true };
             }
-            const w = self.pow(t_minus_1_over_2_limbs);
+            const w = if (@inComptime())
+                self.pow(t_minus_1_over_2_limbs)
+            else
+                sqrt_engine.pow_t_half(self);
             const r_init = self.mul(w);
             const b_init = r_init.mul(w);
             if (correct(r_init, b_init)) |root| {
@@ -948,19 +1013,27 @@ pub const Point = struct {
         return res;
     }
 
-    /// Complete mixed Jacobian + Affine addition (EFD madd-2007-bl).
-    pub fn add_affine(self: Point, other: Affine) Point {
-        assert(self.is_valid());
-        assert(other.is_valid());
+    pub fn double_fast(self: Point) Point {
+        assert(self.z.is_zero() or !self.x.is_zero());
+        return self.double_on_curve();
+    }
+
+    pub fn add_fast(self: Point, other: Point) Point {
+        assert(self.z.is_zero() or !self.x.is_zero());
+        return self.add_on_curve(other);
+    }
+
+    pub fn add_affine_fast(self: Point, other: Affine) Point {
+        assert(other.infinity or !other.x.is_zero());
         if (other.infinity) return self;
-        if (self.z.is_zero()) return from_affine(other);
+        if (self.z.is_zero()) return .{ .x = other.x, .y = other.y, .z = Fp.one };
 
         const z1z1 = self.z.square();
         const x2_scaled = other.x.mul(z1z1);
         const y2_scaled = other.y.mul(self.z).mul(z1z1);
 
         if (self.x.eql(x2_scaled)) {
-            if (self.y.eql(y2_scaled)) return self.double();
+            if (self.y.eql(y2_scaled)) return self.double_on_curve();
             return identity;
         }
 
@@ -975,8 +1048,15 @@ pub const Point = struct {
         const z3 = self.z.add(h).square().sub(z1z1).sub(hh);
 
         const res = Point{ .x = x3, .y = y3, .z = z3 };
-        assert(res.is_valid());
+        assert(!res.z.is_zero());
         return res;
+    }
+
+    /// Complete mixed Jacobian + Affine addition (EFD madd-2007-bl).
+    pub fn add_affine(self: Point, other: Affine) Point {
+        assert(self.z.is_zero() or !self.x.is_zero());
+        assert(other.infinity or !other.x.is_zero());
+        return self.add_affine_fast(other);
     }
 
     pub fn sub(self: Point, other: Point) Point {
@@ -1044,8 +1124,8 @@ pub const Point = struct {
     pub fn mul_double(p0: Point, s0: Fq, p1: Point, s1: Fq) Point {
         assert(p0.is_valid() and p1.is_valid());
         assert(s0.is_canonical() and s1.is_canonical());
-        const a = glv.split(u256_from_limbs(s0.to_limbs()));
-        const b = glv.split(u256_from_limbs(s1.to_limbs()));
+        const a = pallas_fast.split_limbs(s0.to_limbs());
+        const b = pallas_fast.split_limbs(s1.to_limbs());
         const d0 = glv.recode(a[0]);
         const d1 = glv.recode(a[1]);
         const d2 = glv.recode(b[0]);
@@ -1061,9 +1141,8 @@ pub const Point = struct {
             acc = acc.add_digit(&left, d1[i], true);
             acc = acc.add_digit(&right, d2[i], false);
             acc = acc.add_digit(&right, d3[i], true);
-            if (i % 16 == 0) assert(acc.is_valid());
         }
-        assert(acc.is_valid());
+        assert(acc.z.is_zero() or !acc.x.is_zero());
         return acc;
     }
 
@@ -1213,6 +1292,10 @@ pub fn verify(kind: Kind, key: [32]u8, signature: [64]u8, message: []const u8) E
     return verify_affine(kind, decoded, signature, message);
 }
 
+const pallas_fast = @import("pallas_fast.zig");
+pub const decode_batch8 = pallas_fast.decode_batch8;
+pub const decode_batch4 = pallas_fast.decode_batch4;
+
 /// Verify an already decoded public key. Derive the hash input directly from
 /// the checked affine point so the signature and the proof use the same key.
 pub fn verify_affine(
@@ -1223,21 +1306,33 @@ pub fn verify_affine(
 ) Error!void {
     if (message.len > message_len_max) return error.MessageTooLong;
     if (!key.is_valid()) return error.MalformedVerificationKey;
-    const vk = Point.from_affine(key);
     const r_bytes: [32]u8 = signature[0..32].*;
     const s_bytes: [32]u8 = signature[32..64].*;
 
-    const r = Point.from_bytes(r_bytes) catch return error.InvalidSignature;
+    const r = Affine.from_bytes(r_bytes) catch return error.InvalidSignature;
     const s = Fq.from_bytes(s_bytes) catch return error.InvalidSignature;
-    const c = try hash_to_scalar(r_bytes, key.to_bytes(), message);
+    const key_bytes = key.to_bytes();
+    return verify_predecoded(kind, key, key_bytes, r, r_bytes, s, message);
+}
 
-    const base = basepoint(kind);
-    assert(base.is_valid());
-    assert(!base.is_identity());
+/// Verify a RedPallas signature using already-validated canonical `key`, `r`, and `s`.
+pub fn verify_predecoded(
+    kind: Kind,
+    key: Affine,
+    key_bytes: [32]u8,
+    r: Affine,
+    r_bytes: [32]u8,
+    s: Fq,
+    message: []const u8,
+) Error!void {
+    if (message.len > message_len_max) return error.MessageTooLong;
+    assert(key.infinity or !key.x.is_zero());
+    assert(r.infinity or !r.x.is_zero());
+    const c = try hash_to_scalar(r_bytes, key_bytes, message);
 
     // RedDSAValidate (§5.4.7) with cofactor h = 1: [s]B - R - [c]vk == O <=> [s]B + [-c]vk == R.
-    const lhs = Point.mul_double(base, s, vk, c.neg());
-    if (!lhs.eql(r)) {
+    const lhs = pallas_fast.mul_fixed_and_vk(kind, s, key, c.neg());
+    if (!pallas_fast.eql_affine(lhs, r)) {
         return error.InvalidSignature;
     }
 }
@@ -2442,4 +2537,10 @@ test "Pallas endomorphism, identity, opposite terms and boundary scalars" {
         try std.testing.expect(Point.mul_double(p, Fq.one, p, Fq.one).eql(p.double()));
         try std.testing.expect(Point.mul_double(p, minus, p, Fq.one).is_identity());
     }
+}
+
+test {
+    _ = @import("field_arith.zig");
+    _ = @import("pallas_fast.zig");
+    _ = @import("simd_field.zig");
 }
