@@ -325,7 +325,8 @@ pub const Tree = struct {
     pub fn root(self: *const Tree) [32]u8 {
         assert(self.initialized);
         assert(self.leaf_count >= 1);
-        return self.nodes[1];
+        const nodes = &self.nodes;
+        return nodes[1];
     }
 
     /// Returns `encoding_id = T("encoding", coding)`.
@@ -341,7 +342,8 @@ pub const Tree = struct {
         const pos = self.coding.tree_position(index) orelse return error.IndexOutOfRange;
         assert(pos < self.leaf_count);
         assert(self.leaf_count + pos < max_tree_nodes);
-        return self.nodes[self.leaf_count + pos];
+        const nodes = &self.nodes;
+        return nodes[self.leaf_count + pos];
     }
 
     /// Returns `stripe_root(stripe)` for a real stripe (`0..coding.stripes`).
@@ -350,7 +352,8 @@ pub const Tree = struct {
         if (stripe >= self.coding.stripes) return error.StripeOutOfRange;
         const idx: u32 = self.padded_stripes + stripe;
         assert(idx >= 1 and idx < self.leaf_count * 2);
-        return self.nodes[idx];
+        const nodes = &self.nodes;
+        return nodes[idx];
     }
 
     /// Writes the leaf-to-root Merkle proof siblings for wire part `index` into `out` and
@@ -367,8 +370,9 @@ pub const Tree = struct {
 
         var cursor: u32 = self.leaf_count + pos;
         var level: u32 = 0;
+        const nodes = &self.nodes;
         while (level < depth) : (level += 1) {
-            out[level] = self.nodes[cursor ^ 1];
+            out[level] = nodes[cursor ^ 1];
             cursor >>= 1;
         }
         assert(cursor == 1);
@@ -388,8 +392,9 @@ pub const Tree = struct {
 
         var cursor: u32 = self.padded_stripes + stripe;
         var level: u32 = 0;
+        const nodes = &self.nodes;
         while (level < upper_depth) : (level += 1) {
-            out[level] = self.nodes[cursor ^ 1];
+            out[level] = nodes[cursor ^ 1];
             cursor >>= 1;
         }
         assert(cursor == 1);

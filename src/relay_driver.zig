@@ -305,18 +305,19 @@ pub fn Relay(comptime Host: type) type {
             nonce: u64,
             out: *driver.Buffer,
         ) Error!?peer.Message {
+            const relay = &self.relay;
             try self.base.download.tick(when.ms);
             assert(self.base.request.cursor <= self.base.request.count);
-            assert(self.relay.pending_count <= tx_relay.max_pending_requests);
+            assert(relay.pending_count <= tx_relay.max_pending_requests);
             const ping = try self.base.session.tick(when.ms, nonce, out[0..8]);
             if (self.base.session.phase == .ready) {
-                _ = try self.relay.tick(when.ms, null);
+                _ = try relay.tick(when.ms, null);
             }
             if (ping) |msg| return msg;
             if (self.base.session.phase == .ready and
                 !self.has_undrained_serve() and
                 !self.pending_getheaders and
-                self.relay.announce_count > 0)
+                relay.announce_count > 0)
             {
                 return try self.flush_announcements_only(out);
             }
@@ -460,10 +461,11 @@ pub fn Relay(comptime Host: type) type {
         }
 
         fn has_undrained_tx_serve(self: *const Self) bool {
-            assert(self.relay.serve_cursor <= self.relay.serve_count);
-            assert(self.relay.serve_missing_count <= tx_relay.max_serve_items);
-            return self.relay.serve_cursor < self.relay.serve_count or
-                self.relay.serve_missing_count > 0;
+            const relay = &self.relay;
+            assert(relay.serve_cursor <= relay.serve_count);
+            assert(relay.serve_missing_count <= tx_relay.max_serve_items);
+            return relay.serve_cursor < relay.serve_count or
+                relay.serve_missing_count > 0;
         }
 
         fn has_undrained_serve(self: *const Self) bool {
@@ -480,10 +482,11 @@ pub fn Relay(comptime Host: type) type {
         }
 
         fn flush_announcements_only(self: *Self, out: *driver.Buffer) Error!?peer.Message {
-            assert(self.relay.serve_cursor == self.relay.serve_count);
-            assert(self.relay.serve_missing_count == 0);
-            assert(self.relay.announce_count > 0);
-            return self.relay.next_outbound(.{ .pool = &empty_pool }, out);
+            const relay = &self.relay;
+            assert(relay.serve_cursor == relay.serve_count);
+            assert(relay.serve_missing_count == 0);
+            assert(relay.announce_count > 0);
+            return relay.next_outbound(.{ .pool = &empty_pool }, out);
         }
 
         fn maybe_request_mempool(self: *Self, now_ms: u64) Error!?peer.Message {

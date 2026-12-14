@@ -732,6 +732,7 @@ fn assemble_modern_block(
     next_time: u32,
     dst: []u8,
 ) regtest.Error![]const u8 {
+    const txids = &work.txids;
     var tx_tree: merkle.Tree = .{ .kind = .transactions };
     var auth_tree: merkle.Tree = .{ .kind = .authorizations };
     try tx_tree.push(cb.ids.txid);
@@ -741,7 +742,7 @@ fn assemble_modern_block(
     if (selected.len > 0) {
         const pool = pending.?;
         for (selected) |idx| {
-            const entry = pool.get(work.txids[idx]).?;
+            const entry = pool.get(txids[idx]).?;
             try tx_tree.push(entry.ids.txid);
             try auth_tree.push(entry.ids.auth);
         }
@@ -766,7 +767,7 @@ fn assemble_modern_block(
     if (selected.len > 0) {
         const pool = pending.?;
         for (selected) |idx| {
-            const entry = pool.get(work.txids[idx]).?;
+            const entry = pool.get(txids[idx]).?;
             try w.put(entry.raw);
         }
     }

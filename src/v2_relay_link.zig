@@ -409,8 +409,9 @@ pub fn Adapter(comptime Host: type) type {
         }
 
         pub fn is_enabled(self: *const Self) bool {
+            const relay = &self.relay;
             const col = &self.collector;
-            assert(!self.enabled or self.relay.phase != .uninitialized);
+            assert(!self.enabled or relay.phase != .uninitialized);
             assert(col.active_count <= mux_helpers.max_pending_preludes);
             return self.enabled;
         }

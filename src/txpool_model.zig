@@ -471,8 +471,7 @@ fn write_actions(w: *c.Writer, nfs: []const c.Hash, tag: u8) c.Error!void {
     for (nfs) |nf| {
         try w.put(&c.zero);
         try w.put(&nf);
-        const rest: [820 - 64]u8 = @splat(tag);
-        try w.put(&rest);
+        for (0..820 - 64) |_| try w.int(u8, tag);
     }
     if (nfs.len > 0) {
         try w.int(u8, 3);
@@ -597,7 +596,8 @@ const PoolOracle = struct {
     next_sequence: u64 = 1,
 
     fn clear(self: *PoolOracle) void {
-        for (&self.entries) |*e| e.active = false;
+        const entries = &self.entries;
+        for (entries) |*e| e.active = false;
         self.count = 0;
         self.live_bytes = 0;
         self.conflict_count = 0;
@@ -609,9 +609,11 @@ const PoolOracle = struct {
 
     fn find_txid(self: *const PoolOracle, txid: c.Hash) ?u32 {
         assert(self.count <= max_pool);
+        const entries = &self.entries;
         var i: u32 = 0;
         while (i < max_pool) : (i += 1) {
-            if (self.entries[i].active and std.mem.eql(u8, &self.entries[i].ids.txid, &txid)) {
+            const e = &entries[i];
+            if (e.active and std.mem.eql(u8, &e.ids.txid, &txid)) {
                 return i;
             }
         }
@@ -621,9 +623,10 @@ const PoolOracle = struct {
 
     fn find_conflict_owner(self: *const PoolOracle, key: txpool.Key) ?u32 {
         assert(self.count <= max_pool);
+        const entries = &self.entries;
         var i: u32 = 0;
         while (i < max_pool) : (i += 1) {
-            const e = &self.entries[i];
+            const e = &entries[i];
             if (!e.active) continue;
             var k: u32 = 0;
             while (k < e.conflict_len) : (k += 1) {
@@ -641,6 +644,7 @@ const PoolOracle = struct {
         next_height: u32,
     ) txpool.Error!txpool.Ids {
         assert(self.count <= max_pool);
+        const entries = &self.entries;
         if (t.raw.len == 0) return error.EmptyTx;
         if (t.raw.len > ModelLimits.max_tx_bytes) return error.TxTooLarge;
         if (t.is_coinbase()) return error.Coinbase;
@@ -649,9 +653,8 @@ const PoolOracle = struct {
         if (txpool.is_expired(t.expiry, next_height)) return error.Expired;
         const ids = digest.ids(t);
         if (self.find_txid(ids.txid)) |pos| {
-            if (std.mem.eql(u8, &self.entries[pos].ids.auth, &ids.auth)) {
-                return error.AlreadyPresent;
-            }
+            const existing = &entries[pos];
+            if (std.mem.eql(u8, &existing.ids.auth, &ids.auth)) return error.AlreadyPresent;
             return error.DifferentAuth;
         }
         const needed_c: u32 = t.input_count + t.sapling.spend_count +
@@ -661,22 +664,23 @@ const PoolOracle = struct {
         if (needed_c > ModelLimits.max_conflicts - self.conflict_count) {
             return error.ConflictCapacity;
         }
-        var entry = OracleEntry{
-            .active = true,
-            .ids = ids,
-            .version = t.version,
-            .expiry = t.expiry,
-            .output_count = t.output_count,
-            .fee = meta.fee,
-            .added_height = meta.added_height,
-            .added_time = meta.added_time,
-            .sequence = self.next_sequence,
-            .raw_len = @intCast(t.raw.len),
-        };
-        @memcpy(entry.raw[0..t.raw.len], t.raw);
-        try self.validate_tx_links(t, &entry);
         const free = self.find_free_slot();
-        self.entries[free] = entry;
+        const entry = &entries[free];
+        assert(!entry.active);
+        entry.ids = ids;
+        entry.version = t.version;
+        entry.expiry = t.expiry;
+        entry.output_count = t.output_count;
+        entry.fee = meta.fee;
+        entry.added_height = meta.added_height;
+        entry.added_time = meta.added_time;
+        entry.sequence = self.next_sequence;
+        entry.raw_len = @intCast(t.raw.len);
+        entry.conflict_len = 0;
+        entry.parent_len = 0;
+        @memcpy(entry.raw[0..t.raw.len], t.raw);
+        try self.validate_tx_links(t, entry);
+        entry.active = true;
         self.count += 1;
         self.live_bytes += @intCast(t.raw.len);
         self.conflict_count += entry.conflict_len;
@@ -692,6 +696,7 @@ const PoolOracle = struct {
         entry: *OracleEntry,
     ) txpool.Error!void {
         assert(entry.conflict_len == 0 and entry.parent_len == 0);
+        const entries = &self.entries;
         var r = try c.Reader.init(t.inputs);
         for (0..t.input_count) |_| {
             const inp = try tx.Input.read(&r);
@@ -700,7 +705,8 @@ const PoolOracle = struct {
             const key = idx.outpoint(inp.prev.hash, inp.prev.index);
             try self.push_conflict(entry, key, error.InputConflict);
             if (self.find_txid(inp.prev.hash)) |pidx| {
-                if (inp.prev.index >= self.entries[pidx].output_count) {
+                const parent = &entries[pidx];
+                if (inp.prev.index >= parent.output_count) {
                     return error.InvalidParentOutput;
                 }
                 if (!entry.has_parent(inp.prev.hash)) {
@@ -760,9 +766,11 @@ const PoolOracle = struct {
 
     fn find_free_slot(self: *const PoolOracle) u32 {
         assert(self.count < max_pool);
+        const entries = &self.entries;
         var i: u32 = 0;
         while (i < max_pool) : (i += 1) {
-            if (!self.entries[i].active) return i;
+            const e = &entries[i];
+            if (!e.active) return i;
         }
         unreachable;
     }
@@ -772,15 +780,17 @@ const PoolOracle = struct {
         bytes: u32,
     } {
         assert(self.count <= max_pool);
+        const entries = &self.entries;
         var changed = true;
         while (changed) {
             changed = false;
             var i: u32 = 0;
             while (i < max_pool) : (i += 1) {
-                if (!self.entries[i].active or marked[i]) continue;
+                const e = &entries[i];
+                if (!e.active or marked[i]) continue;
                 var p: u32 = 0;
-                while (p < self.entries[i].parent_len) : (p += 1) {
-                    if (self.find_txid(self.entries[i].parents[p])) |pidx| {
+                while (p < e.parent_len) : (p += 1) {
+                    if (self.find_txid(e.parents[p])) |pidx| {
                         if (marked[pidx]) {
                             marked[i] = true;
                             changed = true;
@@ -795,8 +805,9 @@ const PoolOracle = struct {
         var i: u32 = 0;
         while (i < max_pool) : (i += 1) {
             if (!marked[i]) continue;
-            assert(self.entries[i].active);
-            bytes += self.entries[i].raw_len;
+            const e = &entries[i];
+            assert(e.active);
+            bytes += e.raw_len;
             total += 1;
             self.remove_slot_only(i);
         }
@@ -805,19 +816,22 @@ const PoolOracle = struct {
     }
 
     fn remove_slot_only(self: *PoolOracle, slot_idx: u32) void {
-        assert(slot_idx < max_pool and self.entries[slot_idx].active);
-        const tid = self.entries[slot_idx].ids.txid;
-        self.live_bytes -= self.entries[slot_idx].raw_len;
-        self.conflict_count -= self.entries[slot_idx].conflict_len;
-        self.edge_count -= self.entries[slot_idx].parent_len;
-        self.entries[slot_idx].active = false;
+        const entries = &self.entries;
+        const target = &entries[slot_idx];
+        assert(slot_idx < max_pool and target.active);
+        const tid = target.ids.txid;
+        self.live_bytes -= target.raw_len;
+        self.conflict_count -= target.conflict_len;
+        self.edge_count -= target.parent_len;
+        target.active = false;
         self.count -= 1;
         var i: u32 = 0;
         while (i < max_pool) : (i += 1) {
-            if (!self.entries[i].active) continue;
-            if (self.entries[i].detach_parent(tid)) self.edge_count -= 1;
+            const e = &entries[i];
+            if (!e.active) continue;
+            if (e.detach_parent(tid)) self.edge_count -= 1;
         }
-        assert(!self.entries[slot_idx].active);
+        assert(!target.active);
     }
 
     fn remove(self: *PoolOracle, txid: c.Hash) txpool.Error!txpool.RemoveReport {
@@ -836,27 +850,32 @@ const PoolOracle = struct {
 
     fn evict_oldest(self: *PoolOracle) ?txpool.RemoveReport {
         if (self.count == 0) return null;
+        const entries = &self.entries;
         var best: u32 = max_pool;
         var best_seq: u64 = std.math.maxInt(u64);
         var i: u32 = 0;
         while (i < max_pool) : (i += 1) {
-            if (self.entries[i].active and self.entries[i].sequence < best_seq) {
-                best_seq = self.entries[i].sequence;
+            const e = &entries[i];
+            if (e.active and e.sequence < best_seq) {
+                best_seq = e.sequence;
                 best = i;
             }
         }
         assert(best < max_pool);
-        const rep = self.remove(self.entries[best].ids.txid) catch unreachable;
+        const best_e = &entries[best];
+        const rep = self.remove(best_e.ids.txid) catch unreachable;
         assert(rep.removed >= 1);
         return rep;
     }
 
     fn expire(self: *PoolOracle, next_height: u32) txpool.RemoveReport {
+        const entries = &self.entries;
         var marked: [max_pool]bool = @splat(false);
         var direct: u32 = 0;
         var i: u32 = 0;
         while (i < max_pool) : (i += 1) {
-            if (self.entries[i].active and txpool.is_expired(self.entries[i].expiry, next_height)) {
+            const e = &entries[i];
+            if (e.active and txpool.is_expired(e.expiry, next_height)) {
                 marked[i] = true;
                 direct += 1;
             }
@@ -947,11 +966,13 @@ const PoolOracle = struct {
     }
 
     fn ordered_txids(self: *const PoolOracle, out: *[max_pool]c.Hash) []c.Hash {
+        const entries = &self.entries;
         var idx_buf: [max_pool]u32 = undefined;
         var n: u32 = 0;
         var i: u32 = 0;
         while (i < max_pool) : (i += 1) {
-            if (self.entries[i].active) {
+            const e = &entries[i];
+            if (e.active) {
                 idx_buf[n] = i;
                 n += 1;
             }
@@ -959,17 +980,22 @@ const PoolOracle = struct {
         assert(n == self.count);
         sort_slots_by_seq(self, idx_buf[0..n]);
         var k: u32 = 0;
-        while (k < n) : (k += 1) out[k] = self.entries[idx_buf[k]].ids.txid;
+        while (k < n) : (k += 1) {
+            const e = &entries[idx_buf[k]];
+            out[k] = e.ids.txid;
+        }
         assert(k == self.count);
         return out[0..n];
     }
 
     fn child_count_of(self: *const PoolOracle, tid: c.Hash) u32 {
         assert(self.count <= max_pool);
+        const entries = &self.entries;
         var total: u32 = 0;
         var i: u32 = 0;
         while (i < max_pool) : (i += 1) {
-            if (self.entries[i].active and self.entries[i].has_parent(tid)) total += 1;
+            const e = &entries[i];
+            if (e.active and e.has_parent(tid)) total += 1;
         }
         assert(total <= self.count);
         return total;
@@ -978,18 +1004,25 @@ const PoolOracle = struct {
 
 fn sort_slots_by_seq(oracle: *const PoolOracle, slots: []u32) void {
     assert(slots.len <= max_pool);
+    const entries = &oracle.entries;
     var i: usize = 1;
     while (i < slots.len) : (i += 1) {
         const cur = slots[i];
+        const cur_e = &entries[cur];
+        const cur_seq = cur_e.sequence;
         var j: usize = i;
-        while (j > 0 and oracle.entries[slots[j - 1]].sequence > oracle.entries[cur].sequence) {
+        while (j > 0) {
+            const prev_e = &entries[slots[j - 1]];
+            if (prev_e.sequence <= cur_seq) break;
             slots[j] = slots[j - 1];
             j -= 1;
         }
         slots[j] = cur;
     }
     if (slots.len >= 2) {
-        assert(oracle.entries[slots[0]].sequence < oracle.entries[slots[slots.len - 1]].sequence);
+        const first_e = &entries[slots[0]];
+        const last_e = &entries[slots[slots.len - 1]];
+        assert(first_e.sequence < last_e.sequence);
     }
 }
 
@@ -1001,51 +1034,51 @@ const StoredTx = struct {
     conflict_len: u8 = 0,
     conflicts: [max_tx_conflicts]txpool.Key = undefined,
 
-    fn from_tx(t: *const tx.Tx, meta: txpool.Meta) StoredTx {
+    fn init_into(out: *StoredTx, t: *const tx.Tx, meta: txpool.Meta) void {
         assert(t.raw.len <= max_raw);
-        var s = StoredTx{
-            .ids = digest.ids(t),
-            .meta = meta,
-            .raw_len = @intCast(t.raw.len),
-        };
-        @memcpy(s.raw[0..t.raw.len], t.raw);
+        out.ids = digest.ids(t);
+        out.meta = meta;
+        out.raw_len = @intCast(t.raw.len);
+        out.conflict_len = 0;
+        const raw = &out.raw;
+        const conflicts = &out.conflicts;
+        @memcpy(raw[0..t.raw.len], t.raw);
         if (!t.is_coinbase()) {
             var r = c.Reader.init(t.inputs) catch unreachable;
             for (0..t.input_count) |_| {
                 const inp = tx.Input.read(&r) catch unreachable;
-                if (s.conflict_len < max_tx_conflicts) {
-                    s.conflicts[s.conflict_len] = idx.outpoint(inp.prev.hash, inp.prev.index);
-                    s.conflict_len += 1;
+                if (out.conflict_len < max_tx_conflicts) {
+                    conflicts[out.conflict_len] = idx.outpoint(inp.prev.hash, inp.prev.index);
+                    out.conflict_len += 1;
                 }
             }
         }
         const modern = t.version >= 5;
         const stride: u32 = if (modern) 96 else 384;
         for (0..t.sapling.spend_count) |i| {
-            if (s.conflict_len >= max_tx_conflicts) break;
+            if (out.conflict_len >= max_tx_conflicts) break;
             const sp = t.sapling.spends[i * stride ..];
             const nf = if (modern) sp[32..64].* else sp[64..96].*;
-            s.conflicts[s.conflict_len] = idx.nullifier(.sapling, nf);
-            s.conflict_len += 1;
+            conflicts[out.conflict_len] = idx.nullifier(.sapling, nf);
+            out.conflict_len += 1;
         }
         for (0..t.orchard.count) |i| {
-            if (s.conflict_len >= max_tx_conflicts) break;
-            s.conflicts[s.conflict_len] = idx.nullifier(
+            if (out.conflict_len >= max_tx_conflicts) break;
+            conflicts[out.conflict_len] = idx.nullifier(
                 .orchard,
                 t.orchard.items[i * 820 + 32 ..][0..32].*,
             );
-            s.conflict_len += 1;
+            out.conflict_len += 1;
         }
         for (0..t.ironwood.count) |i| {
-            if (s.conflict_len >= max_tx_conflicts) break;
-            s.conflicts[s.conflict_len] = idx.nullifier(
+            if (out.conflict_len >= max_tx_conflicts) break;
+            conflicts[out.conflict_len] = idx.nullifier(
                 .ironwood,
                 t.ironwood.items[i * 820 + 32 ..][0..32].*,
             );
-            s.conflict_len += 1;
+            out.conflict_len += 1;
         }
-        assert(s.raw_len == t.raw.len);
-        return s;
+        assert(out.raw_len == t.raw.len);
     }
 
     fn raw_slice(self: *const StoredTx) []const u8 {
@@ -1078,11 +1111,15 @@ const ChainOracle = struct {
 
     fn is_confirmed_txid(self: *const ChainOracle, txid: c.Hash) bool {
         assert(self.depth <= max_blocks);
+        const blocks = &self.blocks;
         var b: u32 = 0;
         while (b < self.depth) : (b += 1) {
+            const blk = &blocks[b];
+            const txs = &blk.txs;
             var i: u32 = 0;
-            while (i < self.blocks[b].tx_len) : (i += 1) {
-                if (std.mem.eql(u8, &self.blocks[b].txs[i].ids.txid, &txid)) return true;
+            while (i < blk.tx_len) : (i += 1) {
+                const st = &txs[i];
+                if (std.mem.eql(u8, &st.ids.txid, &txid)) return true;
             }
         }
         assert(b == self.depth);
@@ -1091,11 +1128,14 @@ const ChainOracle = struct {
 
     fn is_confirmed_spent(self: *const ChainOracle, key: txpool.Key) bool {
         assert(self.depth <= max_blocks);
+        const blocks = &self.blocks;
         var b: u32 = 0;
         while (b < self.depth) : (b += 1) {
+            const blk = &blocks[b];
+            const txs = &blk.txs;
             var i: u32 = 0;
-            while (i < self.blocks[b].tx_len) : (i += 1) {
-                const st = &self.blocks[b].txs[i];
+            while (i < blk.tx_len) : (i += 1) {
+                const st = &txs[i];
                 var k: u32 = 0;
                 while (k < st.conflict_len) : (k += 1) {
                     if (std.mem.eql(u8, &st.conflicts[k], &key)) return true;
@@ -1116,19 +1156,27 @@ const ChainOracle = struct {
         return false;
     }
 
-    fn push_block(self: *ChainOracle, blk: MinedBlock) void {
-        assert(blk.height == self.height + 1);
-        if (self.depth < max_blocks) {
-            self.blocks[self.depth] = blk;
+    fn alloc_block(self: *ChainOracle, height: u32) *MinedBlock {
+        assert(height == self.height + 1);
+        const blocks = &self.blocks;
+        const slot: u32 = if (self.depth < max_blocks) blk: {
+            const idx_b = self.depth;
             self.depth += 1;
-        } else {
+            break :blk idx_b;
+        } else blk: {
             // Slide bounded history window so deeper runs still allow rollbacks.
             var i: u32 = 1;
-            while (i < max_blocks) : (i += 1) self.blocks[i - 1] = self.blocks[i];
-            self.blocks[max_blocks - 1] = blk;
-        }
-        self.height = blk.height;
+            while (i < max_blocks) : (i += 1) {
+                @memcpy(std.mem.asBytes(&blocks[i - 1]), std.mem.asBytes(&blocks[i]));
+            }
+            break :blk max_blocks - 1;
+        };
+        const out = &blocks[slot];
+        out.height = height;
+        out.tx_len = 0;
+        self.height = height;
         assert(self.depth <= max_blocks);
+        return out;
     }
 };
 
@@ -1174,9 +1222,10 @@ fn verify_all_entries(
     ordered: []const c.Hash,
 ) FailureClass {
     assert(ordered.len == oracle.count);
+    const entries = &oracle.entries;
     for (ordered, 0..) |tid, pos| {
         const slot = oracle.find_txid(tid) orelse return .lookup_mismatch;
-        const e = &oracle.entries[slot];
+        const e = &entries[slot];
         if (!pool.contains_txid(tid) or !pool.contains_wtxid(e.ids)) return .lookup_mismatch;
         var flipped = e.ids;
         flipped.auth[0] ^= 0xff;
@@ -1221,9 +1270,11 @@ fn verify_entry_graph(
     var cbuf: [max_pool]c.Hash = undefined;
     const p_children = pool.children(e.ids.txid, &cbuf) catch return .topology_mismatch;
     if (p_children.len != oracle.child_count_of(e.ids.txid)) return .topology_mismatch;
+    const entries = &oracle.entries;
     for (p_children) |cid| {
         const cslot = oracle.find_txid(cid) orelse return .topology_mismatch;
-        if (!oracle.entries[cslot].has_parent(e.ids.txid)) return .topology_mismatch;
+        const ce = &entries[cslot];
+        if (!ce.has_parent(e.ids.txid)) return .topology_mismatch;
     }
     var k: u32 = 0;
     while (k < e.conflict_len) : (k += 1) {
@@ -1272,9 +1323,11 @@ pub const Runner = struct {
 
     pub fn eval(self: *Runner, program: *const Program) FailureClass {
         assert(program.len <= max_ops);
+        const oracle = &self.oracle;
+        const chain = &self.chain;
         var pool = self.pool_mem.init();
-        self.oracle.clear();
-        self.chain.reset();
+        oracle.clear();
+        chain.reset();
         self.last_removed = null;
         var hasher = c.hash_init("ZakuraTxPoolM001".*);
 
@@ -1283,14 +1336,14 @@ pub const Runner = struct {
             const op = program.ops[i];
             const err = self.step(&pool, op, i);
             if (err != .none) return err;
-            const v_err = verify_equivalence(&pool, &self.oracle, self.last_removed);
+            const v_err = verify_equivalence(&pool, oracle, self.last_removed);
             if (v_err != .none) return v_err;
             const st = pool.stats();
             hasher.update(&[_]u8{
                 @intFromEnum(op.kind),
                 @truncate(st.tx_count),
                 @truncate(st.edge_count),
-                @truncate(self.chain.height),
+                @truncate(chain.height),
             });
         }
         assert(i == program.len);
@@ -1300,7 +1353,8 @@ pub const Runner = struct {
 
     fn step(self: *Runner, pool: *txpool.Pool, op: Op, seq: u32) FailureClass {
         assert(seq < max_ops);
-        assert(self.oracle.count <= max_pool);
+        const oracle = &self.oracle;
+        assert(oracle.count <= max_pool);
         return switch (op.kind) {
             .insert_dag => self.exec_insert_dag(pool, op, seq),
             .insert_auth_variant => self.exec_insert_auth_variant(pool, op),
@@ -1315,6 +1369,7 @@ pub const Runner = struct {
 
     fn exec_insert_dag(self: *Runner, pool: *txpool.Pool, op: Op, seq: u32) FailureClass {
         assert(seq < max_ops);
+        const chain = &self.chain;
         var inputs: [max_tx_inputs]tx.OutPoint = undefined;
         const in_len = self.choose_dag_inputs(op, seq, &inputs);
         var sap_nf: [1]c.Hash = undefined;
@@ -1328,7 +1383,7 @@ pub const Runner = struct {
         if (want_orc) orc_nf[0] = self.choose_nf(0x22, op.flag);
         if (want_irw) irw_nf[0] = self.choose_nf(0x33, op.flag);
 
-        const next_h = self.chain.height + 1;
+        const next_h = chain.height + 1;
         const expiry: u32 = switch (op.expiry_mode % 4) {
             0 => 0,
             1 => next_h,
@@ -1348,7 +1403,7 @@ pub const Runner = struct {
 
         const meta = txpool.Meta{
             .fee = 1_000 + @as(u64, op.salt) * 10,
-            .added_height = self.chain.height,
+            .added_height = chain.height,
             .added_time = 1_700_000_000 + seq,
         };
         assert(raw.len <= max_raw);
@@ -1356,12 +1411,15 @@ pub const Runner = struct {
     }
 
     fn choose_dag_inputs(self: *Runner, op: Op, seq: u32, out: *[max_tx_inputs]tx.OutPoint) u32 {
-        assert(self.oracle.count <= max_pool);
+        const oracle = &self.oracle;
+        const entries = &oracle.entries;
+        const chain = &self.chain;
+        assert(oracle.count <= max_pool);
         var n: u32 = 0;
-        const active_n = self.oracle.count;
+        const active_n = oracle.count;
         if (active_n > 0 and op.mode > 0) {
             const p1 = self.nth_active_slot(op.parent_sel % active_n);
-            const e1 = &self.oracle.entries[p1];
+            const e1 = &entries[p1];
             const v1 = self.find_unspent_vout(e1) orelse (op.arg % e1.output_count);
             out[n] = .{ .hash = e1.ids.txid, .index = v1 };
             n += 1;
@@ -1373,15 +1431,15 @@ pub const Runner = struct {
             } else if (op.mode >= 3 and active_n >= 2) {
                 // Multi-parent merge / diamond DAG.
                 const p2 = self.nth_active_slot((op.parent_sel + 1) % active_n);
-                const e2 = &self.oracle.entries[p2];
+                const e2 = &entries[p2];
                 const v2 = self.find_unspent_vout(e2) orelse 0;
                 out[n] = .{ .hash = e2.ids.txid, .index = v2 };
                 n += 1;
             }
         }
         if (n == 0 or (op.mode == 4 and n < max_tx_inputs)) {
-            const uid = self.chain.next_utxo;
-            self.chain.next_utxo += 1;
+            const uid = chain.next_utxo;
+            chain.next_utxo += 1;
             out[n] = .{ .hash = make_hash(0x01, uid + seq * 13), .index = 0 };
             n += 1;
         }
@@ -1391,10 +1449,13 @@ pub const Runner = struct {
 
     fn choose_nf(self: *Runner, domain: u8, reuse_existing: bool) c.Hash {
         assert(domain != 0);
-        if (reuse_existing and self.oracle.count > 0) {
+        const oracle = &self.oracle;
+        const entries = &oracle.entries;
+        const chain = &self.chain;
+        if (reuse_existing and oracle.count > 0) {
             var i: u32 = 0;
             while (i < max_pool) : (i += 1) {
-                const e = &self.oracle.entries[i];
+                const e = &entries[i];
                 if (!e.active) continue;
                 var k: u32 = 0;
                 while (k < e.conflict_len) : (k += 1) {
@@ -1404,21 +1465,24 @@ pub const Runner = struct {
                 }
             }
         }
-        const id = self.chain.next_nf;
-        self.chain.next_nf += 1;
+        const id = chain.next_nf;
+        chain.next_nf += 1;
         assert(id > 0);
         return make_hash(domain, id);
     }
 
     fn exec_insert_auth_variant(self: *Runner, pool: *txpool.Pool, op: Op) FailureClass {
-        if (self.oracle.count == 0) return .none;
-        const slot = self.nth_active_slot(op.arg % self.oracle.count);
-        const e = &self.oracle.entries[slot];
+        const oracle = &self.oracle;
+        const entries = &oracle.entries;
+        const chain = &self.chain;
+        if (oracle.count == 0) return .none;
+        const slot = self.nth_active_slot(op.arg % oracle.count);
+        const e = &entries[slot];
         assert(e.active);
         const orig = tx.Tx.decode(e.raw_slice()) catch return .error_mismatch;
         if (orig.version < 5 or orig.input_count == 0) {
             // Replay exact bytes -> must return AlreadyPresent.
-            return self.compare_insert(pool, e.raw_slice(), .{}, self.chain.height + 1);
+            return self.compare_insert(pool, e.raw_slice(), .{}, chain.height + 1);
         }
         if (self.fault == .auth_variant_bug and op.flag) return .injected_bug_a;
         const script_sig: []const u8 = if (op.flag) "\x52\x75" else "\x51";
@@ -1429,7 +1493,7 @@ pub const Runner = struct {
         const new_ids = digest.ids(&dec);
         if (!std.mem.eql(u8, &new_ids.txid, &e.ids.txid)) return .auth_id_mismatch;
         if (op.flag and std.mem.eql(u8, &new_ids.auth, &e.ids.auth)) return .auth_id_mismatch;
-        return self.compare_insert(pool, rebuilt, .{}, self.chain.height + 1);
+        return self.compare_insert(pool, rebuilt, .{}, chain.height + 1);
     }
 
     fn rebuild_with_script_sig(
@@ -1465,7 +1529,10 @@ pub const Runner = struct {
 
     fn exec_insert_adversarial(self: *Runner, pool: *txpool.Pool, op: Op, seq: u32) FailureClass {
         assert(seq < max_ops);
-        const next_h = self.chain.height + 1;
+        const oracle = &self.oracle;
+        const entries = &oracle.entries;
+        const chain = &self.chain;
+        const next_h = chain.height + 1;
         var inputs: [2]tx.OutPoint = undefined;
         var in_len: u32 = 1;
         var expiry: u32 = 0;
@@ -1474,10 +1541,10 @@ pub const Runner = struct {
                 inputs[0] = .{ .hash = c.zero, .index = 0xffff_ffff };
             },
             1 => { // InvalidParentOutput after a valid first input (tests mid-insert rollback!)
-                if (self.oracle.count == 0) return .none;
-                const slot = self.nth_active_slot(op.arg % self.oracle.count);
-                const parent = &self.oracle.entries[slot];
-                inputs[0] = .{ .hash = make_hash(0x99, self.chain.next_utxo + seq), .index = 0 };
+                if (oracle.count == 0) return .none;
+                const slot = self.nth_active_slot(op.arg % oracle.count);
+                const parent = &entries[slot];
+                inputs[0] = .{ .hash = make_hash(0x99, chain.next_utxo + seq), .index = 0 };
                 inputs[1] = .{ .hash = parent.ids.txid, .index = parent.output_count };
                 in_len = 2;
             },
@@ -1492,9 +1559,9 @@ pub const Runner = struct {
                 expiry = txpool.expiry_threshold;
             },
             else => { // Already-owned transparent conflict after fresh input (rollback check)
-                if (self.oracle.count == 0) return .none;
-                const slot = self.nth_active_slot(op.arg % self.oracle.count);
-                const e = &self.oracle.entries[slot];
+                if (oracle.count == 0) return .none;
+                const slot = self.nth_active_slot(op.arg % oracle.count);
+                const e = &entries[slot];
                 const t_in = tx.Tx.decode(e.raw_slice()) catch return .error_mismatch;
                 if (t_in.input_count == 0) return .none;
                 var r = c.Reader.init(t_in.inputs) catch return .error_mismatch;
@@ -1523,8 +1590,9 @@ pub const Runner = struct {
         next_height: u32,
     ) FailureClass {
         assert(raw.len > 0 and raw.len <= max_raw);
+        const oracle = &self.oracle;
         const decoded = tx.Tx.decode(raw) catch return .error_mismatch;
-        const want = self.oracle.insert(&decoded, meta, next_height);
+        const want = oracle.insert(&decoded, meta, next_height);
         const got = pool.insert_bytes(raw, meta, next_height);
         if (want) |w_ids| {
             const g_ids = got catch return .error_mismatch;
@@ -1543,27 +1611,31 @@ pub const Runner = struct {
     }
 
     fn exec_remove(self: *Runner, pool: *txpool.Pool, op: Op) FailureClass {
-        assert(self.oracle.count <= max_pool);
-        if (self.oracle.count == 0 or op.flag) {
+        const oracle = &self.oracle;
+        const entries = &oracle.entries;
+        assert(oracle.count <= max_pool);
+        if (oracle.count == 0 or op.flag) {
             const absent = make_hash(0xee, op.salt);
-            if (self.oracle.find_txid(absent) != null) return .none;
+            if (oracle.find_txid(absent) != null) return .none;
             if (pool.remove(absent)) |_| return .error_mismatch else |err| {
                 return if (err == error.NotFound) .none else .error_mismatch;
             }
         }
-        const slot = self.nth_active_slot(op.arg % self.oracle.count);
-        const tid = self.oracle.entries[slot].ids.txid;
+        const slot = self.nth_active_slot(op.arg % oracle.count);
+        const target = &entries[slot];
+        const tid = target.ids.txid;
         self.last_removed = tid;
-        const w_rep = self.oracle.remove(tid) catch return .error_mismatch;
+        const w_rep = oracle.remove(tid) catch return .error_mismatch;
         const g_rep = pool.remove(tid) catch return .error_mismatch;
         if (!std.meta.eql(w_rep, g_rep)) return .report_mismatch;
-        assert(self.oracle.find_txid(tid) == null);
+        assert(oracle.find_txid(tid) == null);
         return .none;
     }
 
     fn exec_evict_oldest(self: *Runner, pool: *txpool.Pool) FailureClass {
-        assert(self.oracle.count <= max_pool);
-        const w_rep = self.oracle.evict_oldest();
+        const oracle = &self.oracle;
+        assert(oracle.count <= max_pool);
+        const w_rep = oracle.evict_oldest();
         const g_rep = pool.evict_oldest();
         if (!std.meta.eql(w_rep, g_rep)) return .report_mismatch;
         assert((w_rep == null) == (g_rep == null));
@@ -1571,9 +1643,11 @@ pub const Runner = struct {
     }
 
     fn exec_expire(self: *Runner, pool: *txpool.Pool, op: Op) FailureClass {
-        assert(self.chain.height >= base_height);
-        const probe_h = self.chain.height + 1 + @as(u32, op.arg % 4);
-        const w_rep = self.oracle.expire(probe_h);
+        const chain = &self.chain;
+        const oracle = &self.oracle;
+        assert(chain.height >= base_height);
+        const probe_h = chain.height + 1 + @as(u32, op.arg % 4);
+        const w_rep = oracle.expire(probe_h);
         const g_rep = pool.expire(probe_h);
         if (!std.meta.eql(w_rep, g_rep)) return .expiry_mismatch;
         assert(g_rep.descendants_removed <= g_rep.removed);
@@ -1582,7 +1656,9 @@ pub const Runner = struct {
 
     fn exec_mine_block(self: *Runner, pool: *txpool.Pool, op: Op, seq: u32) FailureClass {
         assert(seq < max_ops);
-        const next_h = self.chain.height + 1;
+        const chain = &self.chain;
+        const oracle = &self.oracle;
+        const next_h = chain.height + 1;
         var blk_txs: [max_block_txs]tx.Tx = undefined;
         var raw_slices: [max_block_txs][]const u8 = undefined;
         var count: u32 = 0;
@@ -1607,7 +1683,7 @@ pub const Runner = struct {
             }
         }
 
-        const w_rep = self.oracle.confirm_txs(next_h, blk_txs[0..count]);
+        const w_rep = oracle.confirm_txs(next_h, blk_txs[0..count]);
         const g_rep = if (op.flag) blk: {
             const parsed = build_confirm_block(next_h, raw_slices[0..count], &self.blk_raw) catch {
                 return .error_mismatch;
@@ -1617,13 +1693,14 @@ pub const Runner = struct {
 
         if (!std.meta.eql(w_rep, g_rep)) return .report_mismatch;
 
-        var mined = MinedBlock{ .height = next_h, .tx_len = @intCast(count) };
+        const mined = chain.alloc_block(next_h);
+        mined.tx_len = @intCast(count);
+        const mined_txs = &mined.txs;
         var i: u32 = 0;
         while (i < count) : (i += 1) {
-            mined.txs[i] = StoredTx.from_tx(&blk_txs[i], .{ .added_height = next_h });
+            StoredTx.init_into(&mined_txs[i], &blk_txs[i], .{ .added_height = next_h });
         }
-        self.chain.push_block(mined);
-        assert(self.chain.height == next_h);
+        assert(chain.height == next_h);
         return .none;
     }
 
@@ -1637,13 +1714,15 @@ pub const Runner = struct {
         has_pair: *bool,
     ) void {
         assert(count.* == 0);
-        const active_n = self.oracle.count;
+        const oracle = &self.oracle;
+        const entries = &oracle.entries;
+        const active_n = oracle.count;
         const mode = op.mode % 5;
         if (active_n > 0 and mode == 0) {
             // Same-block ancestor + descendant pair (or root tx if flat).
             if (self.find_child_slot(op.arg)) |cslot| {
-                const pid = self.oracle.entries[cslot].parents[0];
-                const pslot = self.oracle.find_txid(pid).?;
+                const ce = &entries[cslot];
+                const pslot = oracle.find_txid(ce.parents[0]).?;
                 self.append_pool_tx(pslot, blk_txs, raw_slices, count);
                 self.append_pool_tx(cslot, blk_txs, raw_slices, count);
                 has_pair.* = true;
@@ -1654,10 +1733,9 @@ pub const Runner = struct {
         } else if (active_n > 0 and mode == 1) {
             // Same-block parent confirm + conflicting sibling replacing pooled child!
             if (self.find_child_slot(op.arg)) |cslot| {
-                const pid = self.oracle.entries[cslot].parents[0];
-                self.append_pool_tx(self.oracle.find_txid(pid).?, blk_txs, raw_slices, count);
-                const c_raw = self.oracle.entries[cslot].raw_slice();
-                const c_dec = tx.Tx.decode(c_raw) catch unreachable;
+                const ce = &entries[cslot];
+                self.append_pool_tx(oracle.find_txid(ce.parents[0]).?, blk_txs, raw_slices, count);
+                const c_dec = tx.Tx.decode(ce.raw_slice()) catch unreachable;
                 var r = c.Reader.init(c_dec.inputs) catch unreachable;
                 const first_in = tx.Input.read(&r) catch unreachable;
                 const spec: TxSpec = .{
@@ -1670,7 +1748,7 @@ pub const Runner = struct {
         } else if (active_n > 0 and mode == 2) {
             // External double-spend conflicting with a pooled tx's outpoint or nullifier.
             const slot = self.nth_active_slot(op.arg % active_n);
-            const e = &self.oracle.entries[slot];
+            const e = &entries[slot];
             if (e.conflict_len > 0) {
                 const key = e.conflicts[op.parent_sel % e.conflict_len];
                 self.append_conflict_tx(key, seq, blk_txs, raw_slices, count);
@@ -1678,12 +1756,15 @@ pub const Runner = struct {
         } else if (active_n > 0 and mode == 3) {
             // Same-txid, different-auth confirmation of a pooled v5/v6 tx (preserves children!).
             const slot = self.nth_active_slot(op.arg % active_n);
-            const orig = tx.Tx.decode(self.oracle.entries[slot].raw_slice()) catch unreachable;
+            const e = &entries[slot];
+            const orig = tx.Tx.decode(e.raw_slice()) catch unreachable;
             if (orig.version >= 5 and orig.input_count > 0) {
                 if (self.rebuild_with_script_sig(&orig, "\x53\x75")) |rebuilt| {
                     const idx_n = count.*;
-                    @memcpy(self.blk_tx_bufs[idx_n][0..rebuilt.len], rebuilt);
-                    raw_slices[idx_n] = self.blk_tx_bufs[idx_n][0..rebuilt.len];
+                    const bufs = &self.blk_tx_bufs;
+                    const dst = &bufs[idx_n];
+                    @memcpy(dst[0..rebuilt.len], rebuilt);
+                    raw_slices[idx_n] = dst[0..rebuilt.len];
                     blk_txs[idx_n] = tx.Tx.decode(raw_slices[idx_n]) catch unreachable;
                     count.* += 1;
                 } else |_| {}
@@ -1702,10 +1783,15 @@ pub const Runner = struct {
         count: *u32,
     ) void {
         assert(count.* < max_block_txs);
-        const raw = self.oracle.entries[slot].raw_slice();
+        const oracle = &self.oracle;
+        const entries = &oracle.entries;
+        const e = &entries[slot];
+        const raw = e.raw_slice();
         const idx_n = count.*;
-        @memcpy(self.blk_tx_bufs[idx_n][0..raw.len], raw);
-        raw_slices[idx_n] = self.blk_tx_bufs[idx_n][0..raw.len];
+        const bufs = &self.blk_tx_bufs;
+        const dst = &bufs[idx_n];
+        @memcpy(dst[0..raw.len], raw);
+        raw_slices[idx_n] = dst[0..raw.len];
         blk_txs[idx_n] = tx.Tx.decode(raw_slices[idx_n]) catch unreachable;
         count.* += 1;
         assert(count.* <= max_block_txs);
@@ -1720,7 +1806,8 @@ pub const Runner = struct {
     ) void {
         assert(count.* < max_block_txs);
         const idx_n = count.*;
-        const raw = build_tx(&self.blk_tx_bufs[idx_n], spec) catch unreachable;
+        const bufs = &self.blk_tx_bufs;
+        const raw = build_tx(&bufs[idx_n], spec) catch unreachable;
         raw_slices[idx_n] = raw;
         blk_txs[idx_n] = tx.Tx.decode(raw) catch unreachable;
         count.* += 1;
@@ -1736,6 +1823,7 @@ pub const Runner = struct {
         count: *u32,
     ) void {
         assert(count.* < max_block_txs);
+        const chain = &self.chain;
         const tag: u8 = @truncate(0xc0 +% seq);
         if (key[0] == 0) {
             const prev = tx.OutPoint{
@@ -1747,7 +1835,7 @@ pub const Runner = struct {
         } else {
             const nf = key[1..33].*;
             const dummy_in = tx.OutPoint{
-                .hash = make_hash(0xdd, self.chain.next_utxo + seq),
+                .hash = make_hash(0xdd, chain.next_utxo + seq),
                 .index = 0,
             };
             const spec: TxSpec = switch (key[0]) {
@@ -1768,6 +1856,10 @@ pub const Runner = struct {
     fn exec_reorg_rollback(self: *Runner, pool: *txpool.Pool, op: Op, seq: u32) FailureClass {
         const chain = &self.chain;
         const blocks = &chain.blocks;
+        const oracle = &self.oracle;
+        const entries = &oracle.entries;
+        const replay_lost = &self.replay_lost;
+        const replay_pool = &self.replay_pool;
         if (chain.depth == 0) return .none;
         const rollback_n: u32 = 1 + (@as(u32, op.arg) % chain.depth);
         assert(rollback_n >= 1 and rollback_n <= chain.depth);
@@ -1778,21 +1870,22 @@ pub const Runner = struct {
         var b: u32 = start_b;
         while (b < chain.depth) : (b += 1) {
             const item = &blocks[b];
+            const item_txs = &item.txs;
             var j: u32 = 0;
             while (j < item.tx_len) : (j += 1) {
-                self.replay_lost[lost_n] = item.txs[j];
+                @memcpy(std.mem.asBytes(&replay_lost[lost_n]), std.mem.asBytes(&item_txs[j]));
                 lost_n += 1;
             }
         }
         // 2. Capture surviving pooled txs in sequence order before clearing.
         var ord_buf: [max_pool]c.Hash = undefined;
-        const ord = self.oracle.ordered_txids(&ord_buf);
+        const ord = oracle.ordered_txids(&ord_buf);
         var pool_n: u32 = 0;
         for (ord) |tid| {
-            const slot = self.oracle.find_txid(tid).?;
-            const e = &self.oracle.entries[slot];
+            const slot = oracle.find_txid(tid).?;
+            const e = &entries[slot];
             const dec = tx.Tx.decode(e.raw_slice()) catch return .reorg_mismatch;
-            self.replay_pool[pool_n] = StoredTx.from_tx(&dec, .{
+            StoredTx.init_into(&replay_pool[pool_n], &dec, .{
                 .fee = e.fee,
                 .added_height = e.added_height,
                 .added_time = e.added_time,
@@ -1811,30 +1904,32 @@ pub const Runner = struct {
         // 4. Clear pool (as Pending.update does on reorg/rollback) and replay disconnected
         //    branch txs first, then surviving pooled txs at `new_height + 1`.
         pool.clear();
-        self.oracle.clear();
+        oracle.clear();
         const replay_h = chain.height + 1;
-        if (self.replay_slice(pool, self.replay_lost[0..lost_n], replay_h) != .none) {
+        if (self.replay_slice(pool, replay_lost[0..lost_n], replay_h) != .none) {
             return .reorg_mismatch;
         }
-        if (self.replay_slice(pool, self.replay_pool[0..pool_n], replay_h) != .none) {
+        if (self.replay_slice(pool, replay_pool[0..pool_n], replay_h) != .none) {
             return .reorg_mismatch;
         }
-        assert(pool.stats().tx_count == self.oracle.count);
+        assert(pool.stats().tx_count == oracle.count);
         return .none;
     }
 
     fn mine_winning_branch(self: *Runner, win_blocks: u32, lost_n: u32, op: Op, seq: u32) void {
         const chain = &self.chain;
+        const replay_lost = &self.replay_lost;
         assert(win_blocks <= 3);
         var w: u32 = 0;
         while (w < win_blocks) : (w += 1) {
             const h = chain.height + 1;
-            var blk = MinedBlock{ .height = h, .tx_len = 0 };
+            const blk = chain.alloc_block(h);
+            const blk_txs = &blk.txs;
             if (w == 0 and lost_n > 0) {
-                const first = &self.replay_lost[0];
+                const first = &replay_lost[0];
                 if (op.flag) {
                     // Re-confirm first losing tx on winning branch (tests AlreadyConfirmed skip).
-                    blk.txs[0] = first.*;
+                    @memcpy(std.mem.asBytes(&blk_txs[0]), std.mem.asBytes(first));
                     blk.tx_len = 1;
                 } else if (first.conflict_len > 0) {
                     // Confirm a double-spend conflicting with the first losing tx.
@@ -1849,12 +1944,11 @@ pub const Runner = struct {
                         &tmp_n,
                     );
                     if (tmp_n == 1) {
-                        blk.txs[0] = StoredTx.from_tx(&tmp_txs[0], .{ .added_height = h });
+                        StoredTx.init_into(&blk_txs[0], &tmp_txs[0], .{ .added_height = h });
                         blk.tx_len = 1;
                     }
                 }
             }
-            chain.push_block(blk);
         }
         assert(w == win_blocks);
     }
@@ -1866,22 +1960,27 @@ pub const Runner = struct {
         replay_height: u32,
     ) FailureClass {
         assert(items.len <= max_replay);
+        const chain = &self.chain;
+        const oracle = &self.oracle;
         for (items) |*st| {
-            if (self.chain.is_confirmed_txid(st.ids.txid)) continue;
-            if (self.chain.conflicts_with_chain(st)) continue;
+            if (chain.is_confirmed_txid(st.ids.txid)) continue;
+            if (chain.conflicts_with_chain(st)) continue;
             const res = self.compare_insert(pool, st.raw_slice(), st.meta, replay_height);
             if (res != .none) return res;
         }
-        assert(self.oracle.count <= max_pool);
+        assert(oracle.count <= max_pool);
         return .none;
     }
 
     fn nth_active_slot(self: *const Runner, n: u32) u32 {
-        assert(n < self.oracle.count);
+        const oracle = &self.oracle;
+        const entries = &oracle.entries;
+        assert(n < oracle.count);
         var rem = n;
         var i: u32 = 0;
         while (i < max_pool) : (i += 1) {
-            if (!self.oracle.entries[i].active) continue;
+            const e = &entries[i];
+            if (!e.active) continue;
             if (rem == 0) return i;
             rem -= 1;
         }
@@ -1889,11 +1988,14 @@ pub const Runner = struct {
     }
 
     fn find_child_slot(self: *const Runner, hint: u8) ?u32 {
-        assert(self.oracle.count <= max_pool);
+        const oracle = &self.oracle;
+        const entries = &oracle.entries;
+        assert(oracle.count <= max_pool);
         var i: u32 = 0;
         while (i < max_pool) : (i += 1) {
             const slot = (@as(u32, hint) + i) % max_pool;
-            if (self.oracle.entries[slot].active and self.oracle.entries[slot].parent_len > 0) {
+            const e = &entries[slot];
+            if (e.active and e.parent_len > 0) {
                 return slot;
             }
         }
@@ -1903,9 +2005,10 @@ pub const Runner = struct {
 
     fn find_unspent_vout(self: *const Runner, parent: *const OracleEntry) ?u32 {
         assert(parent.active);
+        const oracle = &self.oracle;
         var v: u32 = 0;
         while (v < parent.output_count) : (v += 1) {
-            if (self.oracle.find_conflict_owner(idx.outpoint(parent.ids.txid, v)) == null) {
+            if (oracle.find_conflict_owner(idx.outpoint(parent.ids.txid, v)) == null) {
                 return v;
             }
         }

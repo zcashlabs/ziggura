@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check large x86-64 frames in Zig Debug builds. This bounds individual frames only."""
+"""Check x86-64 Debug prologues for large stack adjustments, one function at a time."""
 import argparse
 from pathlib import Path
 import re
@@ -38,6 +38,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable", type=Path)
     parser.add_argument("--limit", type=int, default=512 * 1024)
+    parser.add_argument("--project-limit", type=int, default=192 * 1024)
     args = parser.parse_args()
     with args.executable.open("rb") as binary:
         header = binary.read(20)
@@ -46,11 +47,22 @@ def main():
     entries = sorted(frames(args.executable), reverse=True)
     if not entries or not any(name.startswith("main.") for _, name in entries):
         parser.error("no application frames found, supply the unstripped Debug binary")
+    # Zig qualifies unstripped symbols with the declaring file. Keep the general
+    # limit for the standard library, including the unrolled SHA and BLAKE rounds.
+    source = Path(__file__).resolve().parents[1] / "src"
+    modules = {p.stem for p in source.rglob("*.zig")}
+    project = [(size, name) for size, name in entries if name.partition(".")[0] in modules]
+    if not project or not any(name.startswith("main.") for _, name in project):
+        parser.error("could not identify project symbols, run from a source checkout")
     for size, name in entries[:10]:
         print(f"{size:>9} bytes  {name}")
     if entries[0][0] > args.limit:
         raise SystemExit(f"frame larger than {args.limit} bytes")
-    print(f"PASS {len(entries)} stack adjustments checked")
+    size, name = project[0]
+    print(f"Project maximum {size} bytes in {name}, limit {args.project_limit}")
+    if size > args.project_limit:
+        raise SystemExit(f"project frame larger than {args.project_limit} bytes in {name}")
+    print(f"PASS {len(entries)} stack adjustments checked, {len(project)} project adjustments")
 
 
 if __name__ == "__main__":

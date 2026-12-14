@@ -664,11 +664,12 @@ const RefModel = struct {
 
     fn add_coin(self: *RefModel, coin: ModelCoin) ?u16 {
         if (self.coin_len >= max_model_coins) return null;
+        const coins = &self.coins;
         const slot: u16 = @intCast(self.coin_len);
-        self.coins[slot] = coin;
+        coins[slot] = coin;
         self.coin_len += 1;
         assert(self.coin_len <= max_model_coins);
-        assert(self.coins[slot].live);
+        assert(coins[slot].live);
         return slot;
     }
 
@@ -681,11 +682,12 @@ const RefModel = struct {
         want_unconfirmed: bool,
         pick: u16,
     ) ?u16 {
+        const coins = &self.coins;
         var matches: [max_model_coins]u16 = undefined;
         var n: u32 = 0;
         const next_h = self.height + 1;
         for (0..self.coin_len) |i| {
-            const cn = &self.coins[i];
+            const cn = &coins[i];
             if (!cn.live or cn.spent_in_pool or cn.is_pq != is_pq) continue;
             if (cn.bonsai_only != want_bonsai) continue;
             if (cn.coinbase != want_coinbase) continue;
@@ -705,10 +707,11 @@ const RefModel = struct {
     }
 
     fn find_spent_coin(self: *const RefModel, pick: u16) ?u16 {
+        const coins = &self.coins;
         var matches: [max_model_coins]u16 = undefined;
         var n: u32 = 0;
         for (0..self.coin_len) |i| {
-            const cn = &self.coins[i];
+            const cn = &coins[i];
             if (cn.live and cn.spent_in_pool and !cn.bonsai_only and !cn.coinbase) {
                 matches[n] = @intCast(i);
                 n += 1;
@@ -721,10 +724,11 @@ const RefModel = struct {
     }
 
     fn find_active_tx(self: *const RefModel, pick: u16) ?u16 {
+        const txs = &self.txs;
         var matches: [max_model_txs]u16 = undefined;
         var n: u32 = 0;
         for (0..self.tx_len) |i| {
-            if (self.txs[i].active) {
+            if (txs[i].active) {
                 matches[n] = @intCast(i);
                 n += 1;
             }
@@ -747,40 +751,38 @@ const RefModel = struct {
         pq_keys: []const u8,
     ) ?u16 {
         if (self.tx_len >= max_model_txs or raw.len > 2048) return null;
+        const coins = &self.coins;
         const tx_slot: u16 = @intCast(self.tx_len);
-        var entry: ModelTx = .{
-            .active = true,
-            .txid = ids.txid,
-            .auth = ids.auth,
-            .fee = fee,
-            .raw_len = @intCast(raw.len),
-            .spent_count = @intCast(spent_slots.len),
-        };
+        const entry = &(&self.txs)[tx_slot];
+        entry.active = true;
+        entry.txid = ids.txid;
+        entry.auth = ids.auth;
+        entry.fee = fee;
+        entry.raw_len = @intCast(raw.len);
+        entry.spent_coins = .{ 0xffff, 0xffff };
+        entry.spent_count = @intCast(spent_slots.len);
+        entry.parent_txs = .{ 0xffff, 0xffff };
+        entry.parent_count = 0;
         @memcpy(entry.raw[0..raw.len], raw);
         for (spent_slots, 0..) |cs, k| {
             entry.spent_coins[k] = cs;
-            assert(self.coins[cs].live and !self.coins[cs].spent_in_pool);
-            self.coins[cs].spent_in_pool = true;
-            const owner = self.coins[cs].owner_tx;
+            assert(coins[cs].live and !coins[cs].spent_in_pool);
+            coins[cs].spent_in_pool = true;
+            const owner = coins[cs].owner_tx;
             if (owner != 0xffff) {
                 var dup = false;
-                for (0..entry.parent_count) |p| {
-                    if (entry.parent_txs[p] == owner) dup = true;
-                }
+                for (entry.parent_txs[0..entry.parent_count]) |ptx| dup = dup or (ptx == owner);
                 if (!dup) {
                     entry.parent_txs[entry.parent_count] = owner;
                     entry.parent_count += 1;
                 }
             }
         }
-        self.txs[tx_slot] = entry;
         self.tx_len += 1;
         self.active_txs += 1;
         for (leg_vals, leg_keys, 0..) |val, kidx, out_i| {
             _ = self.add_coin(.{
                 .live = true,
-                .confirmed = false,
-                .is_pq = false,
                 .hash = ids.txid,
                 .index = @intCast(out_i),
                 .amount = val,
@@ -792,7 +794,6 @@ const RefModel = struct {
         for (pq_vals, pq_keys, 0..) |val, kidx, pq_i| {
             _ = self.add_coin(.{
                 .live = true,
-                .confirmed = false,
                 .is_pq = true,
                 .hash = ids.txid,
                 .index = @intCast(leg_vals.len + pq_i),
@@ -927,8 +928,14 @@ const Workspace = struct {
 
     fn open_case(self: *Workspace, setup_seed: u64) void {
         self.ensure_keys();
-        self.ledger_ws.init();
-        self.pool = self.pool_mem.init();
+        const ledger_ws = &self.ledger_ws;
+        const pool_mem = &self.pool_mem;
+        const idx_mem = &self.idx_mem;
+        const confirmed = &self.confirmed;
+        const state = &self.state;
+        const model = &self.model;
+        ledger_ws.init();
+        self.pool = pool_mem.init();
         var rng = seed_mod.Random{ .state = setup_seed };
         const use_testnet = (rng.next() & 1) == 1;
         const network: rules.Network = if (use_testnet) .testnet else .regtest;
@@ -937,24 +944,27 @@ const Workspace = struct {
         const height = base_h + rng.below(40);
 
         const chain = headers.Chain.init(network) catch unreachable;
-        self.confirmed = self.idx_mem.init(chain.tip);
-        self.state = main_ledger.State.init_profile(network, &self.confirmed, modern) catch
-            unreachable;
-        self.state.chain.height = height;
-        self.state.balances[0] = 500_000_000;
-        self.model.reset(network, height);
+        confirmed.* = idx_mem.init(chain.tip);
+        state.* = main_ledger.State.init_profile(network, confirmed, modern) catch unreachable;
+        const state_chain = &state.chain;
+        state_chain.height = height;
+        state.balances[0] = 500_000_000;
+        model.reset(network, height);
         self.seed_initial_coins(&rng);
-        assert(self.confirmed.state == .published);
-        assert(self.model.coin_len == 7);
+        assert(confirmed.state == .published);
+        assert(model.coin_len == 7);
     }
 
     fn seed_initial_coins(self: *Workspace, rng: *seed_mod.Random) void {
+        const chain = &self.state.chain;
+        const confirmed = &self.confirmed;
+        const model = &self.model;
         var src: c.Hash = undefined;
         rng.fill(&src);
-        const h = self.state.chain.height;
+        const h = chain.height;
         const mature_h = h - 105;
         const immature_h = h - 40;
-        const tip = self.state.chain.tip;
+        const tip = chain.tip;
 
         // 0, 1: regular legacy; 2: mature coinbase; 3: immature coinbase.
         for (0..4) |i| {
@@ -964,7 +974,7 @@ const Workspace = struct {
             const oh: u32 = if (i == 3) immature_h else mature_h;
             const amt: u64 = 20_000_000 + @as(u64, @intCast(i)) * 5_000_000;
             fix.seed_legacy_utxo(
-                &self.confirmed,
+                confirmed,
                 tip,
                 src,
                 @intCast(i),
@@ -973,7 +983,7 @@ const Workspace = struct {
                 is_cb,
                 &spk,
             ) catch unreachable;
-            _ = self.model.add_coin(.{
+            _ = model.add_coin(.{
                 .live = true,
                 .confirmed = true,
                 .coinbase = is_cb,
@@ -985,15 +995,17 @@ const Workspace = struct {
             });
         }
         self.seed_initial_pq_coins(src, mature_h, tip);
-        assert(self.confirmed.live >= 7);
+        assert(confirmed.live >= 7);
     }
 
     fn seed_initial_pq_coins(self: *Workspace, src: c.Hash, mature_h: u32, tip: c.Hash) void {
+        const confirmed = &self.confirmed;
+        const model = &self.model;
         for (0..2) |j| {
             const k: u8 = @intCast(j % key_slots);
             const idx_n: u32 = @intCast(4 + j);
             fix.seed_pq_utxo_ns9(
-                &self.confirmed,
+                confirmed,
                 tip,
                 src,
                 idx_n,
@@ -1002,7 +1014,7 @@ const Workspace = struct {
                 false,
                 self.pq_commits[k],
             ) catch unreachable;
-            _ = self.model.add_coin(.{
+            _ = model.add_coin(.{
                 .live = true,
                 .confirmed = true,
                 .is_pq = true,
@@ -1014,7 +1026,7 @@ const Workspace = struct {
             });
         }
         fix.seed_pq_utxo_ns9(
-            &self.confirmed,
+            confirmed,
             tip,
             src,
             6,
@@ -1023,7 +1035,7 @@ const Workspace = struct {
             false,
             self.bonsai_commit,
         ) catch unreachable;
-        _ = self.model.add_coin(.{
+        _ = model.add_coin(.{
             .live = true,
             .confirmed = true,
             .is_pq = true,
@@ -1033,11 +1045,13 @@ const Workspace = struct {
             .amount = 20_000_000,
             .origin_height = mature_h,
         });
-        assert(self.model.coin_len == 7);
-        assert(self.confirmed.state == .published);
+        assert(model.coin_len == 7);
+        assert(confirmed.state == .published);
     }
 
     fn eval(self: *Workspace, prog: *const AdmissionProgram) FailureClass {
+        const pool = &self.pool;
+        const confirmed = &self.confirmed;
         self.open_case(prog.setup_seed);
         var hasher = c.hash_init("V7AdmTraceDigest".*);
         for (0..prog.len) |step_i| {
@@ -1050,22 +1064,24 @@ const Workspace = struct {
             if (fc != .none) return fc;
             const mc = self.verify_pool_matches_model();
             if (mc != .none) return mc;
-            const tag_b = [_]u8{ @intFromEnum(prog.ops[step_i].kind), @truncate(self.pool.count) };
+            const tag_b = [_]u8{ @intFromEnum(prog.ops[step_i].kind), @truncate(pool.count) };
             hasher.update(&tag_b);
         }
         hasher.final(&self.last_digest);
-        assert(self.confirmed.state != .preparing);
+        assert(confirmed.state != .preparing);
         return .none;
     }
 
     fn verify_pool_matches_model(self: *const Workspace) FailureClass {
-        self.pool.check_invariants();
-        if (self.pool.count != self.model.active_txs) return .pool_model_mismatch;
+        const pool = &self.pool;
+        const model = &self.model;
+        pool.check_invariants();
+        if (pool.count != model.active_txs) return .pool_model_mismatch;
         // Eviction retires a model slot. Re-admitting the same signed bytes uses a new
         // slot with the same wtxid. Only active slots contribute to pool membership.
         var live: u32 = 0;
-        const txs = &self.model.txs;
-        for (txs[0..self.model.tx_len], 0..) |*mt, i| {
+        const txs = &model.txs;
+        for (txs[0..model.tx_len], 0..) |*mt, i| {
             if (!mt.active) continue;
             for (txs[0..i]) |*prior| {
                 if (prior.active and std.mem.eql(u8, &prior.txid, &mt.txid)) {
@@ -1073,31 +1089,32 @@ const Workspace = struct {
                 }
             }
             live += 1;
-            const present = self.pool.contains_wtxid(.{ .txid = mt.txid, .auth = mt.auth });
+            const present = pool.contains_wtxid(.{ .txid = mt.txid, .auth = mt.auth });
             if (!present) return .pool_model_mismatch;
-            const view = self.pool.get(mt.txid) orelse return .pool_model_mismatch;
+            const view = pool.get(mt.txid) orelse return .pool_model_mismatch;
             if (view.fee != mt.fee or view.parent_count != mt.parent_count) {
                 return .pool_model_mismatch;
             }
         }
-        if (live != self.pool.count) return .pool_model_mismatch;
-        const coins = &self.model.coins;
-        for (coins[0..self.model.coin_len]) |*cn| {
+        if (live != pool.count) return .pool_model_mismatch;
+        const coins = &model.coins;
+        for (coins[0..model.coin_len]) |*cn| {
             if (!cn.live or cn.confirmed) continue;
             const pt: tx.OutPoint = .{ .hash = cn.hash, .index = cn.index };
             const unspent = if (cn.is_pq)
-                self.pool.has_unspent_pq_output(pt)
+                pool.has_unspent_pq_output(pt)
             else
-                self.pool.has_unspent_output(pt);
+                pool.has_unspent_output(pt);
             if (unspent != !cn.spent_in_pool) return .pool_model_mismatch;
         }
-        assert(self.pool.count == self.model.active_txs);
+        assert(pool.count == model.active_txs);
         return .none;
     }
 
     fn exec_op(self: *Workspace, op: Op) FailureClass {
+        const confirmed = &self.confirmed;
         assert(@intFromEnum(op.kind) <= @intFromEnum(OpKind.neg_different_auth));
-        assert(self.confirmed.state != .preparing);
+        assert(confirmed.state != .preparing);
         return switch (op.kind) {
             .spend_legacy => self.op_spend_legacy(op, false),
             .validate_then_submit => self.op_spend_legacy(op, true),
@@ -1125,27 +1142,30 @@ const Workspace = struct {
         raw: []const u8,
         expected: adm.Error,
     ) FailureClass {
-        const idx_snap = fix.IndexSnapshot.capture(&self.confirmed);
-        const pool_snap = fix.PoolSnapshot.capture(&self.pool);
-        const res = self.adm_ws.submit(
-            &self.pool,
-            &self.confirmed,
+        const confirmed = &self.confirmed;
+        const pool = &self.pool;
+        const adm_ws = &self.adm_ws;
+        const idx_snap = fix.IndexSnapshot.capture(confirmed);
+        const pool_snap = fix.PoolSnapshot.capture(pool);
+        const res = adm_ws.submit(
+            pool,
+            confirmed,
             &self.state,
             &self.ledger_ws,
             raw,
             1_750_000_000,
         );
-        if (!self.confirmed.stamp.same(idx_snap.stamp) or
-            self.confirmed.live != idx_snap.live or
-            self.confirmed.used != idx_snap.used or
-            self.confirmed.state == .preparing)
+        if (!confirmed.stamp.same(idx_snap.stamp) or
+            confirmed.live != idx_snap.live or
+            confirmed.used != idx_snap.used or
+            confirmed.state == .preparing)
         {
             return .index_mutated;
         }
-        const after_pool = self.pool.stats();
+        const after_pool = pool.stats();
         if (!std.meta.eql(pool_snap.stats, after_pool) or
-            self.pool.body_tail != pool_snap.body_tail or
-            self.pool.next_sequence != pool_snap.next_sequence)
+            pool.body_tail != pool_snap.body_tail or
+            pool.next_sequence != pool_snap.next_sequence)
         {
             return .pool_mutated;
         }
@@ -1153,85 +1173,89 @@ const Workspace = struct {
             return .admission_unexpected_accept;
         } else |err| {
             if (err != expected) return .admission_error_mismatch;
-            assert(self.pool.count == pool_snap.stats.tx_count);
+            assert(pool.count == pool_snap.stats.tx_count);
             return .none;
         }
     }
 
     fn op_spend_legacy(self: *Workspace, op: Op, pre_validate: bool) FailureClass {
-        const cs = self.model.find_spendable(false, false, false, false, false, op.pick_a) orelse
+        const model = &self.model;
+        const pool = &self.pool;
+        const confirmed = &self.confirmed;
+        const adm_ws = &self.adm_ws;
+        const cs = model.find_spendable(false, false, false, false, false, op.pick_a) orelse
             return .none;
-        const coin = self.model.coins[cs];
+        const coin = (&model.coins)[cs];
         const fee: u64 = 3_000 + @as(u64, op.fee_extra % 10_000);
         const rem = coin.amount - fee;
         const k0: u8 = op.key_idx % key_slots;
         const k1: u8 = (k0 + 1) % key_slots;
         const spk0 = fix.p2pkh_script(secret_keys[k0]);
         const make_both = (op.out_flags & 1) == 1 and rem >= 400_000;
-        const leg_vals_both = [1]u64{rem / 2};
-        const leg_vals_one = [1]u64{rem};
-        const pq_vals_both = [1]u64{rem - rem / 2};
         const leg_val: u64 = if (make_both) rem / 2 else rem;
         const pq_val: u64 = rem - rem / 2;
         const leg_out = [_]fix.LegacyOutSpec{.{ .value = leg_val, .script = &spk0 }};
-        const pq_commit = self.pq_commits[k1];
-        const pq_out_arr = [_]fix.PqOutSpec{.{ .value = pq_val, .commitment = pq_commit }};
-        const pq_slice: []const fix.PqOutSpec = if (make_both) &pq_out_arr else &.{};
+        const pq_out = [_]fix.PqOutSpec{.{ .value = pq_val, .commitment = self.pq_commits[k1] }};
         const raw = fix.sign_v7_p2pkh(&self.tx_buf, .{
             .prev_hash = coin.hash,
             .prev_index = coin.index,
             .spent_value = coin.amount,
             .sk_u64 = secret_keys[coin.key_idx],
             .leg_out = &leg_out,
-            .pq_out = pq_slice,
+            .pq_out = if (make_both) &pq_out else &.{},
             .fee = fee,
-            .expiry = self.state.chain.height + 50,
+            .expiry = (&self.state.chain).height + 50,
         }) catch return .admission_unexpected_reject;
-
-        const idx_snap = fix.IndexSnapshot.capture(&self.confirmed);
+        const idx_snap = fix.IndexSnapshot.capture(confirmed);
         if (pre_validate) {
-            const ps = fix.PoolSnapshot.capture(&self.pool);
-            _ = self.adm_ws.validate_only(
-                &self.pool,
-                &self.confirmed,
+            const ps = fix.PoolSnapshot.capture(pool);
+            _ = adm_ws.validate_only(
+                pool,
+                confirmed,
                 &self.state,
                 &self.ledger_ws,
                 raw,
                 1_750_000_000,
                 .{},
             ) catch return .admission_unexpected_reject;
-            if (!std.meta.eql(ps.stats, self.pool.stats())) return .pool_mutated;
+            if (!std.meta.eql(ps.stats, pool.stats())) return .pool_mutated;
         }
-        const rec = self.adm_ws.submit(
-            &self.pool,
-            &self.confirmed,
+        const rec = adm_ws.submit(
+            pool,
+            confirmed,
             &self.state,
             &self.ledger_ws,
             raw,
             1_750_000_000,
         ) catch return .admission_unexpected_reject;
-        if (!self.confirmed.stamp.same(idx_snap.stamp) or self.confirmed.live != idx_snap.live) {
+        if (!confirmed.stamp.same(idx_snap.stamp) or confirmed.live != idx_snap.live) {
             return .index_mutated;
         }
         if (rec.pricing.paid_fee != fee or rec.stats.fees != fee) return .accounting_mismatch;
-        _ = self.model.record_admitted(
+        const leg_vals = [1]u64{leg_val};
+        const pq_vals = [1]u64{pq_val};
+        _ = model.record_admitted(
             rec.ids,
             fee,
             raw,
             &.{cs},
-            if (make_both) &leg_vals_both else &leg_vals_one,
+            &leg_vals,
             &.{k0},
-            if (make_both) &pq_vals_both else &.{},
+            if (make_both) &pq_vals else &.{},
             if (make_both) &.{k1} else &.{},
         );
-        assert(self.pool.contains_wtxid(rec.ids));
+        assert(pool.contains_wtxid(rec.ids));
         return .none;
     }
 
     fn op_spend_pq(self: *Workspace, op: Op) FailureClass {
-        const cs = self.model.find_spendable(true, false, false, false, false, op.pick_a) orelse
+        const model = &self.model;
+        const pool = &self.pool;
+        const confirmed = &self.confirmed;
+        const adm_ws = &self.adm_ws;
+        const cs = model.find_spendable(true, false, false, false, false, op.pick_a) orelse
             return .none;
-        const coin = self.model.coins[cs];
+        const coin = (&model.coins)[cs];
         const fee: u64 = 4_000 + @as(u64, op.fee_extra % 10_000);
         const rem = coin.amount - fee;
         const k0: u8 = op.key_idx % key_slots;
@@ -1246,23 +1270,23 @@ const Workspace = struct {
             .leg_out = if (to_pq) &.{} else &leg_arr,
             .pq_out = if (to_pq) &pq_arr else &.{},
             .fee = fee,
-            .expiry = self.state.chain.height + 50,
+            .expiry = (&self.state.chain).height + 50,
         }) catch return .admission_unexpected_reject;
 
-        const idx_snap = fix.IndexSnapshot.capture(&self.confirmed);
-        const rec = self.adm_ws.submit(
-            &self.pool,
-            &self.confirmed,
+        const idx_snap = fix.IndexSnapshot.capture(confirmed);
+        const rec = adm_ws.submit(
+            pool,
+            confirmed,
             &self.state,
             &self.ledger_ws,
             raw,
             1_750_000_000,
         ) catch return .admission_unexpected_reject;
-        if (!self.confirmed.stamp.same(idx_snap.stamp) or self.confirmed.live != idx_snap.live) {
+        if (!confirmed.stamp.same(idx_snap.stamp) or confirmed.live != idx_snap.live) {
             return .index_mutated;
         }
         if (rec.stats.pq_spent != 1 or rec.pricing.paid_fee != fee) return .accounting_mismatch;
-        _ = self.model.record_admitted(
+        _ = model.record_admitted(
             rec.ids,
             fee,
             raw,
@@ -1272,17 +1296,22 @@ const Workspace = struct {
             if (to_pq) &.{rem} else &.{},
             if (to_pq) &.{k0} else &.{},
         );
-        assert(self.pool.contains_wtxid(rec.ids));
+        assert(pool.contains_wtxid(rec.ids));
         return .none;
     }
 
     fn op_spend_mixed(self: *Workspace, op: Op) FailureClass {
-        const ls = self.model.find_spendable(false, false, false, false, false, op.pick_a) orelse
+        const model = &self.model;
+        const coins = &model.coins;
+        const pool = &self.pool;
+        const confirmed = &self.confirmed;
+        const adm_ws = &self.adm_ws;
+        const ls = model.find_spendable(false, false, false, false, false, op.pick_a) orelse
             return .none;
-        const ps = self.model.find_spendable(true, false, false, false, false, op.pick_b) orelse
+        const ps = model.find_spendable(true, false, false, false, false, op.pick_b) orelse
             return .none;
-        const lc = self.model.coins[ls];
-        const pc = self.model.coins[ps];
+        const lc = coins[ls];
+        const pc = coins[ps];
         const fee: u64 = 6_000 + @as(u64, op.fee_extra % 10_000);
         const total = lc.amount + pc.amount - fee;
         const k0: u8 = op.key_idx % key_slots;
@@ -1302,23 +1331,23 @@ const Workspace = struct {
             .leg_out = &.{.{ .value = leg_val, .script = &spk0 }},
             .pq_out = &.{.{ .value = pq_val, .commitment = self.pq_commits[k0] }},
             .fee = fee,
-            .expiry = self.state.chain.height + 50,
+            .expiry = (&self.state.chain).height + 50,
         }) catch return .admission_unexpected_reject;
 
-        const idx_snap = fix.IndexSnapshot.capture(&self.confirmed);
-        const rec = self.adm_ws.submit(
-            &self.pool,
-            &self.confirmed,
+        const idx_snap = fix.IndexSnapshot.capture(confirmed);
+        const rec = adm_ws.submit(
+            pool,
+            confirmed,
             &self.state,
             &self.ledger_ws,
             raw,
             1_750_000_000,
         ) catch return .admission_unexpected_reject;
-        if (!self.confirmed.stamp.same(idx_snap.stamp) or self.confirmed.live != idx_snap.live) {
+        if (!confirmed.stamp.same(idx_snap.stamp) or confirmed.live != idx_snap.live) {
             return .index_mutated;
         }
         if (rec.stats.legacy_spent != 1 or rec.stats.pq_spent != 1) return .accounting_mismatch;
-        _ = self.model.record_admitted(
+        _ = model.record_admitted(
             rec.ids,
             fee,
             raw,
@@ -1328,14 +1357,19 @@ const Workspace = struct {
             &.{pq_val},
             &.{k0},
         );
-        assert(self.pool.contains_wtxid(rec.ids));
+        assert(pool.contains_wtxid(rec.ids));
         return .none;
     }
 
     fn op_spend_mature_cb(self: *Workspace, op: Op) FailureClass {
-        const cs = self.model.find_spendable(false, true, true, false, false, op.pick_a) orelse
+        const model = &self.model;
+        const chain = &self.state.chain;
+        const pool = &self.pool;
+        const confirmed = &self.confirmed;
+        const adm_ws = &self.adm_ws;
+        const cs = model.find_spendable(false, true, true, false, false, op.pick_a) orelse
             return .none;
-        const coin = self.model.coins[cs];
+        const coin = (&model.coins)[cs];
         const fee: u64 = 5_000;
         const rem = coin.amount - fee;
         const k0: u8 = op.key_idx % key_slots;
@@ -1347,33 +1381,34 @@ const Workspace = struct {
             .sk_u64 = secret_keys[coin.key_idx],
             .leg_out = &.{.{ .value = rem, .script = &spk0 }},
             .fee = fee,
-            .expiry = self.state.chain.height + 50,
+            .expiry = chain.height + 50,
         }) catch return .admission_unexpected_reject;
 
-        if (self.state.chain.network != .regtest) {
+        if (chain.network != .regtest) {
             return self.check_submit_expect_err(raw, error.CoinbaseMustShield);
         }
-        const idx_snap = fix.IndexSnapshot.capture(&self.confirmed);
-        const rec = self.adm_ws.submit(
-            &self.pool,
-            &self.confirmed,
+        const idx_snap = fix.IndexSnapshot.capture(confirmed);
+        const rec = adm_ws.submit(
+            pool,
+            confirmed,
             &self.state,
             &self.ledger_ws,
             raw,
             1_750_000_000,
         ) catch return .admission_unexpected_reject;
-        if (!self.confirmed.stamp.same(idx_snap.stamp) or self.confirmed.live != idx_snap.live) {
+        if (!confirmed.stamp.same(idx_snap.stamp) or confirmed.live != idx_snap.live) {
             return .index_mutated;
         }
-        _ = self.model.record_admitted(rec.ids, fee, raw, &.{cs}, &.{rem}, &.{k0}, &.{}, &.{});
-        assert(self.pool.contains_wtxid(rec.ids));
+        _ = model.record_admitted(rec.ids, fee, raw, &.{cs}, &.{rem}, &.{k0}, &.{}, &.{});
+        assert(pool.contains_wtxid(rec.ids));
         return .none;
     }
 
     fn op_neg_immature_cb(self: *Workspace, op: Op) FailureClass {
-        const cs = self.model.find_spendable(false, true, false, false, false, op.pick_a) orelse
+        const model = &self.model;
+        const cs = model.find_spendable(false, true, false, false, false, op.pick_a) orelse
             return .none;
-        const coin = self.model.coins[cs];
+        const coin = (&model.coins)[cs];
         const spk0 = fix.p2pkh_script(secret_keys[0]);
         const raw = fix.sign_v7_p2pkh(&self.tx_buf, .{
             .prev_hash = coin.hash,
@@ -1388,12 +1423,14 @@ const Workspace = struct {
     }
 
     fn op_neg_cross_kind(self: *Workspace, op: Op) FailureClass {
+        const model = &self.model;
+        const coins = &model.coins;
         const leg_to_pq = (op.out_flags & 1) == 0;
         const spk0 = fix.p2pkh_script(secret_keys[0]);
         if (leg_to_pq) {
-            const cs = self.model.find_spendable(true, false, false, false, false, op.pick_a) orelse
+            const cs = model.find_spendable(true, false, false, false, false, op.pick_a) orelse
                 return .none;
-            const coin = self.model.coins[cs];
+            const coin = coins[cs];
             const raw = fix.sign_v7_p2pkh(&self.tx_buf, .{
                 .prev_hash = coin.hash,
                 .prev_index = coin.index,
@@ -1405,9 +1442,9 @@ const Workspace = struct {
             assert(coin.is_pq);
             return self.check_submit_expect_err(raw, error.SpendKindMismatch);
         }
-        const cs = self.model.find_spendable(false, false, false, false, false, op.pick_a) orelse
+        const cs = model.find_spendable(false, false, false, false, false, op.pick_a) orelse
             return .none;
-        const coin = self.model.coins[cs];
+        const coin = coins[cs];
         const raw = fix.build_v7_pq_hashlock(&self.tx_buf, .{
             .prev_hash = coin.hash,
             .prev_index = coin.index,
@@ -1420,8 +1457,9 @@ const Workspace = struct {
     }
 
     fn op_neg_double_spend(self: *Workspace, op: Op) FailureClass {
-        const cs = self.model.find_spent_coin(op.pick_a) orelse return .none;
-        const coin = self.model.coins[cs];
+        const model = &self.model;
+        const cs = model.find_spent_coin(op.pick_a) orelse return .none;
+        const coin = (&model.coins)[cs];
         const spk0 = fix.p2pkh_script(secret_keys[0]);
         const raw = if (!coin.is_pq)
             fix.sign_v7_p2pkh(&self.tx_buf, .{
@@ -1445,9 +1483,10 @@ const Workspace = struct {
     }
 
     fn op_neg_zero_fee(self: *Workspace, op: Op) FailureClass {
-        const cs = self.model.find_spendable(false, false, false, false, false, op.pick_a) orelse
+        const model = &self.model;
+        const cs = model.find_spendable(false, false, false, false, false, op.pick_a) orelse
             return .none;
-        const coin = self.model.coins[cs];
+        const coin = (&model.coins)[cs];
         const spk0 = fix.p2pkh_script(secret_keys[0]);
         const raw = fix.sign_v7_p2pkh(&self.tx_buf, .{
             .prev_hash = coin.hash,
@@ -1462,9 +1501,11 @@ const Workspace = struct {
     }
 
     fn op_neg_bad_auth(self: *Workspace, op: Op) FailureClass {
+        const model = &self.model;
+        const coins = &model.coins;
         const spk0 = fix.p2pkh_script(secret_keys[0]);
         if ((op.out_flags & 1) == 0) {
-            const cs = self.model.find_spendable(
+            const cs = model.find_spendable(
                 false,
                 false,
                 false,
@@ -1472,7 +1513,7 @@ const Workspace = struct {
                 false,
                 op.pick_a,
             ) orelse return .none;
-            const coin = self.model.coins[cs];
+            const coin = coins[cs];
             const raw = fix.sign_v7_p2pkh(&self.tx_buf, .{
                 .prev_hash = coin.hash,
                 .prev_index = coin.index,
@@ -1488,9 +1529,9 @@ const Workspace = struct {
             assert(off < raw.len);
             return self.check_submit_expect_err(raw, error.EvalFalse);
         }
-        const cs = self.model.find_spendable(true, false, false, false, false, op.pick_a) orelse
+        const cs = model.find_spendable(true, false, false, false, false, op.pick_a) orelse
             return .none;
-        const coin = self.model.coins[cs];
+        const coin = coins[cs];
         const wrong_k: u8 = (coin.key_idx + 1) % key_slots;
         const raw = fix.build_v7_pq_hashlock(&self.tx_buf, .{
             .prev_hash = coin.hash,
@@ -1504,13 +1545,13 @@ const Workspace = struct {
     }
 
     fn op_neg_bad_bonsai(self: *Workspace, op: Op) FailureClass {
-        const cs = self.model.find_spendable(true, false, false, true, false, op.pick_a) orelse
+        const model = &self.model;
+        const cs = model.find_spendable(true, false, false, true, false, op.pick_a) orelse
             return .none;
-        const coin = self.model.coins[cs];
+        const coin = (&model.coins)[cs];
         const spk0 = fix.p2pkh_script(secret_keys[0]);
         var bad_sig: [bonsai.signature_bytes]u8 = @splat(@as(u8, @truncate(op.pick_b | 1)));
-        var ssig_buf: [8192]u8 = undefined;
-        var bw = c.Writer{ .bytes = &ssig_buf };
+        var bw = c.Writer{ .bytes = &self.alt_buf };
         fix.push_minimal(&bw, &bad_sig) catch unreachable;
         fix.push_minimal(&bw, &self.bonsai_body) catch unreachable;
         const raw = fix.build_v7_pq_hashlock(&self.tx_buf, .{
@@ -1525,9 +1566,11 @@ const Workspace = struct {
     }
 
     fn op_neg_expired(self: *Workspace, op: Op) FailureClass {
-        const cs = self.model.find_spendable(false, false, false, false, false, op.pick_a) orelse
+        const model = &self.model;
+        const chain = &self.state.chain;
+        const cs = model.find_spendable(false, false, false, false, false, op.pick_a) orelse
             return .none;
-        const coin = self.model.coins[cs];
+        const coin = (&model.coins)[cs];
         const spk0 = fix.p2pkh_script(secret_keys[0]);
         const raw = fix.sign_v7_p2pkh(&self.tx_buf, .{
             .prev_hash = coin.hash,
@@ -1536,16 +1579,18 @@ const Workspace = struct {
             .sk_u64 = secret_keys[coin.key_idx],
             .leg_out = &.{.{ .value = coin.amount - 5_000, .script = &spk0 }},
             .fee = 5_000,
-            .expiry = self.state.chain.height,
+            .expiry = chain.height,
         }) catch return .admission_unexpected_reject;
         assert(raw.len >= v7.header_len);
         return self.check_submit_expect_err(raw, error.Expiry);
     }
 
     fn op_neg_locked(self: *Workspace, op: Op) FailureClass {
-        const cs = self.model.find_spendable(false, false, false, false, false, op.pick_a) orelse
+        const model = &self.model;
+        const chain = &self.state.chain;
+        const cs = model.find_spendable(false, false, false, false, false, op.pick_a) orelse
             return .none;
-        const coin = self.model.coins[cs];
+        const coin = (&model.coins)[cs];
         const spk0 = fix.p2pkh_script(secret_keys[0]);
         const raw = fix.sign_v7_p2pkh(&self.tx_buf, .{
             .prev_hash = coin.hash,
@@ -1554,7 +1599,7 @@ const Workspace = struct {
             .sk_u64 = secret_keys[coin.key_idx],
             .leg_out = &.{.{ .value = coin.amount - 5_000, .script = &spk0 }},
             .fee = 5_000,
-            .lock_time = self.state.chain.height + 50,
+            .lock_time = chain.height + 50,
             .sequence = 0,
         }) catch return .admission_unexpected_reject;
         assert(raw.len >= v7.header_len);
@@ -1562,9 +1607,10 @@ const Workspace = struct {
     }
 
     fn op_neg_overspend(self: *Workspace, op: Op) FailureClass {
-        const cs = self.model.find_spendable(false, false, false, false, false, op.pick_a) orelse
+        const model = &self.model;
+        const cs = model.find_spendable(false, false, false, false, false, op.pick_a) orelse
             return .none;
-        const coin = self.model.coins[cs];
+        const coin = (&model.coins)[cs];
         const spk0 = fix.p2pkh_script(secret_keys[0]);
         // Claim 10,000 more input value than the UTXO actually holds!
         const raw = fix.sign_v7_p2pkh(&self.tx_buf, .{
@@ -1580,8 +1626,9 @@ const Workspace = struct {
     }
 
     fn op_neg_invalid_parent_out(self: *Workspace, op: Op) FailureClass {
-        const tslot = self.model.find_active_tx(op.pick_a) orelse return .none;
-        const pt = &self.model.txs[tslot];
+        const model = &self.model;
+        const tslot = model.find_active_tx(op.pick_a) orelse return .none;
+        const pt = &(&model.txs)[tslot];
         const spk0 = fix.p2pkh_script(secret_keys[0]);
         const raw = fix.sign_v7_p2pkh(&self.tx_buf, .{
             .prev_hash = pt.txid,
@@ -1596,12 +1643,14 @@ const Workspace = struct {
     }
 
     fn op_evict_and_spend_orphan(self: *Workspace, op: Op) FailureClass {
-        const cs = self.model.find_spendable(false, false, false, false, true, op.pick_a) orelse
+        const model = &self.model;
+        const pool = &self.pool;
+        const cs = model.find_spendable(false, false, false, false, true, op.pick_a) orelse
             return .none;
-        const coin = &self.model.coins[cs];
+        const coin = &(&model.coins)[cs];
         const parent_slot = coin.owner_tx;
-        assert(parent_slot < self.model.tx_len);
-        const parent = &self.model.txs[parent_slot];
+        assert(parent_slot < model.tx_len);
+        const parent = &(&model.txs)[parent_slot];
         assert(parent.active);
         const parent_txid = parent.txid;
 
@@ -1617,8 +1666,8 @@ const Workspace = struct {
         }) catch return .admission_unexpected_reject;
 
         // Remove parent from BOTH real pool and reference model, then submit child => MissingCoin!
-        const pool_rem = self.pool.remove(parent_txid) catch return .pool_model_mismatch;
-        const model_rem = self.model.remove_tx_cascade(parent_slot);
+        const pool_rem = pool.remove(parent_txid) catch return .pool_model_mismatch;
+        const model_rem = model.remove_tx_cascade(parent_slot);
         if (pool_rem.removed != model_rem) return .pool_model_mismatch;
 
         const fc = self.check_submit_expect_err(child_raw, error.MissingCoin);
@@ -1627,9 +1676,12 @@ const Workspace = struct {
     }
 
     fn op_neg_stale_tip(self: *Workspace, op: Op) FailureClass {
-        const cs = self.model.find_spendable(false, false, false, false, false, op.pick_a) orelse
+        const model = &self.model;
+        const chain = &self.state.chain;
+        const confirmed = &self.confirmed;
+        const cs = model.find_spendable(false, false, false, false, false, op.pick_a) orelse
             return .none;
-        const coin = self.model.coins[cs];
+        const coin = (&model.coins)[cs];
         const spk0 = fix.p2pkh_script(secret_keys[0]);
         const raw = fix.sign_v7_p2pkh(&self.tx_buf, .{
             .prev_hash = coin.hash,
@@ -1639,16 +1691,17 @@ const Workspace = struct {
             .leg_out = &.{.{ .value = coin.amount - 5_000, .script = &spk0 }},
             .fee = 5_000,
         }) catch return .admission_unexpected_reject;
-        self.state.chain.tip[0] ^= 0xff;
-        defer self.state.chain.tip[0] ^= 0xff;
+        chain.tip[0] ^= 0xff;
+        defer chain.tip[0] ^= 0xff;
         const fc = self.check_submit_expect_err(raw, error.StaleParent);
-        assert(self.confirmed.state != .preparing);
+        assert(confirmed.state != .preparing);
         return if (fc == .admission_unexpected_accept) .dependency_change_accepted else fc;
     }
 
     fn op_neg_different_auth(self: *Workspace, op: Op) FailureClass {
-        const tslot = self.model.find_active_tx(op.pick_a) orelse return .none;
-        const mt = &self.model.txs[tslot];
+        const model = &self.model;
+        const tslot = model.find_active_tx(op.pick_a) orelse return .none;
+        const mt = &(&model.txs)[tslot];
         const raw = self.alt_buf[0..mt.raw_len];
         @memcpy(raw, mt.raw[0..mt.raw_len]);
         const dec = bridge.V7Tx.decode(raw) catch return .admission_unexpected_reject;
@@ -2134,9 +2187,13 @@ fn policy_matches(got: *const policy.Report, oracle: *const OraclePolicy) bool {
 // -----------------------------------------------------------------------------
 
 fn prepare_truncation_target(ws: *Workspace) []const u8 {
-    const c0 = ws.model.coins[0];
-    const c1 = ws.model.coins[1];
-    const c4 = ws.model.coins[4];
+    const model = &ws.model;
+    const coins = &model.coins;
+    const pool = &ws.pool;
+    const adm_ws = &ws.adm_ws;
+    const c0 = coins[0];
+    const c1 = coins[1];
+    const c4 = coins[4];
     const spk0 = fix.p2pkh_script(secret_keys[0]);
 
     const seed_tx = fix.sign_v7_p2pkh(&ws.alt_buf, .{
@@ -2147,8 +2204,8 @@ fn prepare_truncation_target(ws: *Workspace) []const u8 {
         .leg_out = &.{.{ .value = c1.amount - 5_000, .script = &spk0 }},
         .fee = 5_000,
     }) catch unreachable;
-    _ = ws.adm_ws.submit(
-        &ws.pool,
+    _ = adm_ws.submit(
+        pool,
         &ws.confirmed,
         &ws.state,
         &ws.ledger_ws,
@@ -2169,7 +2226,7 @@ fn prepare_truncation_target(ws: *Workspace) []const u8 {
         .leg_out = &.{.{ .value = c0.amount + c4.amount - 10_000, .script = &spk0 }},
         .fee = 10_000,
     }) catch unreachable;
-    assert(ws.pool.count == 1);
+    assert(pool.count == 1);
     assert(good_raw.len >= v7.header_len + 20);
     return good_raw;
 }
@@ -2180,12 +2237,13 @@ fn run_truncation_case(
     case_index: u32,
     failure: *Failure,
 ) CaseOutcome {
+    const pool = &ws.pool;
     ws.open_case(case_seed);
     var rng = seed_mod.Random{ .state = case_seed ^ 0x9e37_79b9_7f4a_7c15 };
     const good_raw = prepare_truncation_target(ws);
     var hasher = c.hash_init("V7TruncProp00001".*);
     const idx_snap = fix.IndexSnapshot.capture(&ws.confirmed);
-    const pool_snap = fix.PoolSnapshot.capture(&ws.pool);
+    const pool_snap = fix.PoolSnapshot.capture(pool);
     const steps: u32 = 16;
 
     for (0..steps) |s| {
@@ -2206,7 +2264,7 @@ fn run_truncation_case(
     }
     var dig: c.Hash = undefined;
     hasher.final(&dig);
-    assert(ws.pool.count == 1);
+    assert(pool.count == 1);
     return .{ .ok = true, .steps = steps, .digest = dig };
 }
 
@@ -2258,32 +2316,34 @@ fn check_one_truncation(
     idx_snap: fix.IndexSnapshot,
     pool_snap: fix.PoolSnapshot,
 ) FailureClass {
-    var mut: [8192]u8 = undefined;
-    const sample = build_corrupted_sample(&mut, good_raw, rng, step);
-    const sub = ws.adm_ws.submit(
-        &ws.pool,
-        &ws.confirmed,
+    const adm_ws = &ws.adm_ws;
+    const confirmed = &ws.confirmed;
+    const pool = &ws.pool;
+    const sample = build_corrupted_sample(ws.alt_buf[0..8192], good_raw, rng, step);
+    const sub = adm_ws.submit(
+        pool,
+        confirmed,
         &ws.state,
         &ws.ledger_ws,
         sample,
         1_750_000_000,
     );
     if (sub) |_| return .truncation_accepted else |_| {}
-    if (!ws.confirmed.stamp.same(idx_snap.stamp) or
-        ws.confirmed.live != idx_snap.live or
-        ws.confirmed.used != idx_snap.used or
-        ws.confirmed.state == .preparing)
+    if (!confirmed.stamp.same(idx_snap.stamp) or
+        confirmed.live != idx_snap.live or
+        confirmed.used != idx_snap.used or
+        confirmed.state == .preparing)
     {
         return .index_mutated;
     }
-    if (!std.meta.eql(pool_snap.stats, ws.pool.stats()) or
-        ws.pool.body_tail != pool_snap.body_tail or
-        ws.pool.next_sequence != pool_snap.next_sequence)
+    if (!std.meta.eql(pool_snap.stats, pool.stats()) or
+        pool.body_tail != pool_snap.body_tail or
+        pool.next_sequence != pool_snap.next_sequence)
     {
         return .pool_mutated;
     }
-    assert(ws.pool.count == pool_snap.stats.tx_count);
-    assert(ws.confirmed.state != .preparing);
+    assert(pool.count == pool_snap.stats.tx_count);
+    assert(confirmed.state != .preparing);
     return .none;
 }
 

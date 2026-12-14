@@ -564,43 +564,49 @@ pub const Runner = struct {
     }
 
     fn reset_case(self: *Runner, modern: bool) FailureClass {
+        const node_a = &self.node_a;
+        const node_b = &self.node_b;
+        const store_a = &self.store_a;
+        const store_b = &self.store_b;
+        const oracle = &self.oracle;
         self.empty_pool = self.pool_mem.init();
-        self.oracle.reset(modern);
+        oracle.reset(modern);
         self.last_compare = null;
         self.last_digest = c.zero;
-        self.store_a = journal.FaultStore.init(&self.staged_a, &self.durable_a);
-        self.store_b = journal.FaultStore.init(&self.staged_b, &self.durable_b);
+        store_a.* = journal.FaultStore.init(&self.staged_a, &self.durable_a);
+        store_b.* = journal.FaultStore.init(&self.staged_b, &self.durable_b);
 
         const id_a = self.next_session_id();
         const id_b = self.next_session_id();
-        self.node_a.open_profile(
+        node_a.open_profile(
             &self.mem_a,
-            &self.store_a,
+            store_a,
             .regtest,
             id_a,
             fixed_now,
             modern,
         ) catch return .setup_error;
-        self.node_b.open_profile(
+        node_b.open_profile(
             &self.mem_b,
-            &self.store_b,
+            store_b,
             .regtest,
             id_b,
             fixed_now,
             modern,
         ) catch return .setup_error;
-        self.prev_cells_a = @intCast(self.node_a.index.table.len);
+        self.prev_cells_a = @intCast(node_a.index.table.len);
         assert(self.prev_cells_a == stressed_limits.start_cells);
-        assert(self.node_b.index.table.len == ref_limits.start_cells);
+        assert(node_b.index.table.len == ref_limits.start_cells);
         return self.verify_replicas();
     }
 
     fn mine_next(self: *Runner, parent: *const ledger.State, tag: u64, nonce: u64) ?[]const u8 {
         assert(parent.chain.network == .regtest);
+        const oracle = &self.oracle;
         const params: regtest.Params = .{ .nonce = nonce, .tag = tag };
         const pool = &self.empty_pool;
         const work = &self.reg_work;
-        const raw = if (self.oracle.modern)
+        const raw = if (oracle.modern)
             regtest.modern_template(parent, params, pool, work, &self.block_buf)
         else
             regtest.template(parent, params, pool, work, &self.block_buf);
@@ -610,28 +616,32 @@ pub const Runner = struct {
     }
 
     fn sync_replica_b_from_genesis(self: *Runner) FailureClass {
-        self.store_b = journal.FaultStore.init(&self.staged_b, &self.durable_b);
+        const oracle = &self.oracle;
+        const node_b = &self.node_b;
+        const store_b = &self.store_b;
+        store_b.* = journal.FaultStore.init(&self.staged_b, &self.durable_b);
         const id_b = self.next_session_id();
-        self.node_b.open_profile(
+        node_b.open_profile(
             &self.mem_b,
-            &self.store_b,
+            store_b,
             .regtest,
             id_b,
             fixed_now,
-            self.oracle.modern,
+            oracle.modern,
         ) catch return .setup_error;
         var h: u32 = 1;
-        while (h <= self.oracle.height) : (h += 1) {
-            const raw = self.oracle.block_slice(h);
-            _ = self.node_b.accept(raw, fixed_now) catch return .accept_error;
+        while (h <= oracle.height) : (h += 1) {
+            const raw = oracle.block_slice(h);
+            _ = node_b.accept(raw, fixed_now) catch return .accept_error;
         }
-        assert(self.node_b.catalog.height == self.oracle.height);
-        assert(self.node_b.index.table.len == ref_limits.start_cells);
+        assert(node_b.catalog.height == oracle.height);
+        assert(node_b.index.table.len == ref_limits.start_cells);
         return .none;
     }
 
     fn note_resize(self: *Runner) void {
-        const cur: u32 = @intCast(self.node_a.index.table.len);
+        const node_a = &self.node_a;
+        const cur: u32 = @intCast(node_a.index.table.len);
         assert(cur >= stressed_limits.start_cells);
         assert(cur <= stressed_limits.index.cells);
         if (cur > self.prev_cells_a) self.telemetry.resizes_observed += 1;
@@ -640,20 +650,23 @@ pub const Runner = struct {
     }
 
     fn verify_replicas(self: *Runner) FailureClass {
+        const oracle = &self.oracle;
+        const node_a = &self.node_a;
+        const node_b = &self.node_b;
         self.note_resize();
-        if (self.node_a.catalog.height != self.oracle.height) return .oracle_height_mismatch;
-        if (!std.mem.eql(u8, &self.node_a.catalog.tip(), &self.oracle.tip_hash())) {
+        if (node_a.catalog.height != oracle.height) return .oracle_height_mismatch;
+        if (!std.mem.eql(u8, &node_a.catalog.tip(), &oracle.tip_hash())) {
             return .oracle_tip_mismatch;
         }
-        if (self.node_a.head.chain.work != self.oracle.active_work()) {
+        if (node_a.head.chain.work != oracle.active_work()) {
             return .oracle_work_mismatch;
         }
         self.telemetry.invariant_checks += 2;
-        _ = state_invariants.check(&self.node_a) catch return .replica_a_invariant_failed;
-        _ = state_invariants.check(&self.node_b) catch return .replica_b_invariant_failed;
+        _ = state_invariants.check(node_a) catch return .replica_a_invariant_failed;
+        _ = state_invariants.check(node_b) catch return .replica_b_invariant_failed;
 
         self.telemetry.digest_checks += 1;
-        const cmp = state_compare.compare(&self.node_a, &self.node_b, &self.ws_a, &self.ws_b) catch
+        const cmp = state_compare.compare(node_a, node_b, &self.ws_a, &self.ws_b) catch
             return .compare_mismatch;
         // compare already computed both canonical state digests.
         self.last_digest = cmp.left_digest;
@@ -662,7 +675,7 @@ pub const Runner = struct {
             return .digest_divergence;
         }
         assert(std.mem.eql(u8, &cmp.left_digest, &cmp.right_digest));
-        assert(cmp.left_height == self.oracle.height);
+        assert(cmp.left_height == oracle.height);
         return .none;
     }
 
@@ -698,8 +711,9 @@ pub const Runner = struct {
     }
 
     fn exec_op(self: *Runner, op: Op, step: u32) FailureClass {
+        const oracle = &self.oracle;
         assert(step < max_ops);
-        assert(self.oracle.height < max_chain_blocks);
+        assert(oracle.height < max_chain_blocks);
         return switch (op.kind) {
             .accept_next => self.op_accept(op, 1),
             .accept_burst => self.op_accept(op, 1 + @as(u32, op.arg % 4)),
@@ -713,66 +727,72 @@ pub const Runner = struct {
     }
 
     fn op_accept(self: *Runner, op: Op, count: u32) FailureClass {
+        const oracle = &self.oracle;
+        const node_a = &self.node_a;
+        const node_b = &self.node_b;
         assert(count >= 1 and count <= 4);
         var i: u32 = 0;
-        while (i < count and self.oracle.height + 1 < max_chain_blocks) : (i += 1) {
+        while (i < count and oracle.height + 1 < max_chain_blocks) : (i += 1) {
             const tag: u64 = (@as(u64, op.tag) << 8) | i;
-            const raw = self.mine_next(&self.node_a.head, tag, op.nonce) orelse
+            const raw = self.mine_next(&node_a.head, tag, op.nonce) orelse
                 return .accept_error;
             const parsed = block.Parsed.parse(raw, .regtest) catch return .accept_error;
-            _ = self.node_a.accept(raw, fixed_now) catch return .accept_error;
-            _ = self.node_b.accept(raw, fixed_now) catch return .accept_error;
-            self.oracle.invalidate_fork();
-            self.oracle.push_canonical(raw, &parsed);
+            _ = node_a.accept(raw, fixed_now) catch return .accept_error;
+            _ = node_b.accept(raw, fixed_now) catch return .accept_error;
+            oracle.invalidate_fork();
+            oracle.push_canonical(raw, &parsed);
             self.telemetry.blocks_accepted += 1;
         }
-        if (self.fault == .corrupt_a_balance and self.oracle.height >= 2) {
-            self.node_a.head.balances[0] += 1;
-        } else if (self.fault == .corrupt_a_index_divergent and self.oracle.height >= 2) {
-            self.node_b.rollback(self.oracle.height - 1, fixed_now) catch return .rollback_error;
+        if (self.fault == .corrupt_a_balance and oracle.height >= 2) {
+            node_a.head.balances[0] += 1;
+        } else if (self.fault == .corrupt_a_index_divergent and oracle.height >= 2) {
+            node_b.rollback(oracle.height - 1, fixed_now) catch return .rollback_error;
         }
-        assert(self.oracle.height < max_chain_blocks);
+        assert(oracle.height < max_chain_blocks);
         return self.verify_replicas();
     }
 
     fn op_open_fork(self: *Runner, op: Op) FailureClass {
-        if (self.oracle.height == 0) return .none;
-        const span = self.oracle.height;
+        const oracle = &self.oracle;
+        const node_a = &self.node_a;
+        if (oracle.height == 0) return .none;
+        const span = oracle.height;
         const base: u32 = if (op.flag) 0 else @as(u32, op.arg) % span;
-        assert(base < self.oracle.height);
+        assert(base < oracle.height);
 
-        const hits_before = self.node_a.fork_cache_hits;
-        const replays_before = self.node_a.fork_replays;
+        const hits_before = node_a.fork_cache_hits;
+        const replays_before = node_a.fork_replays;
         const digest_before = self.last_digest;
 
-        self.oracle.invalidate_fork();
-        const lease = self.node_a.open_fork(base, fixed_now) catch return .fork_open_error;
+        oracle.invalidate_fork();
+        const lease = node_a.open_fork(base, fixed_now) catch return .fork_open_error;
         self.telemetry.forks_opened += 1;
-        if (self.node_a.fork_cache_hits > hits_before) self.telemetry.undo_hits += 1;
-        if (self.node_a.fork_replays > replays_before) self.telemetry.undo_misses += 1;
+        if (node_a.fork_cache_hits > hits_before) self.telemetry.undo_hits += 1;
+        if (node_a.fork_replays > replays_before) self.telemetry.undo_misses += 1;
 
-        self.oracle.has_fork = true;
-        self.oracle.fork_base = base;
-        self.oracle.fork_len = 0;
-        self.oracle.fork_work = self.oracle.work[base];
-        self.oracle.fork_lease = lease;
+        oracle.has_fork = true;
+        oracle.fork_base = base;
+        oracle.fork_len = 0;
+        oracle.fork_work = oracle.work[base];
+        oracle.fork_lease = lease;
 
         const err = self.verify_replicas();
         if (err != .none) return err;
         if (!std.mem.eql(u8, &self.last_digest, &digest_before)) return .digest_divergence;
-        assert(self.oracle.has_fork);
+        assert(oracle.has_fork);
         return .none;
     }
 
     fn op_extend_fork(self: *Runner, op: Op) FailureClass {
         const oracle = &self.oracle;
+        const node_a = &self.node_a;
         if (!oracle.has_fork) return .none;
         if (self.fault == .class_slide_guard and op.flag and oracle.fork_len == 0) {
             return .injected_bug_b;
         }
         if (oracle.fork_len == 0 and op.flag) {
             const same = oracle.block_slice(oracle.fork_base + 1);
-            if (self.node_a.extend_fork(oracle.fork_lease, same, fixed_now)) |_| {
+            if (node_a.extend_fork(oracle.fork_lease, same, fixed_now)) |_| {
                 return .same_chain_accepted;
             } else |err| {
                 if (err != error.SameChain) return .fork_extend_error;
@@ -785,13 +805,13 @@ pub const Runner = struct {
         while (i < count and oracle.fork_len < max_fork_blocks and
             oracle.fork_base + oracle.fork_len + 1 < max_chain_blocks) : (i += 1)
         {
-            const fork = self.node_a.candidate(oracle.fork_lease) catch
+            const fork = node_a.candidate(oracle.fork_lease) catch
                 return .fork_extend_error;
             const tag: u64 = 0x8000_0000_0000_0000 | (@as(u64, op.tag) << 8) | oracle.fork_len;
             const raw = self.mine_next(&fork.head, tag, op.nonce ^ 0x55aa) orelse
                 return .fork_extend_error;
             const parsed = block.Parsed.parse(raw, .regtest) catch return .fork_extend_error;
-            self.node_a.extend_fork(oracle.fork_lease, raw, fixed_now) catch
+            node_a.extend_fork(oracle.fork_lease, raw, fixed_now) catch
                 return .fork_extend_error;
             oracle.push_fork_block(raw, &parsed);
         }
@@ -803,11 +823,13 @@ pub const Runner = struct {
     }
 
     fn op_select_fork(self: *Runner, op: Op) FailureClass {
-        if (!self.oracle.has_fork or self.oracle.fork_len == 0) return .none;
-        const lease = self.oracle.fork_lease;
-        const heavier = self.oracle.fork_work > self.oracle.active_work();
+        const oracle = &self.oracle;
+        const node_a = &self.node_a;
+        if (!oracle.has_fork or oracle.fork_len == 0) return .none;
+        const lease = oracle.fork_lease;
+        const heavier = oracle.fork_work > oracle.active_work();
         if (!heavier) {
-            if (self.node_a.select_fork(lease)) |_| {
+            if (node_a.select_fork(lease)) |_| {
                 return .insufficient_work_accepted;
             } else |err| {
                 if (err != error.InsufficientWork) return .select_fork_error;
@@ -820,74 +842,79 @@ pub const Runner = struct {
         }
         if (op.flag) return self.op_fault_replace(lease, op.arg % 3);
 
-        const expected_removed = self.oracle.height - self.oracle.fork_base;
-        const removed = self.node_a.select_fork(lease) catch return .select_fork_error;
+        const expected_removed = oracle.height - oracle.fork_base;
+        const removed = node_a.select_fork(lease) catch return .select_fork_error;
         if (removed != expected_removed) return .select_removed_mismatch;
         self.telemetry.heavier_switches += 1;
 
         // Immediately re-using the spent lease must fail closed with StaleLease.
-        if (self.node_a.select_fork(lease)) |_| {
+        if (node_a.select_fork(lease)) |_| {
             return .stale_lease_accepted;
         } else |err| {
             if (err != error.StaleLease) return .select_fork_error;
             self.telemetry.stale_leases_refused += 1;
         }
 
-        self.oracle.commit_fork();
+        oracle.commit_fork();
         const replay_err = self.sync_replica_b_from_genesis();
         if (replay_err != .none) return replay_err;
-        assert(self.node_a.catalog.height == self.oracle.height);
+        assert(node_a.catalog.height == oracle.height);
         return self.verify_replicas();
     }
 
     fn op_fault_replace(self: *Runner, lease: branch.Lease, sync_stage: u8) FailureClass {
+        const oracle = &self.oracle;
+        const node_a = &self.node_a;
+        const store_a = &self.store_a;
         assert(sync_stage <= 2);
-        self.store_a.fail_sync_countdown = sync_stage;
-        if (self.node_a.select_fork(lease)) |_| {
-            self.store_a.clear_faults();
+        store_a.fail_sync_countdown = sync_stage;
+        if (node_a.select_fork(lease)) |_| {
+            store_a.clear_faults();
             return .fault_replace_not_rejected;
         } else |err| {
             if (err != error.IoError) {
-                self.store_a.clear_faults();
+                store_a.clear_faults();
                 return .fault_replace_not_rejected;
             }
         }
         // Node must be stopped and refuse mutations until reopened.
-        if (self.node_a.select_fork(lease)) |_| {
+        if (node_a.select_fork(lease)) |_| {
             return .fault_recovery_error;
         } else |err| {
             if (err != error.RecoveryRequired) return .fault_recovery_error;
         }
-        self.store_a.crash_drop_unflushed();
-        self.store_a.clear_faults();
+        store_a.crash_drop_unflushed();
+        store_a.clear_faults();
         const sid = self.next_session_id();
-        self.node_a.open_profile(
+        node_a.open_profile(
             &self.mem_a,
-            &self.store_a,
+            store_a,
             .regtest,
             sid,
             fixed_now,
-            self.oracle.modern,
+            oracle.modern,
         ) catch return .fault_recovery_error;
-        self.prev_cells_a = @intCast(self.node_a.index.table.len);
-        self.oracle.invalidate_fork();
+        self.prev_cells_a = @intCast(node_a.index.table.len);
+        oracle.invalidate_fork();
         self.telemetry.replace_faults_recovered += 1;
-        assert(!self.node_a.stopped);
+        assert(!node_a.stopped);
         return self.verify_replicas();
     }
 
     fn op_probe_stale(self: *Runner, op: Op) FailureClass {
-        const stale = self.oracle.stale_lease orelse return .none;
+        const oracle = &self.oracle;
+        const node_a = &self.node_a;
+        const stale = oracle.stale_lease orelse return .none;
         const digest_before = self.last_digest;
         if (op.flag) {
-            const raw = self.oracle.block_slice(self.oracle.height);
-            if (self.node_a.extend_fork(stale, raw, fixed_now)) |_| {
+            const raw = oracle.block_slice(oracle.height);
+            if (node_a.extend_fork(stale, raw, fixed_now)) |_| {
                 return .stale_lease_accepted;
             } else |err| {
                 if (err != error.StaleLease and err != error.StaleParent) return .select_fork_error;
             }
         } else {
-            if (self.node_a.select_fork(stale)) |_| {
+            if (node_a.select_fork(stale)) |_| {
                 return .stale_lease_accepted;
             } else |err| {
                 if (err != error.StaleLease and err != error.StaleParent) return .select_fork_error;
@@ -897,40 +924,45 @@ pub const Runner = struct {
         const err = self.verify_replicas();
         if (err != .none) return err;
         if (!std.mem.eql(u8, &self.last_digest, &digest_before)) return .digest_divergence;
-        assert(self.oracle.stale_lease != null);
+        assert(oracle.stale_lease != null);
         return .none;
     }
 
     fn op_rollback(self: *Runner, op: Op) FailureClass {
-        if (self.oracle.height == 0) return .none;
-        const target: u32 = @as(u32, op.arg) % self.oracle.height;
-        assert(target < self.oracle.height);
-        self.node_a.rollback(target, fixed_now) catch return .rollback_error;
-        self.prev_cells_a = @intCast(self.node_a.index.table.len);
-        self.oracle.invalidate_fork();
-        self.oracle.height = target;
+        const oracle = &self.oracle;
+        const node_a = &self.node_a;
+        if (oracle.height == 0) return .none;
+        const target: u32 = @as(u32, op.arg) % oracle.height;
+        assert(target < oracle.height);
+        node_a.rollback(target, fixed_now) catch return .rollback_error;
+        self.prev_cells_a = @intCast(node_a.index.table.len);
+        oracle.invalidate_fork();
+        oracle.height = target;
         self.telemetry.rollbacks += 1;
         const replay_err = self.sync_replica_b_from_genesis();
         if (replay_err != .none) return replay_err;
-        assert(self.node_a.catalog.height == target);
+        assert(node_a.catalog.height == target);
         return self.verify_replicas();
     }
 
     fn op_restart(self: *Runner, op: Op) FailureClass {
-        if (op.flag) self.store_a.crash_drop_unflushed();
+        const oracle = &self.oracle;
+        const node_a = &self.node_a;
+        const store_a = &self.store_a;
+        if (op.flag) store_a.crash_drop_unflushed();
         const sid = self.next_session_id();
-        self.node_a.open_profile(
+        node_a.open_profile(
             &self.mem_a,
-            &self.store_a,
+            store_a,
             .regtest,
             sid,
             fixed_now,
-            self.oracle.modern,
+            oracle.modern,
         ) catch return .restart_error;
-        self.prev_cells_a = @intCast(self.node_a.index.table.len);
-        self.oracle.invalidate_fork();
+        self.prev_cells_a = @intCast(node_a.index.table.len);
+        oracle.invalidate_fork();
         self.telemetry.restarts += 1;
-        assert(!self.node_a.stopped);
+        assert(!node_a.stopped);
         return self.verify_replicas();
     }
 };

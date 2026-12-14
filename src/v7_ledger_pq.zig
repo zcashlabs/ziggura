@@ -1274,38 +1274,39 @@ fn exec_dup_op(ws: *ScriptWorkspace, conditional: bool) Error!void {
 }
 
 fn exec_reorder_op(ws: *ScriptWorkspace, opcode: u8) Error!void {
+    const stack = &ws.stack;
     ws.assert_invariants();
     switch (opcode) {
         Op.swap => {
             try require_bounded_top(ws, 2, false);
             const n = ws.stack_len;
-            std.mem.swap(StackEntry, &ws.stack[n - 1], &ws.stack[n - 2]);
+            std.mem.swap(StackEntry, &stack[n - 1], &stack[n - 2]);
         },
         Op.rot => {
             try require_bounded_top(ws, 3, false);
             const n = ws.stack_len;
-            const saved = ws.stack[n - 3];
-            ws.stack[n - 3] = ws.stack[n - 2];
-            ws.stack[n - 2] = ws.stack[n - 1];
-            ws.stack[n - 1] = saved;
+            const saved = stack[n - 3];
+            stack[n - 3] = stack[n - 2];
+            stack[n - 2] = stack[n - 1];
+            stack[n - 1] = saved;
         },
         Op.two_swap => {
             try require_bounded_top(ws, 4, false);
             const n = ws.stack_len;
-            std.mem.swap(StackEntry, &ws.stack[n - 4], &ws.stack[n - 2]);
-            std.mem.swap(StackEntry, &ws.stack[n - 3], &ws.stack[n - 1]);
+            std.mem.swap(StackEntry, &stack[n - 4], &stack[n - 2]);
+            std.mem.swap(StackEntry, &stack[n - 3], &stack[n - 1]);
         },
         Op.two_rot => {
             try require_bounded_top(ws, 6, false);
             const n = ws.stack_len;
-            const a = ws.stack[n - 6];
-            const b = ws.stack[n - 5];
-            ws.stack[n - 6] = ws.stack[n - 4];
-            ws.stack[n - 5] = ws.stack[n - 3];
-            ws.stack[n - 4] = ws.stack[n - 2];
-            ws.stack[n - 3] = ws.stack[n - 1];
-            ws.stack[n - 2] = a;
-            ws.stack[n - 1] = b;
+            const a = stack[n - 6];
+            const b = stack[n - 5];
+            stack[n - 6] = stack[n - 4];
+            stack[n - 5] = stack[n - 3];
+            stack[n - 4] = stack[n - 2];
+            stack[n - 3] = stack[n - 1];
+            stack[n - 2] = a;
+            stack[n - 1] = b;
         },
         Op.roll => try exec_roll_op(ws),
         else => unreachable,

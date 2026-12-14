@@ -394,10 +394,12 @@ fn assemble_template_block(
     next_time: u32,
     dst: []u8,
 ) Error![]const u8 {
+    const txids = &work.txids;
+    const selected = work.selected[0..work.selected_len];
     var tx_tree: merkle.Tree = .{ .kind = .transactions };
     try tx_tree.push(c.sha256d(cb_bytes));
-    for (work.selected[0..work.selected_len]) |idx| {
-        const entry = pending.get(work.txids[idx]).?;
+    for (selected) |idx| {
+        const entry = pending.get(txids[idx]).?;
         try tx_tree.push(entry.ids.txid);
     }
 
@@ -413,8 +415,8 @@ fn assemble_template_block(
     );
     try w.compact(total_txs);
     try w.put(cb_bytes);
-    for (work.selected[0..work.selected_len]) |idx| {
-        const entry = pending.get(work.txids[idx]).?;
+    for (selected) |idx| {
+        const entry = pending.get(txids[idx]).?;
         try w.put(entry.raw);
     }
     assert(w.pos <= c.max_block);

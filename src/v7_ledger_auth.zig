@@ -61,11 +61,14 @@ pub const ShieldedWorkspace = struct {
     }
 
     pub fn ensure_groth_keys(self: *ShieldedWorkspace) Error!void {
-        if (!self.groth_keys.initialized) {
-            try self.groth_keys.init();
+        const keys = &self.groth_keys;
+        if (!keys.initialized) {
+            try keys.init();
         }
-        assert(self.groth_keys.initialized);
-        assert(!self.groth_keys.sapling_spend.neg_gamma_g2.infinity);
+        assert(keys.initialized);
+        const spend = &keys.sapling_spend;
+        const gamma = &spend.neg_gamma_g2;
+        assert(!gamma.infinity);
     }
 };
 

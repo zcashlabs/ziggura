@@ -119,8 +119,9 @@ pub fn verify(work: *Workspace, t: *const tx.Tx, active: rules.Epoch) Error!void
     if (has_joinsplits) try verify_joinsplits(work, t, active, hash);
     if (s > 0) {
         try sapling.verify(t, hash);
-        if (!work.groth_keys.initialized) try work.groth_keys.init();
-        try groth.verify_sapling(&work.groth_keys, t);
+        const proof_keys = &work.groth_keys;
+        if (!proof_keys.initialized) try proof_keys.init();
+        try groth.verify_sapling(proof_keys, t);
         if (coinbase) {
             // ZIP 212 requires the new plaintext for coinbase even during its grace period.
             const rule: decrypt.Rule = if (active.at_least(.canopy))
@@ -154,11 +155,13 @@ fn verify_joinsplits(
         try sprout.verify_signature_with_digest(t, hash, rule);
     }
     if (t.version == 4) {
-        if (!work.groth_keys.initialized) try work.groth_keys.init();
-        try groth.verify_sprout(&work.groth_keys, t);
+        const proof_keys = &work.groth_keys;
+        if (!proof_keys.initialized) try proof_keys.init();
+        try groth.verify_sprout(proof_keys, t);
     } else {
-        if (!work.bctv_keys.initialized) try work.bctv_keys.init();
-        try bctv.verify_sprout(&work.bctv_keys, t);
+        const proof_keys = &work.bctv_keys;
+        if (!proof_keys.initialized) try proof_keys.init();
+        try bctv.verify_sprout(proof_keys, t);
     }
 }
 

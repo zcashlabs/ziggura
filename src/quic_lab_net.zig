@@ -310,8 +310,9 @@ pub const Net = struct {
             }
         }
         const bi = best_idx orelse return false;
-        out.* = self.slots[bi];
-        self.slots[bi].active = false;
+        const chosen = &self.slots[bi];
+        out.* = chosen.*;
+        chosen.active = false;
         self.active_count -= 1;
         self.stats.delivered +|= 1;
         assert(out.active and out.len <= max_datagram);

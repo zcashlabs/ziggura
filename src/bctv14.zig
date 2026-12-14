@@ -42,11 +42,12 @@ pub const Keys = struct {
 
     /// Decode, SHA-256 verify, subgroup-check, and precompute `sprout-verifying.key` in-place.
     pub fn init(self: *Keys) Error!void {
+        const sprout = &self.sprout;
         self.initialized = false;
-        try self.sprout.init_from_libsnark_vk(vk.sprout_vk_bytes, &vk.sprout_vk_sha256);
+        try sprout.init_from_libsnark_vk(vk.sprout_vk_bytes, &vk.sprout_vk_sha256);
         self.initialized = true;
         assert(self.initialized);
-        assert(!self.sprout.alpha_a_g2.infinity);
+        assert(!sprout.alpha_a_g2.infinity);
     }
 };
 
