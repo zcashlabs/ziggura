@@ -39,6 +39,7 @@ DEFAULT_JOBS = 4
 MAX_JOBS = 64
 
 SOCKET_SUITES = (
+    ("mainnet_audit_test.py", (("--sockets",),)),
     ("daemon_test.py", ((), ("--modern",))),
     ("relay_test.py", ((), ("--quic",), ("--modern",), ("--modern", "--quic"))),
     ("reorg_test.py", ((), ("--quic",), ("--modern",), ("--modern", "--quic"))),
@@ -256,6 +257,8 @@ def main(argv=None):
     if not __debug__:
         raise RuntimeError("Run without -O so validation checks remain enabled")
     run_checked([sys.executable, "-B", ROOT / "tools/count_prefix.py", "--through", "1200"])
+    if not args.sockets:
+        run_checked([sys.executable, "-B", ROOT / "tools/mainnet_audit_test.py"])
     print("\n=== Deterministic Smoke Comparisons (ReleaseSafe x2 vs Debug) ===", flush=True)
     check_help(rel_bin, dbg_bin)
     for cli_args in smoke_commands():

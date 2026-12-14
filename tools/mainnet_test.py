@@ -167,10 +167,23 @@ def follow(binary, workers, home, stock, stats):
     assert log.read_bytes() == disk
 
 
+def check_archive(binary, workers, home, stock, stats, pins):
+    from mainnet_audit import audit as ingest, Archive, checkpoints
+    source = Archive(stock.rpc)
+    table = checkpoints(pins.read_bytes())
+    db = home / "archival"
+    ingest(binary, source, db, table, 400, workers, TIMEOUT, resume=False, reopen=False)
+    text = ingest(binary, source, db, table, HEIGHT, workers, TIMEOUT, resume=True, reopen=True)
+    check_state(text, stats)
+    print("PASS stock RPC archive replay, resume and independent restart", STATE, flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, default=BINARY)
     parser.add_argument("--zakurad", type=Path, required=True)
+    parser.add_argument("--checkpoints", type=Path,
+                        help="also audit stock RPC history using main-checkpoints.txt")
     parser.add_argument("--workers", type=int, default=4, choices=range(1, 9))
     args = parser.parse_args()
     require_loopback()
@@ -197,6 +210,8 @@ def main():
                     follow(binary, args.workers, home, stock, stats)
                     print("PASS", protocol, "stock to Zig, restart at 400 and 1200", STATE,
                           flush=True)
+                    if protocol == "tcp" and args.checkpoints is not None:
+                        check_archive(binary, args.workers, home, stock, stats, args.checkpoints)
 
             with ThreadPoolExecutor(max_workers=2) as pool:
                 results = [pool.submit(exchange, name) for name in ("tcp", "quic")]
