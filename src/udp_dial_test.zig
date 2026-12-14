@@ -1030,6 +1030,9 @@ test "terminal close datagram preserves outbound before drop; loopback v6 vs v4 
     defer good_box.destroy();
     const dial_box = try NodeBox.create(0x73);
     defer dial_box.destroy();
+    // Both service owners must outlive the dialer's deferred close.
+    const lb_dial_box = try NodeBox.create(0x74);
+    defer lb_dial_box.destroy();
     try good_box.mine(2, 950);
 
     const silent_srv = try SilentQuicServer.create(silent_box);
@@ -1099,8 +1102,7 @@ test "terminal close datagram preserves outbound before drop; loopback v6 vs v4 
     const lb_port: u16 = 45_001;
     const ep_lb_v6 = peer_book.Endpoint.loopback_v6(lb_port);
     const ep_lb_v4 = peer_book.Endpoint.loopback_v4(lb_port);
-    const lb_dial_box = try NodeBox.create(0x74);
-    defer lb_dial_box.destroy();
+    dial.clear();
     const lb_hub_v6 = try page_alloc.create(TrialHub);
     defer page_alloc.destroy(lb_hub_v6);
     lb_hub_v6.init(&good_box.host, &good_box.identity);

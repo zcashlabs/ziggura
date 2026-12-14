@@ -32,6 +32,9 @@ pub fn Driver(comptime Host: type) type {
         removed: u32 = 0,
         superseded: u32 = 0,
         fork: ?branch.Lease = null,
+        // A live follower that lost the bank to a competing download gives
+        // it time to publish. Bound the wait even if the other peer stalls.
+        resume_by_ms: ?u64 = null,
         owner: ?*@import("service.zig").Service(Host) = null,
         served: u32 = 0,
 
@@ -70,7 +73,13 @@ pub fn Driver(comptime Host: type) type {
             try self.download.tick(when.ms);
             assert(self.session.phase != .initial);
             assert(self.request.cursor <= self.request.count);
-            return self.session.tick(when.ms, nonce, out[0..8]);
+            if (try self.session.tick(when.ms, nonce, out[0..8])) |msg| return msg;
+            const deadline = self.resume_by_ms orelse return null;
+            const host = self.owner.?.host;
+            assert(self.download.phase == .idle and self.fork == null);
+            if (host.has_live_fork() and when.ms < deadline) return null;
+            self.resume_by_ms = null;
+            return self.advance(host, when, out);
         }
 
         pub fn receive(
@@ -105,6 +114,7 @@ pub fn Driver(comptime Host: type) type {
             when: Clock,
             out: *Buffer,
         ) Error!?Message {
+            errdefer self.release_fork(host);
             const cmd = msg.command;
             const limits = self.session.limits;
             const headers = std.mem.eql(u8, cmd, "getheaders");
@@ -130,7 +140,7 @@ pub fn Driver(comptime Host: type) type {
                 if (self.download.phase != .body or !try self.moved(host)) {
                     return error.UnavailableBlock;
                 }
-                self.restart();
+                self.restart(host, when.ms);
             } else if (std.mem.eql(u8, cmd, "reject")) {
                 return error.RejectedByPeer;
             } else {
@@ -140,15 +150,28 @@ pub fn Driver(comptime Host: type) type {
             return self.advance(host, when, out);
         }
 
+        pub fn release_fork(self: *Self, host: *Host) void {
+            if (self.fork) |lease| {
+                assert(self.role == .follow);
+                _ = host.cancel_fork(lease);
+                self.fork = null;
+            }
+            assert(self.fork == null);
+        }
+
         // Only one TCP reply is outstanding per download. If a simultaneous
         // QUIC or local publication won, drain this reply before reissuing a
         // locator. A newer fork lease belongs to its owner and stays intact.
-        fn restart(self: *Self) void {
+        fn restart(self: *Self, host: *Host, now_ms: u64) void {
             assert(self.download.phase == .body or self.download.phase == .headers);
             self.download.phase = .idle;
             self.download.cursor = 0;
             self.download.count = 0;
-            self.fork = null;
+            const lost_fork = self.fork != null;
+            self.release_fork(host);
+            if (lost_fork and self.owner != null and host.has_live_fork()) {
+                self.resume_by_ms = now_ms +| 5_000;
+            }
             self.superseded +|= 1;
             assert(self.superseded > 0);
         }
@@ -176,13 +199,14 @@ pub fn Driver(comptime Host: type) type {
             if (self.download.phase != .headers) return error.ExpectedHeaders;
             if (!std.mem.eql(u8, &self.download.parent, &host.catalog.tip())) {
                 try sync.drain_headers(&host.catalog, payload);
-                self.restart();
+                self.restart(host, when.ms);
                 return;
             }
             const plan = try sync.start_at(&host.catalog, payload, out);
             assert(self.fork == null);
             if (plan.parent < host.catalog.height) {
                 const lease = try host.open_fork(plan.parent, when.seconds);
+                self.fork = lease;
                 const candidate = try host.candidate(lease);
                 self.download.parent = candidate.head.chain.tip;
                 try self.download.on_headers(
@@ -191,7 +215,6 @@ pub fn Driver(comptime Host: type) type {
                     when.seconds,
                     when.ms,
                 );
-                self.fork = lease;
             } else {
                 try self.download.on_headers(
                     &host.head.chain,
@@ -211,7 +234,7 @@ pub fn Driver(comptime Host: type) type {
                     const known = try host.catalog.at(height);
                     if (!std.mem.eql(u8, known, bytes)) return error.WrongBody;
                 }
-                self.restart();
+                self.restart(host, when.ms);
                 return;
             }
             if (self.fork) |lease| {
@@ -241,7 +264,10 @@ pub fn Driver(comptime Host: type) type {
             assert(self.role == .follow);
             assert(self.session.phase == .ready);
             switch (self.download.phase) {
-                .idle => return self.download.request(&host.catalog, limits, out, when.ms),
+                .idle => {
+                    if (self.resume_by_ms != null) return null;
+                    return self.download.request(&host.catalog, limits, out, when.ms);
+                },
                 .body => return try self.download.body_request(limits, out),
                 .headers => unreachable,
                 .complete => {

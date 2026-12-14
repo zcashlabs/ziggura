@@ -501,7 +501,7 @@ pub fn Link(comptime Host: type) type {
 
         fn check_pump_preconditions(
             self: *Self,
-            host: *const Host,
+            host: *Host,
             mux: *const quic_streams.StreamMux,
             now_ms: u64,
         ) Error!void {
@@ -529,7 +529,7 @@ pub fn Link(comptime Host: type) type {
             }
             if (comptime supports_reorg) {
                 if (self.mode == .follow) {
-                    try self.sync_ctl.sync_local_tip(&host.catalog);
+                    try self.sync_ctl.sync_host(host);
                 }
             }
         }
@@ -844,7 +844,7 @@ pub fn Link(comptime Host: type) type {
                 },
                 .headers_outcome => |out| try self.forward_sync_outcome(host, &out),
                 .range_unavailable => {
-                    if (comptime supports_reorg) self.sync_ctl.on_range_unavailable();
+                    if (comptime supports_reorg) self.sync_ctl.on_range_unavailable(host);
                 },
                 .block_status => |st| {
                     self.progress.peer_block_height = st.servable_high;
@@ -1219,14 +1219,14 @@ pub fn Link(comptime Host: type) type {
             const owner = self.relay_ctl.owner.?;
             assert(owner.host == host);
             const before = host.catalog.height;
-            const allow = !host.competing and !self.sync_ctl.in_download();
+            const allow = !host.has_live_fork() and !self.sync_ctl.in_download();
             const now: u32 = @intCast(@min(seconds, std.math.maxInt(u32)));
             s.pump(owner, mux, now_ms, now, allow) catch |err| {
                 if (err == error.RecoveryRequired) return error.RecoveryRequired;
                 return self.propagation_fault();
             };
             if (host.catalog.height != before) {
-                try self.sync_ctl.sync_local_tip(&host.catalog);
+                try self.sync_ctl.sync_host(host);
             }
             assert(s.stats.negotiated);
         }

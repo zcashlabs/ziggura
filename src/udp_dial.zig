@@ -698,6 +698,7 @@ pub fn Core(comptime Host: type) type {
                 const ps = peer.stats();
                 self.stats_val.blocks_accepted +|= ps.blocks_accepted;
                 self.stats_val.reorgs_committed +|= ps.reorgs_committed;
+                peer.sync_ctl.release_fork(self.owner.host);
                 peer.close_local();
             }
             const rel = &self.relay;

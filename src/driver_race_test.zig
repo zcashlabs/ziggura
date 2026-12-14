@@ -149,3 +149,156 @@ test "TCP race: a missing body only restarts a superseded request" {
     try s.expect_new_locator(try s.receive("notfound", missing));
     try testing.expectEqual(1, s.host.catalog.height);
 }
+
+test "TCP race: disconnect releases the pending fork and cannot cancel a later lease" {
+    const s = try Race.create();
+    defer testing.allocator.destroy(s);
+    var raw: [4096]u8 = undefined;
+    const other = try regtest.candidate(&s.host.head, .{ .tag = 355, .nonce = 0 }, &raw);
+    _ = try s.host.accept(other, when.seconds);
+    const selected = s.host.index.stamp;
+    const generation = s.host.log.generation();
+    try s.request(null);
+    _ = try s.receive("headers", page);
+    const old = s.tcp.fork.?;
+    _ = try s.receive("block", one);
+    try testing.expect(s.host.has_live_fork());
+    try testing.expectEqual(1, (try s.host.candidate(old)).catalog.height);
+    var wrong = old;
+    wrong.parent.generation +%= 1;
+    try testing.expect(!s.host.cancel_fork(wrong));
+    wrong = old;
+    wrong.session[1] ^= 1;
+    try testing.expect(!s.host.cancel_fork(wrong));
+    try testing.expect(s.host.owns_fork(old));
+    s.tcp.release_fork(&s.host);
+    try testing.expect(!s.host.has_live_fork() and s.tcp.fork == null);
+    try testing.expectError(error.StaleLease, s.host.candidate(old));
+    const next = try s.host.open_fork(0, when.seconds);
+    s.tcp.release_fork(&s.host);
+    try testing.expect(!s.host.cancel_fork(old));
+    try testing.expect(s.host.owns_fork(next));
+    try testing.expectEqual(0, (try s.host.candidate(next)).catalog.height);
+    try testing.expect(s.host.cancel_fork(next));
+    try testing.expect(selected.same(s.host.index.stamp));
+    try testing.expectEqual(generation, s.host.log.generation());
+
+    try s.request(null);
+    _ = try s.receive("headers", page);
+    try testing.expect(s.host.has_live_fork());
+    try testing.expectError(error.WrongParent, s.receive("block", two));
+    try testing.expect(!s.host.has_live_fork() and s.tcp.fork == null);
+    try testing.expect(selected.same(s.host.index.stamp));
+    try testing.expectEqual(generation, s.host.log.generation());
+}
+
+test "TCP race: QUIC drains a replaced fork at the same tip and preserves the TCP winner" {
+    const s = try Race.create();
+    defer testing.allocator.destroy(s);
+    var raw: [4096]u8 = undefined;
+    const other = try regtest.candidate(&s.host.head, .{ .tag = 679, .nonce = 0 }, &raw);
+    _ = try s.host.accept(other, when.seconds);
+    const generation = s.host.log.generation();
+    var ctl = try @import("v2_link_sync.zig").Controller.init(&s.host.catalog);
+    const first = try s.host.open_fork(0, when.seconds);
+    ctl.download = .{
+        .active = true,
+        .is_reorg = true,
+        .lease = first,
+        .next_height = 1,
+        .end_height = 2,
+        .expected_local_height = s.host.catalog.height,
+        .expected_local_tip = s.host.catalog.tip(),
+    };
+    try ctl.sync_host(&s.host);
+    try testing.expect(ctl.in_download() and !ctl.draining_blocks);
+    try s.request(null);
+    _ = try s.receive("headers", page);
+    const live = s.tcp.fork.?;
+    try testing.expect(live.parent.same(first.parent));
+    try testing.expect(live.sequence > first.sequence);
+    try ctl.sync_host(&s.host);
+    try testing.expect(!ctl.in_download() and ctl.draining_blocks);
+    ctl.release_fork(&s.host);
+    try testing.expect(s.host.owns_fork(live));
+    try testing.expectEqual(generation, s.host.log.generation());
+
+    _ = try s.receive("block", one);
+    _ = try s.receive("block", two);
+    try testing.expectEqual(1, s.tcp.removed);
+    try testing.expectEqual(2, s.host.catalog.height);
+    try testing.expect(!s.host.competing);
+    try testing.expectEqualSlices(u8, two, try s.host.catalog.at(2));
+}
+
+test "TCP race: unavailable QUIC ranges and new publications retire only the pending lease" {
+    const s = try Race.create();
+    defer testing.allocator.destroy(s);
+    _ = try s.host.accept(one, when.seconds);
+    const ctl_type = @import("v2_link_sync.zig").Controller;
+    var ctl = try ctl_type.init(&s.host.catalog);
+    const start = s.host.log.generation();
+    for (0..2) |i| {
+        const lease = try s.host.open_fork(0, when.seconds);
+        ctl.download = .{
+            .active = true,
+            .is_reorg = true,
+            .lease = lease,
+            .next_height = 1,
+            .end_height = 2,
+            .expected_local_height = s.host.catalog.height,
+            .expected_local_tip = s.host.catalog.tip(),
+        };
+        try testing.expect(s.host.has_live_fork());
+        if (i == 0) {
+            ctl.on_range_unavailable(&s.host);
+            try testing.expect(ctl.download_aborted);
+            try testing.expectEqual(start, s.host.log.generation());
+        } else {
+            _ = try s.host.accept(two, when.seconds);
+            try testing.expect(s.host.owns_fork(lease));
+            try testing.expect(!s.host.has_live_fork());
+            try testing.expectError(error.StaleParent, s.host.candidate(lease));
+            try ctl.sync_host(&s.host);
+            try testing.expect(ctl.draining_blocks and !ctl.in_download());
+        }
+        try testing.expect(!s.host.competing);
+        try testing.expectError(error.StaleLease, s.host.candidate(lease));
+    }
+    try testing.expectEqual(start + 1, s.host.log.generation());
+    try testing.expectEqualSlices(u8, two, try s.host.catalog.at(2));
+}
+
+test "TCP race: relayed downloads give the winner time but resume after release or five seconds" {
+    const s = try Race.create();
+    defer testing.allocator.destroy(s);
+    var raw: [4096]u8 = undefined;
+    const other = try regtest.candidate(&s.host.head, .{ .tag = 998, .nonce = 0 }, &raw);
+    _ = try s.host.accept(other, when.seconds);
+    const service = @import("service.zig");
+    const memory = try testing.allocator.create(service.Memory);
+    defer testing.allocator.destroy(memory);
+    var owner: service.Trial = undefined;
+    try owner.init(&s.host, memory, 11);
+    for (0..2) |i| {
+        try s.request(null);
+        s.tcp.owner = &owner;
+        s.tcp.session.deadline_ms = when.ms + 10_000;
+        _ = try s.receive("headers", page);
+        const live = try s.host.open_fork(0, when.seconds);
+        try testing.expect(try s.receive("block", one) == null);
+        try testing.expect(s.host.owns_fork(live));
+        try testing.expect(s.tcp.fork == null and s.tcp.download.phase == .idle);
+        var later = when;
+        later.ms += 4_999;
+        try testing.expect(try s.tcp.tick(later, 17, &s.output) == null);
+        if (i == 0) {
+            try testing.expect(s.host.cancel_fork(live));
+        } else {
+            later.ms += 1;
+        }
+        try s.expect_new_locator(try s.tcp.tick(later, 17, &s.output));
+        try testing.expect(s.tcp.resume_by_ms == null);
+        if (i == 1) try testing.expect(s.host.cancel_fork(live));
+    }
+}

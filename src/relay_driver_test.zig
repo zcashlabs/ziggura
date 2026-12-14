@@ -692,6 +692,14 @@ const SeededMainnetHost = struct {
         return error.UnsupportedRule;
     }
 
+    pub fn has_live_fork(_: *const SeededMainnetHost) bool {
+        return false;
+    }
+
+    pub fn cancel_fork(_: *SeededMainnetHost, _: branch.Lease) bool {
+        return false;
+    }
+
     pub fn open_fork(self: *SeededMainnetHost, _: u32, _: u64) node.Error!branch.Lease {
         _ = self;
         return error.UnsupportedRule;

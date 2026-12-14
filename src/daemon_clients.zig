@@ -169,7 +169,10 @@ const Peer = struct {
         assert(nonce != 0);
         assert(port != 0);
         self.io.open(remote, when.ms);
-        errdefer self.close();
+        errdefer {
+            self.io.close();
+            self.label_len = 0;
+        }
         const remote_ep = try endpoint.to_peer(address);
         assert(remote.port == remote_ep.port);
         self.label_len = try format_label(address, &self.label);
@@ -193,6 +196,10 @@ const Peer = struct {
 
     fn close(self: *Peer) void {
         assert(self.label_len <= self.label.len);
+        if (self.io.active()) {
+            const base = &self.engine.base;
+            if (base.owner) |owner| base.release_fork(owner.host);
+        }
         self.io.close();
         self.label_len = 0;
         assert(!self.io.active());

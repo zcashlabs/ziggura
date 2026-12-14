@@ -218,6 +218,7 @@ fn attempt(
         .local_nonce = nonce,
         .alpn = session.negotiated_alpn().?,
     }, connection.now_us() / 1000);
+    defer link.sync_ctl.release_fork(host);
     errdefer describe(link);
     const mux = &connection.client.transport.mux;
     const before = host.catalog.height;

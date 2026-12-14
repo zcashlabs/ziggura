@@ -104,6 +104,7 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
         session: journal.JournalId,
         lease: u64,
         competing: bool,
+        fork_parent: idx.Stamp = undefined,
         fork_cache_hits: u64,
         fork_replays: u64,
 
@@ -353,7 +354,7 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
         /// original bank from the confirmed log. A disk fault requires a fresh open.
         pub fn append_offline(self: *Self, source: anytype, limit: u32, now: u64) !u32 {
             if (self.stopped) return error.RecoveryRequired;
-            if (self.competing) return error.ForkInProgress;
+            if (self.has_live_fork()) return error.ForkInProgress;
             if (limit == 0 or limit > journal.replacement_max) return error.InvalidGroupSize;
             self.check();
             const mem = self.memory;
@@ -365,6 +366,7 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
 
             // Borrow the active bank exclusively. This avoids copying the whole UTXO
             // set and block catalog once per group. No uncommitted draft may escape.
+            self.competing = false;
             const published = self.index.stamp;
             const draft = &mem.candidate;
             draft.base = self.catalog.height;
@@ -484,6 +486,7 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             assert(std.mem.eql(u8, &fork.catalog.tip(), &fork.coins.stamp.tip));
             assert(std.mem.eql(u8, &fork.catalog.tip(), &fork.head.chain.tip));
             if (self.mapping != null) try fork.catalog.begin_staging(&bank.bytes);
+            self.fork_parent = self.index.stamp;
             self.competing = true;
             assert(fork.base == height);
             assert(self.index.table.ptr != fork.coins.table.ptr);
@@ -494,11 +497,38 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             };
         }
 
+        // A competing publication can invalidate the parent while a peer still
+        // owns the old lease. Never let a late disconnect drop a successor's work.
+        pub fn owns_fork(self: *const Self, lease: branch.Lease) bool {
+            if (!self.competing or self.lease != lease.sequence) return false;
+            if (!std.mem.eql(u8, &lease.session, &self.session)) return false;
+            assert(self.lease != 0);
+            assert(self.memory.candidate.catalog.network == self.network);
+            return self.fork_parent.same(lease.parent);
+        }
+
+        pub fn has_live_fork(self: *const Self) bool {
+            if (!self.competing) return false;
+            assert(self.lease != 0);
+            assert(self.memory.candidate.catalog.network == self.network);
+            return self.fork_parent.same(self.index.stamp);
+        }
+
+        pub fn cancel_fork(self: *Self, lease: branch.Lease) bool {
+            if (!self.owns_fork(lease)) return false;
+            assert(self.competing);
+            self.competing = false;
+            assert(!self.owns_fork(lease));
+            return true;
+        }
+
         pub fn candidate(self: *Self, lease: branch.Lease) Error!*branch.Candidate {
             if (self.stopped) return error.RecoveryRequired;
             if (!self.competing or self.lease != lease.sequence) return error.StaleLease;
             if (!std.mem.eql(u8, &lease.session, &self.session)) return error.StaleLease;
-            if (!self.index.stamp.same(lease.parent)) return error.StaleParent;
+            if (!self.fork_parent.same(lease.parent) or !self.has_live_fork()) {
+                return error.StaleParent;
+            }
             assert(self.memory.candidate.base < self.catalog.height);
             assert(self.memory.candidate.catalog.network == self.network);
             return &self.memory.candidate;

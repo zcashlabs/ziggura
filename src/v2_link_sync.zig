@@ -82,6 +82,36 @@ pub const Controller = struct {
         return null;
     }
 
+    pub fn release_fork(self: *Controller, host: anytype) void {
+        assert(self.initialized);
+        if (!self.download.active or !self.download.is_reorg) return;
+        _ = host.cancel_fork(self.download.lease);
+        assert(!host.owns_fork(self.download.lease));
+    }
+
+    /// The other transport can replace a pending fork without changing the selected tip.
+    pub fn sync_host(self: *Controller, host: anytype) Error!void {
+        assert(self.initialized);
+        if (self.download.active and self.download.is_reorg) {
+            if (!host.owns_fork(self.download.lease) or !host.has_live_fork()) {
+                self.release_fork(host);
+                self.begin_drain(&host.catalog);
+                return;
+            }
+            assert(self.download.lease.parent.same(host.index.stamp));
+        }
+        try self.sync_local_tip(&host.catalog);
+    }
+
+    fn begin_drain(self: *Controller, cat: *const catalog.Catalog) void {
+        assert(self.download.active);
+        self.draining_blocks = true;
+        self.download = .{};
+        self.download_aborted = false;
+        self.reset_and_reseed(cat);
+        assert(!self.planner.is_stale(cat));
+    }
+
     /// Detects unexpected external changes to `host.catalog` and resets stale state safely.
     pub fn sync_local_tip(self: *Controller, cat: *const catalog.Catalog) Error!void {
         assert(self.initialized);
@@ -89,10 +119,7 @@ pub const Controller = struct {
             const moved = cat.height != self.download.expected_local_height or
                 !std.mem.eql(u8, &cat.tip(), &self.download.expected_local_tip);
             if (!moved) return;
-            self.draining_blocks = true;
-            self.download = .{};
-            self.download_aborted = false;
-            self.reset_and_reseed(cat);
+            self.begin_drain(cat);
             return;
         }
         if (self.planner.is_stale(cat)) {
@@ -209,9 +236,10 @@ pub const Controller = struct {
         assert(!self.planner.has_draining());
     }
 
-    pub fn on_range_unavailable(self: *Controller) void {
+    pub fn on_range_unavailable(self: *Controller, host: anytype) void {
         assert(self.initialized);
         if (self.download.active) {
+            self.release_fork(host);
             self.download = .{};
             self.download_aborted = true;
             self.planner.close_paused_subscription();
@@ -306,7 +334,7 @@ pub const Controller = struct {
         }
 
         if (self.download.active) {
-            try self.pump_download_requests(exchange);
+            try self.pump_download_requests(host, exchange);
             return;
         }
         const hs = &(exchange.headers orelse {
@@ -480,12 +508,16 @@ pub const Controller = struct {
                         .expected_local_tip = host.catalog.tip(),
                     };
                 }
-                try self.pump_download_requests(exchange);
+                try self.pump_download_requests(host, exchange);
             },
         }
     }
 
-    fn pump_download_requests(self: *Controller, exchange: *v2_exchange.Exchange) Error!void {
+    fn pump_download_requests(
+        self: *Controller,
+        host: anytype,
+        exchange: *v2_exchange.Exchange,
+    ) Error!void {
         assert(self.download.active);
         const bs = &(exchange.blocks orelse return);
         const bpeer = bs.peer_status orelse return;
@@ -494,7 +526,7 @@ pub const Controller = struct {
         if (self.download.next_height < bpeer.servable_low or
             self.download.next_height > bpeer.servable_high)
         {
-            self.on_range_unavailable();
+            self.on_range_unavailable(host);
             return;
         }
         const remaining = self.download.end_height - self.download.next_height + 1;

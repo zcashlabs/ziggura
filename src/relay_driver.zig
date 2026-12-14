@@ -306,14 +306,13 @@ pub fn Relay(comptime Host: type) type {
             out: *driver.Buffer,
         ) Error!?peer.Message {
             const relay = &self.relay;
-            try self.base.download.tick(when.ms);
             assert(self.base.request.cursor <= self.base.request.count);
             assert(relay.pending_count <= tx_relay.max_pending_requests);
-            const ping = try self.base.session.tick(when.ms, nonce, out[0..8]);
+            const control = try self.base.tick(when, nonce, out);
             if (self.base.session.phase == .ready) {
                 _ = try relay.tick(when.ms, null);
             }
-            if (ping) |msg| return msg;
+            if (control) |msg| return msg;
             if (self.base.session.phase == .ready and
                 !self.has_undrained_serve() and
                 !self.pending_getheaders and
@@ -341,7 +340,6 @@ pub fn Relay(comptime Host: type) type {
             if (owner.host.stopped) return error.RecoveryRequired;
             if (self.has_undrained_serve()) return error.IncompleteResponse;
             try owner.refresh();
-            try self.base.download.tick(when.ms);
             assert(owner.host.network == self.base.session.config.network);
             const event = try self.base.session.on_frame(frame, when.ms);
             if (self.directory) |dir| {
@@ -507,6 +505,7 @@ pub fn Relay(comptime Host: type) type {
         ) Error!?peer.Message {
             assert(self.base.session.phase == .ready);
             if (self.base.role != .follow) return null;
+            if (self.base.resume_by_ms != null) return null;
             if (owner.host.catalog.height >= self.base.download.until) return null;
             if (self.base.download.phase != .complete and self.base.download.phase != .idle) {
                 return null;
