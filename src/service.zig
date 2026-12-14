@@ -14,6 +14,7 @@ const txpool = @import("txpool.zig");
 const admission = @import("admission.zig");
 const tx_lookup = @import("tx_lookup_service.zig");
 const Archive = @import("tx_archive.zig").Archive;
+const Utxos = @import("utxo_stats.zig").Stats;
 const regtest = @import("regtest.zig");
 const propagation = @import("bp_block.zig");
 
@@ -49,6 +50,7 @@ pub fn Service(comptime Host: type) type {
         changes: u64,
         replay_failures: u64,
         publisher: ?*propagation.Publisher,
+        utxos: ?*Utxos,
 
         pub fn init(self: *Self, host: *Host, memory: *Memory, seed: u64) Error!void {
             try self.init_with_history(host, memory, seed, null);
@@ -70,6 +72,7 @@ pub fn Service(comptime Host: type) type {
             self.changes = 0;
             self.replay_failures = 0;
             self.publisher = null;
+            self.utxos = null;
             memory.replay.reset();
             self.event_count = 0;
             self.pending = admission.Pending.init(
@@ -82,6 +85,28 @@ pub fn Service(comptime Host: type) type {
             self.rebuild();
             assert(self.pending.pool.count == 0);
             assert(self.pending.stamp.same(host.index.stamp));
+        }
+
+        /// This projection is optional. Its capacity must never affect validation.
+        pub fn attach_utxos(self: *Self, cache: *Utxos) void {
+            assert(!self.host.stopped);
+            assert(self.pending.stamp.same(self.host.index.stamp));
+            self.utxos = cache;
+            self.update_utxos(false);
+        }
+
+        fn update_utxos(self: *Self, linear: bool) void {
+            const cache = self.utxos orelse return;
+            const h = self.host;
+            // Do not repeatedly scan a full index. A branch switch or compaction
+            // gives a failed projection another opportunity to rebuild.
+            if (linear and cache.poisoned and h.index.state == .published) return;
+            cache.sync(&h.head, &h.index) catch {
+                assert(cache.poisoned);
+                return;
+            };
+            assert(cache.stamp.same(h.index.stamp));
+            assert(cache.height == h.catalog.height);
         }
 
         fn rebuild(self: *Self) void {
@@ -115,6 +140,7 @@ pub fn Service(comptime Host: type) type {
             const parsed = try block.Parsed.parse(raw, h.network);
             const previous = self.pending.stamp.tip;
             const linear = std.mem.eql(u8, &previous, &parsed.header.parent);
+            self.update_utxos(linear);
             self.pending.update(&h.head, h.index.stamp, &parsed);
             self.retain_pending();
             self.changes +|= 1;
@@ -344,4 +370,45 @@ test "a full transaction archive cannot roll back a publication or admit a stale
     try testing.expectEqual(host.catalog.tip(), history.tip_hash().?);
     try testing.expect(try history.lookup_raw(&host.catalog, txid) == null);
     history.check_invariants();
+}
+
+test "optional UTXO counts stop at capacity without disabling admission or block validation" {
+    const testing = std.testing;
+    const journal = @import("journal.zig");
+    const memory = try testing.allocator.create(node.Trial.Memory);
+    defer testing.allocator.destroy(memory);
+    const data = try testing.allocator.create(Memory);
+    defer testing.allocator.destroy(data);
+    var raw: [2 * 65536]u8 = undefined;
+    var disk = journal.FaultStore.init(raw[0..65536], raw[65536..]);
+    var host: node.Trial = undefined;
+    const now = 1_900_000_000;
+    try host.open(memory, &disk, .regtest, @splat(1), now);
+    var owner: Trial = undefined;
+    try owner.init(&host, data, 66);
+    var heads: [8]u32 = undefined;
+    var cells: [3]@import("utxo_stats.zig").Entry = undefined;
+    var projection: Utxos = undefined;
+    try projection.init(&heads, &cells, 987);
+    owner.attach_utxos(&projection);
+    _ = try owner.generate(3, now);
+    const previous = try projection.get(&host.head, &host.index);
+    try testing.expectEqual(3, previous.transactions);
+    try testing.expectEqual(3, projection.incremental_updates);
+    try testing.expectEqual(1, projection.rebuilds);
+
+    _ = try owner.generate(2, now);
+    try testing.expectEqual(5, host.log.tip().height);
+    try testing.expectError(error.Poisoned, projection.get(&host.head, &host.index));
+    try testing.expect(owner.indexed);
+    const txid = owner.lookup.block_entry(5, 0).?.txid;
+    const coin = try owner.lookup.lookup_with_block(&host.catalog, txid, null);
+    try testing.expectError(error.AlreadyConfirmed, owner.submit(coin.bytes, now));
+
+    try host.rollback(3, now);
+    try owner.refresh();
+    const restored = try projection.get(&host.head, &host.index);
+    try testing.expectEqualDeep(previous, restored);
+    try testing.expectEqual(2, projection.rebuilds);
+    try testing.expect(owner.indexed);
 }

@@ -252,6 +252,9 @@ pub const Controller = struct {
                 exchange.reject_candidate_block();
                 return err;
             };
+            // The next candidate in this pump can overwrite the index before-images.
+            // Refresh service projections while this publication is still available.
+            if (owner) |svc| svc.refresh() catch return error.RecoveryRequired;
             self.download.expected_local_height = host.catalog.height;
             self.download.expected_local_tip = host.catalog.tip();
             self.download.next_height += 1;

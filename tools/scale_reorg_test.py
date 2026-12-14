@@ -35,6 +35,8 @@ def exercise(binary, root, source, count, quic):
     with serve(binary, old, startup_limit=STARTUP) as api:
         base = api.call("getblockcount")
         assert base >= 100
+        common = api.call("gettxoutsetinfo")
+        assert common["transactions"] == common["txouts"] == base
         first = api.call("getblockhash", 1)
         txid = api.call("getblock", first, 1)["tx"][0]
         amount = api.call("getrawtransaction", txid, 1)["vout"][0]["valueZat"]
@@ -49,9 +51,12 @@ def exercise(binary, root, source, count, quic):
         assert api.call("getrawtransaction", pid, 1)["confirmations"] == DEPTH
         assert api.call("getrawtransaction", cid, 1)["confirmations"] == DEPTH - 1
         wait_pool(api, [])
+        orphan = api.call("gettxoutsetinfo")
+        assert orphan["transactions"] == orphan["txouts"] == base + DEPTH
     print("PASS old branch confirmed payments at", base + 1, "and", base + 2, flush=True)
     with serve(binary, new, startup_limit=STARTUP) as publisher:
         assert publisher.call("getblockcount") == base
+        assert publisher.call("gettxoutsetinfo") == common
         proposed = publisher.call("generate", DEPTH + 1)
         assert proposed[0] != removed and len(proposed) == DEPTH + 1
         args = {"seeds": (f"{publisher.node_id}@{publisher.udp}",)} if quic else {
@@ -61,13 +66,21 @@ def exercise(binary, root, source, count, quic):
             reader.wait_tip(proposed[-1])
             assert reader.call("getblockhash", base + 1) == proposed[0]
             assert reader.call("getblockhash", 1) == first
+            selected = publisher.call("gettxoutsetinfo")
+            assert reader.call("gettxoutsetinfo") == selected
+            assert orphan["utxo_commitment"] != selected["utxo_commitment"]
+            assert selected["txouts"] == selected["transactions"] == base + DEPTH + 1
             wait_pool(reader, [pid, cid])
             wait_pool(publisher, [pid, cid])
             print("PASS", "QUIC" if quic else "TCP", "replaced 100 blocks and relayed both",
                   flush=True)
             tip = publisher.call("generate", 1)[0]
             reader.wait_tip(tip)
+            confirmed = publisher.call("gettxoutsetinfo")
+            assert confirmed["txouts"] == confirmed["transactions"] == base + DEPTH + 2
+            assert confirmed["utxo_commitment"] != selected["utxo_commitment"]
             for api in (publisher, reader):
+                assert api.call("gettxoutsetinfo") == confirmed
                 wait_pool(api, [])
                 assert api.call("getblock", tip, 1)["tx"][1:] == [pid, cid]
                 assert api.call("getblockstats", tip, ["totalfee"]) == {"totalfee": 200_000}

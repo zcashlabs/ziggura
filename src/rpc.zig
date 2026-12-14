@@ -186,6 +186,25 @@ pub const Workspace = struct {
         }
     }
 
+    fn utxo_info(self: *Workspace, owner: anytype) control.Error![]const u8 {
+        const h = owner.host;
+        assert(owner.pending.stamp.same(h.index.stamp));
+        assert(!h.stopped);
+        if (owner.utxos) |cache| {
+            const info = cache.get(&h.head, &h.index) catch |err| return switch (err) {
+                error.NotSynced, error.Poisoned, error.StaleStats => error.IndexOutOfSync,
+                else => error.CorruptIndex,
+            };
+            return control.encode_txoutset_values(&info, &self.response_json);
+        }
+        return control.encode_txoutset_info(
+            &self.control_work,
+            &h.head,
+            &h.index,
+            &self.response_json,
+        );
+    }
+
     fn dispatch_control(
         self: *Workspace,
         owner: anytype,
@@ -231,12 +250,8 @@ pub const Workspace = struct {
                 break :blk .{ .value = .{ .mempool_info = out } };
             },
             .gettxoutsetinfo => blk: {
-                const out = control.encode_txoutset_info(
-                    &self.control_work,
-                    head,
-                    &owner.host.index,
-                    &self.response_json,
-                ) catch |err| break :blk .{ .failure = control.to_rpc_error(err) };
+                const out = self.utxo_info(owner) catch |err|
+                    break :blk .{ .failure = control.to_rpc_error(err) };
                 break :blk .{ .value = .{ .txoutset_info = out } };
             },
             .getnetworkinfo => blk: {

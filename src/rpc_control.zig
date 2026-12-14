@@ -67,7 +67,7 @@ pub const max_params_bytes: u32 = rpc.max_blockstats_params_bytes;
 const utxo_txid_buckets: u32 = 65_536;
 const utxo_txid_mask: u32 = utxo_txid_buckets - 1;
 const utxo_entry_personal = "ZcashUtxoEntry01";
-const bogo_utxo_overhead: u64 = 50;
+pub const bogo_utxo_overhead: u64 = 50;
 
 comptime {
     assert(std.math.isPowerOfTwo(utxo_txid_buckets));
@@ -405,7 +405,7 @@ fn record_utxo_txid(
     return error.ScanLimitExceeded;
 }
 
-fn hash_utxo_entry(
+pub fn hash_utxo_entry(
     key: *const idx.Key,
     height: u32,
     coinbase: bool,
@@ -430,8 +430,15 @@ pub fn encode_txoutset_info(
     dst: []u8,
 ) Error![]const u8 {
     const info = try compute_txoutset_info(work, head, index);
+    assert(info.height == head.chain.height);
+    assert(info.transactions <= info.txouts);
+    return encode_txoutset_values(&info, dst);
+}
+
+/// The direct scan and the incremental projection share the same RPC encoding.
+pub fn encode_txoutset_values(info: *const TxOutSetInfo, dst: []u8) Error![]const u8 {
     var w: json.Writer = .{ .bytes = dst };
-    write_txoutset_json(&w, &info) catch |err| return map_json_error(err);
+    write_txoutset_json(&w, info) catch |err| return map_json_error(err);
     const out = w.written();
     assert(out.len >= 2);
     assert(out[0] == '{');

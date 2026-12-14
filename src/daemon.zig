@@ -8,6 +8,7 @@ const net = @import("daemon_socket.zig");
 const stream = @import("daemon_clients.zig");
 const service = @import("service.zig");
 const archive = @import("tx_archive.zig");
+const utxo = @import("utxo_stats.zig");
 const clock = @import("transport.zig");
 const node = @import("node.zig");
 const rpc = @import("rpc.zig");
@@ -118,6 +119,7 @@ const Loop = struct {
     state: service.Memory,
     owner: service.Production,
     history: archive.Archive,
+    utxos: utxo.Stats,
     slots: Slots,
     udp: datagram.Endpoint,
     timer: std.time.Timer,
@@ -166,10 +168,29 @@ const Loop = struct {
         return true;
     }
 
+    const heads_bytes = utxo.max_heads * @sizeOf(u32);
+    const cells_bytes = @as(usize, utxo.max_entries) * @sizeOf(utxo.Entry);
+    const utxo_bytes = heads_bytes + cells_bytes;
+
+    fn attach_utxos(self: *Loop, buf: []u8, salt: u64) !void {
+        assert(buf.len == utxo_bytes);
+        const heads: []u32 = @alignCast(std.mem.bytesAsSlice(u32, buf[0..heads_bytes]));
+        const cells: []utxo.Entry = @alignCast(std.mem.bytesAsSlice(
+            utxo.Entry,
+            buf[heads_bytes..],
+        ));
+        assert(cells.len == utxo.max_entries);
+        try self.utxos.init(heads, cells, salt);
+        self.owner.attach_utxos(&self.utxos);
+        if (self.utxos.poisoned) {
+            std.debug.print("UTXO statistics unavailable for this chain.\n", .{});
+        }
+    }
+
     fn run(self: *Loop, host: *node.Production, dir: std.fs.Dir, config: Config) !void {
         // Reserve virtual address space once. Only bucket heads and the
         // prefix of entries needed by the selected chain are written.
-        const bytes = try archive.needed_bytes(.{});
+        const bytes = utxo_bytes + try archive.needed_bytes(.{});
         const data = try p.mmap(
             null,
             bytes,
@@ -180,8 +201,10 @@ const Loop = struct {
         );
         defer p.munmap(data);
         const salt = std.crypto.random.int(u64);
-        self.history = try archive.Archive.init(try archive.bind(data, .{}), salt);
+        const memory = try archive.bind(data[utxo_bytes..], .{});
+        self.history = try archive.Archive.init(memory, salt);
         try self.owner.init_with_history(host, &self.state, salt, &self.history);
+        try self.attach_utxos(data[0..utxo_bytes], std.crypto.random.int(u64));
         if (!self.owner.indexed) {
             std.debug.print("Transaction index unavailable. Admission is disabled.\n", .{});
         }

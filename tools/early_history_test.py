@@ -68,6 +68,11 @@ def check_rpc(api, stats, per_block):
     coins = api.call("gettxoutsetinfo")
     assert coins["txouts"] == stats["utxos"] and coins["pq_txouts"] == 0
     assert coins["total_amount_zat"] == stats["transparent"]
+    assert coins["transactions"] == stats["origins"]
+    assert coins["script_bytes"] == stats["script_bytes"]
+    assert coins["bogosize"] == 50 * stats["utxos"] + stats["script_bytes"]
+    assert coins["utxo_commitment"] == f"{stats['commitment']:064x}", coins
+    print("PASS independent UTXO commitment", coins["utxo_commitment"], flush=True)
     counts = api.call("getchaintxstats", HEIGHT)
     assert counts["txcount"] == stats["txs"] + 1
     assert counts["window_tx_count"] == stats["txs"]

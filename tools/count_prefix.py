@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 import hashlib
+import struct
 from pathlib import Path
 from io import BytesIO
 from pack_prefix import ANCHORS, HEADER_SIZE, block_id, recording
@@ -41,6 +42,14 @@ def merkle_root(leaves):
     return leaves[0]
 
 
+def entry_hash(txid, index, height, coinbase, amount, script):
+    # The node reports a commutative set digest in display order.
+    key = struct.pack("<B32sI", 0, txid, index)
+    meta = struct.pack("<I?q", height, coinbase, amount)
+    digest = hashlib.blake2b(key + meta + script, digest_size=32, person=b"ZcashUtxoEntry01")
+    return int.from_bytes(digest.digest(), "little")
+
+
 def read_tx(stream, coins, stats, coinbase, height, txids):
     pos = stream.tell()
     version = number(stream, 4)
@@ -57,15 +66,15 @@ def read_tx(stream, coins, stats, coinbase, height, txids):
         if coinbase:
             assert source == (bytes(32), 0xFFFFFFFF)
         else:
-            amount, origin = coins.pop(source)
-            if origin:
+            amount, origin, reward, _ = coins.pop(source)
+            if reward:
                 assert origin + 100 <= height
             inputs += amount
             stats["spends"] += 1
-    outputs = []
+    outputs, scripts = [], []
     for _ in range(compact(stream)):
         outputs.append(number(stream, 8))
-        take(stream, compact(stream))
+        scripts.append(take(stream, compact(stream)))
     take(stream, 4)
     count = compact(stream) if version == 2 else 0
     for _ in range(count):
@@ -84,7 +93,7 @@ def read_tx(stream, coins, stats, coinbase, height, txids):
     txids.append(txid)
     for i, amount in enumerate(outputs):
         assert (txid, i) not in coins
-        coins[txid, i] = amount, height if coinbase else 0
+        coins[txid, i] = amount, height, coinbase, scripts[i]
     stats["txs"] += 1
     stats["outputs"] += len(outputs)
     if coinbase:
@@ -124,7 +133,13 @@ def audit(data, through=400, per_block=None):
             per_block.append((height, tx_count, fees))
     assert not archive.read(1) and prev[::-1].hex() == ANCHORS[through]
     stats["utxos"] = len(coins)
-    stats["transparent"] = sum(value for value, _ in coins.values())
+    stats["transparent"] = sum(c[0] for c in coins.values())
+    stats["origins"] = len({txid for txid, _ in coins})
+    stats["script_bytes"] = sum(len(c[3]) for c in coins.values())
+    stats["commitment"] = sum(
+        entry_hash(txid, n, h, minted, value, script)
+        for (txid, n), (value, h, minted, script) in coins.items()
+    ) % (1 << 256)
     issued = 62_500 * through * (through + 1) // 2
     assert stats["transparent"] + stats["sprout"] + stats["unclaimed"] == issued
     return stats
