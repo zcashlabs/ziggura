@@ -179,7 +179,7 @@ fn verify_prepared_parts(
     assert(!neg_delta_g2.infinity);
 
     const proof = try decode_non_identity_proof(proof_bytes);
-    const linear = bls12.multi_scalar_mul(ic[1..], inputs);
+    const linear = bls12.weighted.public_inputs(ic[1..], inputs);
     const acc = linear.add_mixed(&ic[0]).to_affine();
     assert(acc.is_on_curve());
 

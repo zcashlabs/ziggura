@@ -8,7 +8,7 @@ const tx = @import("../chain/root.zig").transaction;
 const script = @import("transparent/script.zig");
 const rules = @import("../chain/root.zig").rules;
 const sighash = @import("transparent/sighash.zig");
-const secp = @import("../crypto/root.zig").secp256k1;
+pub const spends = @import("transparent/spends.zig");
 const actions = @import("shielded/orchard_auth.zig");
 const sapling = @import("shielded/sapling_auth.zig");
 const decrypt = @import("shielded/sapling_recovery.zig");
@@ -18,7 +18,14 @@ const bctv = @import("proofs/bctv14.zig");
 const sprout = @import("shielded/sprout.zig");
 const keys = @import("../crypto/root.zig").keys;
 const halo = @import("../crypto/root.zig").halo2;
-const max_actions = @import("../crypto/root.zig").queries.max_actions;
+const queries = @import("../crypto/root.zig").queries;
+const max_actions = queries.max_actions;
+
+comptime {
+    const per_action = 820 + 64 + queries.action_proof_bytes;
+    assert(max_actions == (c.max_block - queries.base_proof_bytes) / per_action);
+    assert(max_actions >= rules.nu7_action_limit);
+}
 
 pub const Error = script.Error || tx.Error || sighash.Error || keys.Error || halo.Error ||
     sapling.Error || actions.Error || groth.Error || bctv.Error || sprout.Error ||
@@ -33,13 +40,33 @@ pub const Workspace = struct {
     bctv_keys: bctv.Keys,
     prover_inputs: [max_actions]halo.Statement,
     proofs: halo.Verifier,
+    batch_random: ?groth.Random,
 
     pub fn init(self: *Workspace) void {
-        comptime assert(max_actions == 330);
+        comptime assert(max_actions == 632);
         comptime assert(@sizeOf(halo.Statement) == 320);
+        self.batch_random = null;
         self.proofs.init();
         self.groth_keys.initialized = false;
         self.bctv_keys.initialized = false;
+    }
+
+    /// Called once per worker before it starts. The caller must provide
+    /// cryptographically secure entropy independent of all transaction data.
+    pub fn enable_batch(self: *Workspace, entropy: std.Random) void {
+        assert(self.batch_random == null);
+        var seed: [groth.Random.secret_seed_length]u8 = undefined;
+        defer std.crypto.secureZero(u8, &seed);
+        entropy.bytes(&seed);
+        self.batch_random = groth.Random.init(seed);
+        assert(self.batch_random != null);
+    }
+
+    pub fn wipe_batch(self: *Workspace) void {
+        comptime assert(groth.Random.secret_seed_length >= 32);
+        if (self.batch_random) |*rng| std.crypto.secureZero(u8, std.mem.asBytes(rng));
+        self.batch_random = null;
+        assert(self.batch_random == null);
     }
 
     fn verify_actions(
@@ -50,16 +77,13 @@ pub const Workspace = struct {
         hash: c.Hash,
     ) Error!void {
         if (bundle.count == 0) return;
-        if (bundle.count > max_actions) return error.InvalidActionCount;
+        const limit = if (active.at_least(.nu7)) rules.nu7_action_limit else max_actions;
+        if (bundle.count > limit) return error.InvalidActionCount;
         const version: halo.Version = if (active.at_least(.nu6_3))
             .post_nu6_3
         else if (active == .nu6_2) .fixed else .insecure;
-        try actions.verify(bundle, hash);
         const inputs = self.prover_inputs[0..bundle.count];
-        for (inputs, 0..) |*item, position| {
-            const post = version == .post_nu6_3;
-            item.* = try actions.statement(bundle, @intCast(position), pool, post);
-        }
+        try actions.verify_and_prepare(bundle, hash, pool, version == .post_nu6_3, inputs);
         assert(inputs.len > 0);
         const proofs = &self.proofs;
         try proofs.check(version, inputs, bundle.proof);
@@ -67,51 +91,72 @@ pub const Workspace = struct {
     }
 };
 
-const Request = struct {
-    transaction: *const tx.Tx,
-    prepared: *const sighash.Prepared,
-    coins: []const Coin,
-    position: u32 = 0,
-    cursor: sighash.Cursor = .{},
-    failure: ?sighash.Error = null,
-
-    fn check(ctx: *const anyopaque, sig: []const u8, pk: []const u8, code: []const u8) bool {
-        const self: *Request = @ptrCast(@alignCast(@constCast(ctx)));
-        assert(sig.len <= 520);
-        assert(pk.len <= 520);
-        if (sig.len <= 1 or self.failure != null) return false;
-        const input = sighash.Input{
-            .index = self.position,
-            .hash_type = sig[sig.len - 1],
-            .script_code = code,
-        };
-        const hash = self.prepared.compute_with_cursor(
-            &self.cursor,
-            self.transaction,
-            self.coins,
-            input,
-        ) catch |err| {
-            self.failure = err;
-            return false;
-        };
-        assert(self.position < self.coins.len);
-        return secp.verify_digest(hash, sig[0 .. sig.len - 1], pk);
-    }
-};
-
+/// Synchronous callers always check every proof individually.
 pub fn verify(work: *Workspace, t: *const tx.Tx, active: rules.Epoch) Error!void {
+    assert(t.input_count <= work.coins.len);
+    assert(active.permits(t.version));
+    return verify_transaction(work, t, active, .individual);
+}
+
+const ProofMode = enum { individual, combined, separate_jobs };
+
+/// A decoded transaction needs one primary job. Large proof bundles receive
+/// extra jobs, each covering a disjoint range in spend-then-output order.
+pub fn job_count(t: *const tx.Tx) u32 {
+    const total = t.sapling.spend_count + t.sapling.output_count;
+    assert(total <= c.max_block / groth.sapling_modern_spend_size);
+    comptime assert(groth.batch_size > 1);
+    if (total <= groth.batch_size) return 1;
+    return 1 + (total + groth.batch_size - 1) / groth.batch_size;
+}
+
+/// Only success of ALL ordinals in 0..job_count(t) authorizes t. The primary
+/// job alone consumes prevouts and checks signatures, balance and coinbase.
+pub fn verify_job(
+    work: *Workspace,
+    t: *const tx.Tx,
+    active: rules.Epoch,
+    ordinal: u32,
+) Error!void {
+    const jobs = job_count(t);
+    assert(ordinal < jobs);
+    assert(active.permits(t.version));
+    if (ordinal == 0) {
+        const mode: ProofMode = if (jobs == 1) .combined else .separate_jobs;
+        return verify_transaction(work, t, active, mode);
+    }
+    const start = (ordinal - 1) * groth.batch_size;
+    const end = @min(start + groth.batch_size, t.sapling.spend_count + t.sapling.output_count);
+    return verify_range(work, t, start, end);
+}
+
+fn verify_range(work: *Workspace, t: *const tx.Tx, start: u32, end: u32) Error!void {
+    assert(start < end);
+    assert(end - start <= groth.batch_size);
+    const key = &work.groth_keys;
+    if (!key.initialized) try key.init();
+    const rng = if (work.batch_random) |*random| random else null;
+    return groth.verify_sapling_range(key, t, start, end, rng);
+}
+
+fn verify_transaction(
+    work: *Workspace,
+    t: *const tx.Tx,
+    active: rules.Epoch,
+    mode: ProofMode,
+) Error!void {
     assert(t.input_count <= work.coins.len);
     assert(active.permits(t.version));
     const has_joinsplits = t.joinsplits.len > 0;
     if (has_joinsplits and (t.version < 2 or t.version > 4)) return error.MalformedBundle;
     const s = t.sapling.spend_count + t.sapling.output_count;
-    const shielded = has_joinsplits or s + t.orchard.count + t.ironwood.count > 0;
+    const shielded = spends.has_shielded(t);
     const coinbase = t.is_coinbase();
     if (coinbase and has_joinsplits) return error.CoinbaseHasJoinSplits;
     if (coinbase and !shielded) return;
     const coins = work.coins[0..if (coinbase) 0 else t.input_count];
     const prepared = try sighash.Prepared.init(t, active.branch(), coins);
-    if (!coinbase) try scripts(work, t, &prepared, coins);
+    if (!coinbase) try spends.verify(&work.machine, t, &prepared, coins);
     if (!shielded) return;
     const hash = try prepared.compute(t, coins, null);
     try work.verify_actions(active, .orchard, &t.orchard, hash);
@@ -119,9 +164,15 @@ pub fn verify(work: *Workspace, t: *const tx.Tx, active: rules.Epoch) Error!void
     if (has_joinsplits) try verify_joinsplits(work, t, active, hash);
     if (s > 0) {
         try sapling.verify(t, hash);
-        const proof_keys = &work.groth_keys;
-        if (!proof_keys.initialized) try proof_keys.init();
-        try groth.verify_sapling(proof_keys, t);
+        switch (mode) {
+            .individual => {
+                const proof_keys = &work.groth_keys;
+                if (!proof_keys.initialized) try proof_keys.init();
+                try groth.verify_sapling(proof_keys, t);
+            },
+            .combined => try verify_range(work, t, 0, s),
+            .separate_jobs => assert(job_count(t) > 1),
+        }
         if (coinbase) {
             // ZIP 212 requires the new plaintext for coinbase even during its grace period.
             const rule: decrypt.Rule = if (active.at_least(.canopy))
@@ -163,28 +214,6 @@ fn verify_joinsplits(
         if (!proof_keys.initialized) try proof_keys.init();
         try bctv.verify_sprout(proof_keys, t);
     }
-}
-
-fn scripts(
-    work: *Workspace,
-    t: *const tx.Tx,
-    prepared: *const sighash.Prepared,
-    coins: []const Coin,
-) Error!void {
-    assert(t.input_count == coins.len);
-    var req = Request{ .transaction = t, .prepared = prepared, .coins = coins };
-    var inputs = try c.Reader.init(t.inputs);
-    for (coins, 0..) |coin, n| {
-        req.position = @intCast(n);
-        const input = try tx.Input.read(&inputs);
-        const passed = script.verify(&work.machine, input.script, coin.script, .{
-            .ctx = &req,
-            .verify = Request.check,
-        }, .{ .tx_lock_time = t.lock_time, .input_sequence = input.sequence });
-        if (req.failure) |err| return err;
-        try passed;
-    }
-    assert(inputs.left() == 0);
 }
 
 const sprout_vectors = @import("../testing/root.zig").sprout_vectors;

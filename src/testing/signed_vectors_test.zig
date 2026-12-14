@@ -526,3 +526,108 @@ test "signed_vectors: modern Regtest ZIP 244 v5/v6 P2PKH, P2SH, child, negatives
         .parent_pay = 10_000_000,
     });
 }
+
+const ManyInputs = struct {
+    const n = 2 * auth.spends.per_job + 1;
+    const borders = [_]u32{ 0, 255, 256, 511, 512 };
+
+    raw: [n * 48]u8,
+    unlocks: [borders.len][sv.max_script_sig_len]u8,
+    lens: [borders.len]u32 = @splat(0),
+
+    fn encode(self: *ManyInputs, version: u32, active: rules.Epoch) !tx.Tx {
+        var w = c.Writer{ .bytes = &self.raw };
+        try w.int(u32, 0x8000_0000 | version);
+        try w.int(u32, tx.groups[version]);
+        if (version > 4) {
+            try w.int(u32, active.branch());
+            try w.int(u32, 0);
+            try w.int(u32, 0);
+        }
+        try w.compact(n);
+        var at: u32 = 0;
+        for (0..n) |i| {
+            try w.put(&([_]u8{0x42} ** 32));
+            try w.int(u32, @intCast(i));
+            if (at < borders.len and i == borders[at]) {
+                try w.compact(self.lens[at]);
+                try w.put(self.unlocks[at][0..self.lens[at]]);
+                at += 1;
+            } else try w.compact(0);
+            try w.int(u32, @intCast(1_000 + i));
+        }
+        try w.compact(1);
+        try w.int(i64, 10_000);
+        try w.put(&.{ 1, 0x51 });
+        if (version == 4) try w.put(&([_]u8{0} ** 16));
+        try w.put(&.{ 0, 0, 0 });
+        if (version == 6) try w.int(u8, 0);
+        std.debug.assert(at == borders.len);
+        std.debug.assert(w.written().len <= self.raw.len);
+        return tx.Tx.decode(w.written());
+    }
+
+    fn sign(
+        self: *ManyInputs,
+        keys: *const TestKeys,
+        coins: []auth.Coin,
+        version: u32,
+        active: rules.Epoch,
+    ) !tx.Tx {
+        self.lens = @splat(0);
+        const t = try self.encode(version, active);
+        for (coins, 0..) |*coin, i| {
+            coin.* = .{ .value = @intCast(1000 + i), .script = &.{0x51} };
+        }
+        for (borders) |i| coins[i].script = &keys.p2pkh_a;
+        const prepared = try sighash.Prepared.init(&t, active.branch(), coins);
+        for (borders, 0..) |i, j| {
+            const hash = try prepared.compute(&t, coins, .{
+                .index = i,
+                .script_code = coins[i].script,
+                .hash_type = 1,
+            });
+            var buf: [sv.max_sig_len]u8 = undefined;
+            const sig = try keys.a.sign_der(hash, 1, &buf);
+            const bytes = try sv.p2pkh_unlock(sig, keys.a.pubkey, &self.unlocks[j]);
+            self.lens[j] = @intCast(bytes.len);
+        }
+        std.debug.assert(t.input_count == n);
+        std.debug.assert(coins.len == n);
+        return self.encode(version, active);
+    }
+};
+
+test "signed_vectors: shared transparent input ranges bind every boundary in v4 through v6" {
+    const pool_type = @import("../state/root.zig").verify_batch.Pool;
+    const a = testing.allocator;
+    var pool: pool_type = undefined;
+    try pool.init(a, 4);
+    defer pool.deinit();
+    const work = try a.create(auth.Workspace);
+    defer a.destroy(work);
+    work.init();
+    const keys = try TestKeys.init();
+    var many: ManyInputs = undefined;
+    const coins = work.coins[0..ManyInputs.n];
+    for ([_]u32{ 4, 5, 6 }, [_]rules.Epoch{ .canopy, .nu5, .nu7 }) |version, active| {
+        const t = try many.sign(&keys, coins, version, active);
+        try auth.verify(work, &t, active);
+        pool.begin();
+        pool.submit(&t, active, work);
+        coins[256].value += 1;
+        try pool.finish();
+        coins[256].value -= 1;
+        try testing.expectEqual(3, pool.submitted);
+        try testing.expectEqual(pool.submitted, pool.joined);
+        for (ManyInputs.borders) |i| {
+            coins[i].value += 1;
+            try testing.expectError(error.EvalFalse, auth.verify(work, &t, active));
+            pool.begin();
+            pool.submit(&t, active, work);
+            try testing.expectError(error.EvalFalse, pool.finish());
+            try testing.expectEqual(3, pool.joined);
+            coins[i].value -= 1;
+        }
+    }
+}

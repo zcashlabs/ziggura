@@ -88,9 +88,7 @@ const DecodedAction = struct {
     cv_net: pallas.Affine,
     nf: pallas.Fp,
     rk: pallas.Affine,
-    rk_bytes: [32]u8,
     cmx: pallas.Fp,
-    epk: pallas.Affine,
 };
 
 const DecodedFlags = struct {
@@ -136,9 +134,7 @@ fn decode_action(raw: *const [action_len]u8) Error!DecodedAction {
         .cv_net = cv_net,
         .nf = nf,
         .rk = rk,
-        .rk_bytes = rk_bytes,
         .cmx = cmx,
-        .epk = epk,
     };
 }
 
@@ -221,6 +217,37 @@ fn binding_validating_key(cv_sum: pallas.Point, balance: i64) pallas.Point {
 /// bundle RedPallas binding signature against `sighash` (Zcash Spec §4.6,
 /// §4.14, §5.4.7).
 pub fn verify(bundle: *const transaction.Actions, sighash: [32]u8) Error!void {
+    comptime assert(signature_len == 64);
+    comptime assert(action_len == 820);
+    return verify_bundle(bundle, sighash, null);
+}
+
+const Inputs = struct {
+    flags: DecodedFlags,
+    out: [][10]pallas.Fp,
+};
+
+/// Produce one Halo statement per verified spend. The caller must discard
+/// the entire output on failure, including a failed binding signature.
+pub fn verify_and_prepare(
+    bundle: *const transaction.Actions,
+    sighash: [32]u8,
+    pool: Pool,
+    post_nu6_3: bool,
+    out: [][10]pallas.Fp,
+) Error!void {
+    if (out.len != bundle.count) return error.InvalidActionIndex;
+    const flags = try decode_flags(bundle.flags, pool, post_nu6_3);
+    assert(out.len == bundle.count);
+    assert(pool == .orchard or post_nu6_3);
+    return verify_bundle(bundle, sighash, .{ .flags = flags, .out = out });
+}
+
+fn verify_bundle(
+    bundle: *const transaction.Actions,
+    sighash: [32]u8,
+    inputs: ?Inputs,
+) Error!void {
     if (bundle.count == 0) {
         return validate_empty_bundle(bundle);
     }
@@ -231,7 +258,7 @@ pub fn verify(bundle: *const transaction.Actions, sighash: [32]u8) Error!void {
     if (bundle.balance < -codec.max_money or bundle.balance > codec.max_money) {
         return error.InvalidBalance;
     }
-    _ = try decode_anchor(bundle.anchor);
+    const anchor = try decode_anchor(bundle.anchor);
 
     const sigs_base: usize = bundle.proof.len;
     var cv_sum = pallas.Point.identity;
@@ -243,17 +270,17 @@ pub fn verify(bundle: *const transaction.Actions, sighash: [32]u8) Error!void {
 
         const sig_offset: usize = sigs_base + @as(usize, i) * signature_len;
         const sig_bytes: [signature_len]u8 = bundle.auth[sig_offset..][0..signature_len].*;
-        pallas.verify(.spend, decoded.rk_bytes, sig_bytes, &sighash) catch {
+        pallas.verify_affine(.spend, decoded.rk, sig_bytes, &sighash) catch {
             return error.InvalidSpendSignature;
         };
+        if (inputs) |dst| dst.out[i] = build_statement(&decoded, dst.flags, anchor);
     }
 
     const bvk = binding_validating_key(cv_sum, bundle.balance);
-    const bvk_bytes = bvk.to_bytes();
     const bind_offset: usize = sigs_base + @as(usize, bundle.count) * signature_len;
     assert(bind_offset + signature_len == bundle.auth.len);
     const bind_sig: [signature_len]u8 = bundle.auth[bind_offset..][0..signature_len].*;
-    pallas.verify(.binding, bvk_bytes, bind_sig, &sighash) catch {
+    pallas.verify_affine(.binding, bvk.to_affine(), bind_sig, &sighash) catch {
         return error.InvalidBindingSignature;
     };
     assert(i == bundle.count);
@@ -281,6 +308,14 @@ pub fn statement(
 
     const action_offset: usize = @as(usize, index) * action_len;
     const decoded = try decode_action(bundle.items[action_offset..][0..action_len]);
+    return build_statement(&decoded, flags, anchor);
+}
+
+fn build_statement(
+    decoded: *const DecodedAction,
+    flags: DecodedFlags,
+    anchor: pallas.Fp,
+) [10]pallas.Fp {
     assert(!decoded.cv_net.is_identity() or
         (decoded.cv_net.x.is_zero() and decoded.cv_net.y.is_zero()));
     assert(!decoded.rk.is_identity());
@@ -927,4 +962,49 @@ test "seeded property test verifies randomized multi-action bundles and rejects 
         const b_mut = test_wire_synthetic(&mut, count, sum_bal, flags);
         try std.testing.expectError(error.InvalidSpendSignature, verify(&b_mut, mut.sighash));
     }
+}
+
+test "one-pass Orchard and Ironwood input preparation matches independent statements" {
+    const testing = std.testing;
+    const values = [_]i64{ 1000, -500, 200 };
+    const blinds = [_]pallas.Fq{
+        pallas.Fq.from_u64(17),
+        pallas.Fq.from_u64(29),
+        pallas.Fq.from_u64(43),
+    };
+    const syn = test_build_synthetic_bundle(3, &values, &blinds);
+    var bundle = test_wire_synthetic(&syn, 3, 700, 0x03);
+    var output: [3][10]pallas.Fp = undefined;
+    for ([_]Pool{ .orchard, .orchard, .ironwood, .ironwood }, 0..) |pool, i| {
+        const post = i != 0;
+        bundle.flags = if (i == 3) 0x07 else 0x03;
+        try verify_and_prepare(&bundle, syn.sighash, pool, post, &output);
+        for (&output, 0..) |*got, k| {
+            const expected = try statement(&bundle, @intCast(k), pool, post);
+            try testing.expectEqual(expected, got.*);
+        }
+    }
+    try testing.expectError(
+        error.InvalidFlags,
+        verify_and_prepare(&bundle, syn.sighash, .orchard, true, &output),
+    );
+    try testing.expectError(
+        error.InvalidPoolVersion,
+        verify_and_prepare(&bundle, syn.sighash, .ironwood, false, &output),
+    );
+    try testing.expectError(
+        error.InvalidActionIndex,
+        verify_and_prepare(&bundle, syn.sighash, .ironwood, true, output[0..2]),
+    );
+    var wrong = syn.sighash;
+    wrong[31] ^= 0x80;
+    try testing.expectError(
+        error.InvalidSpendSignature,
+        verify_and_prepare(&bundle, wrong, .ironwood, true, &output),
+    );
+    bundle.balance -= 1;
+    try testing.expectError(
+        error.InvalidBindingSignature,
+        verify_and_prepare(&bundle, syn.sighash, .ironwood, true, &output),
+    );
 }

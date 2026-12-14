@@ -19,6 +19,10 @@ const jubjub = @import("../../crypto/root.zig").jubjub;
 const codec = @import("../../common/root.zig").codec;
 const transaction = @import("../../chain/root.zig").transaction;
 const vk = @import("groth16_vk.zig");
+const batch = @import("groth16_batch.zig");
+
+pub const Random = batch.Random;
+pub const batch_size: u32 = batch.capacity;
 
 pub const Error = vk.Error || error{
     InvalidValueCommitment,
@@ -83,11 +87,45 @@ pub fn verify_sapling(keys: *const Keys, t: *const transaction.Tx) Error!void {
     assert(t.version >= 1 and t.version <= 6);
     const s = &t.sapling;
     if (s.spend_count == 0 and s.output_count == 0) return;
-    if (t.version < 4) return error.InvalidBundleLayout;
-    if (t.version == 4) {
-        try verify_sapling_v4(keys, s);
-    } else {
-        try verify_sapling_modern(keys, s);
+    try check_layout(t);
+    for (0..s.spend_count) |i| {
+        const part = try spend(t, @intCast(i));
+        try keys.sapling_spend.verify(part.proof, &part.inputs);
+    }
+    for (0..s.output_count) |i| {
+        const part = try output(t, @intCast(i));
+        try keys.sapling_output.verify(part.proof, &part.inputs);
+    }
+}
+
+/// One bounded work item. Number the spends first, then the outputs. A range
+/// spanning both circuits must satisfy two different verification equations.
+pub fn verify_sapling_range(
+    keys: *const Keys,
+    t: *const transaction.Tx,
+    start: u32,
+    end: u32,
+    random: ?*Random,
+) Error!void {
+    assert(keys.initialized);
+    try check_layout(t);
+    const split = t.sapling.spend_count;
+    if (start >= end or end > split + t.sapling.output_count) return error.InvalidBundleLayout;
+    if (end - start > batch_size) return error.InvalidBundleLayout;
+    if (start < split) {
+        const count = @min(end, split) - start;
+        assert(count > 0 and count <= batch_size);
+        var parts: [batch_size]batch.Statement(7) = undefined;
+        for (0..count) |i| parts[i] = try spend(t, start + @as(u32, @intCast(i)));
+        try batch.verify(7, &keys.sapling_spend, parts[0..count], random);
+    }
+    if (end > split) {
+        const first = @max(start, split) - split;
+        const count = end - split - first;
+        assert(count > 0 and count <= batch_size);
+        var parts: [batch_size]batch.Statement(5) = undefined;
+        for (0..count) |i| parts[i] = try output(t, first + @as(u32, @intCast(i)));
+        try batch.verify(5, &keys.sapling_output, parts[0..count], random);
     }
 }
 
@@ -125,14 +163,8 @@ pub fn verify_sapling_spend(
     assert(!spend_vk.neg_gamma_g2.infinity);
     const anchor = bls12.Fr.from_bytes_le(anchor_bytes) catch return error.InvalidAnchor;
     assert(anchor.is_canonical());
-    return verify_sapling_spend_with_anchor(
-        spend_vk,
-        cv_bytes,
-        &anchor,
-        nullifier,
-        rk_bytes,
-        proof_bytes,
-    );
+    const inputs = try spend_inputs(cv_bytes, &anchor, nullifier, rk_bytes);
+    return spend_vk.verify(proof_bytes, &inputs);
 }
 
 /// Verify a single Sapling Output statement and 192-byte compressed Groth16 proof.
@@ -144,6 +176,17 @@ pub fn verify_sapling_output(
     proof_bytes: *const [vk.proof_size]u8,
 ) Error!void {
     assert(!output_vk.neg_gamma_g2.infinity);
+    const inputs = try output_inputs(cv_bytes, cmu_bytes, epk_bytes);
+    assert(inputs.len == sapling_output_input_count);
+    return output_vk.verify(proof_bytes, &inputs);
+}
+
+fn output_inputs(
+    cv_bytes: *const [32]u8,
+    cmu_bytes: *const [32]u8,
+    epk_bytes: *const [32]u8,
+) Error![sapling_output_input_count]bls12.Fr {
+    comptime assert(sapling_output_input_count == 5);
     const cv = try decode_jubjub_non_small(
         cv_bytes,
         error.InvalidValueCommitment,
@@ -163,7 +206,7 @@ pub fn verify_sapling_output(
         cmu,
     };
     assert(inputs[4].is_canonical());
-    return output_vk.verify(proof_bytes, &inputs);
+    return inputs;
 }
 
 /// Verify a single 1698-byte Sprout Groth16 JoinSplit description against `join_key`.
@@ -262,104 +305,60 @@ pub fn pack_sprout_inputs(raw: *const [sprout_public_bytes_len]u8) [sprout_input
 
 // --- Internal Helpers ---
 
-fn verify_sapling_v4(keys: *const Keys, s: *const transaction.Sapling) Error!void {
-    assert(keys.initialized);
-    if (s.spend_count > codec.max_block / sapling_v4_spend_size) return error.InvalidBundleLayout;
-    if (s.output_count > codec.max_block / sapling_v4_output_size) return error.InvalidBundleLayout;
-    if (s.spends.len != @as(u64, s.spend_count) * sapling_v4_spend_size) {
-        return error.InvalidBundleLayout;
-    }
-    if (s.outputs.len != @as(u64, s.output_count) * sapling_v4_output_size) {
-        return error.InvalidBundleLayout;
-    }
-    var i: u32 = 0;
-    while (i < s.spend_count) : (i += 1) {
-        const sp = s.spends[i * sapling_v4_spend_size ..][0..sapling_v4_spend_size];
-        try verify_sapling_spend(
-            &keys.sapling_spend,
-            sp[0..32],
-            sp[32..64],
-            sp[64..96],
-            sp[96..128],
-            sp[128..320],
-        );
-    }
-    assert(i == s.spend_count);
-    var j: u32 = 0;
-    while (j < s.output_count) : (j += 1) {
-        const out = s.outputs[j * sapling_v4_output_size ..][0..sapling_v4_output_size];
-        try verify_sapling_output(
-            &keys.sapling_output,
-            out[0..32],
-            out[32..64],
-            out[64..96],
-            out[756..948],
-        );
-    }
-    assert(j == s.output_count);
+fn check_layout(t: *const transaction.Tx) Error!void {
+    if (t.version < 4 or t.version > 6) return error.InvalidBundleLayout;
+    const s = &t.sapling;
+    const legacy = t.version == 4;
+    const spend_len = if (legacy) sapling_v4_spend_size else sapling_modern_spend_size;
+    const output_len = if (legacy) sapling_v4_output_size else sapling_modern_output_size;
+    if (s.spend_count > codec.max_block / spend_len) return error.InvalidBundleLayout;
+    if (s.output_count > codec.max_block / output_len) return error.InvalidBundleLayout;
+    if (s.spends.len != s.spend_count * spend_len) return error.InvalidBundleLayout;
+    if (s.outputs.len != s.output_count * output_len) return error.InvalidBundleLayout;
+    assert(s.spends.len <= codec.max_block);
+    assert(s.outputs.len <= codec.max_block);
+    if (legacy) return;
+    if (s.spend_count > 0 and s.anchor.len != 32) return error.InvalidBundleLayout;
+    const expected = 256 * s.spend_count + 192 * s.output_count + 64;
+    if (s.auth.len != expected) return error.InvalidBundleLayout;
 }
 
-fn verify_sapling_modern(keys: *const Keys, s: *const transaction.Sapling) Error!void {
-    assert(keys.initialized);
-    if (s.spend_count > codec.max_block / sapling_modern_spend_size) {
-        return error.InvalidBundleLayout;
-    }
-    if (s.output_count > codec.max_block / sapling_modern_output_size) {
-        return error.InvalidBundleLayout;
-    }
-    if (s.spends.len != @as(u64, s.spend_count) * sapling_modern_spend_size) {
-        return error.InvalidBundleLayout;
-    }
-    if (s.outputs.len != @as(u64, s.output_count) * sapling_modern_output_size) {
-        return error.InvalidBundleLayout;
-    }
-    const expected_auth: u64 =
-        256 * @as(u64, s.spend_count) + 192 * @as(u64, s.output_count) + 64;
-    if (s.auth.len != expected_auth) return error.InvalidBundleLayout;
-
-    if (s.spend_count > 0) {
-        if (s.anchor.len != 32) return error.InvalidBundleLayout;
-        const anchor = bls12.Fr.from_bytes_le(s.anchor[0..32]) catch return error.InvalidAnchor;
-        var i: u32 = 0;
-        while (i < s.spend_count) : (i += 1) {
-            const sp = s.spends[i * sapling_modern_spend_size ..][0..sapling_modern_spend_size];
-            const proof = s.auth[i * vk.proof_size ..][0..vk.proof_size];
-            try verify_sapling_spend_with_anchor(
-                &keys.sapling_spend,
-                sp[0..32],
-                &anchor,
-                sp[32..64],
-                sp[64..96],
-                proof,
-            );
-        }
-        assert(i == s.spend_count);
-    }
-
-    const out_proofs_base: u32 = 256 * s.spend_count;
-    var j: u32 = 0;
-    while (j < s.output_count) : (j += 1) {
-        const out = s.outputs[j * sapling_modern_output_size ..][0..sapling_modern_output_size];
-        const proof = s.auth[out_proofs_base + j * vk.proof_size ..][0..vk.proof_size];
-        try verify_sapling_output(
-            &keys.sapling_output,
-            out[0..32],
-            out[32..64],
-            out[64..96],
-            proof,
-        );
-    }
-    assert(j == s.output_count);
+fn spend(t: *const transaction.Tx, i: u32) Error!batch.Statement(7) {
+    const s = &t.sapling;
+    assert(i < s.spend_count);
+    assert(t.version >= 4 and t.version <= 6);
+    const legacy = t.version == 4;
+    const stride = if (legacy) sapling_v4_spend_size else sapling_modern_spend_size;
+    const sp = s.spends[i * stride ..][0..stride];
+    const anchor_bytes = if (legacy) sp[32..64] else s.anchor[0..32];
+    const anchor = bls12.Fr.from_bytes_le(anchor_bytes) catch return error.InvalidAnchor;
+    const tail = if (legacy) sp[64..128] else sp[32..96];
+    return .{
+        .inputs = try spend_inputs(sp[0..32], &anchor, tail[0..32], tail[32..64]),
+        .proof = if (legacy) sp[128..320] else s.auth[i * vk.proof_size ..][0..vk.proof_size],
+    };
 }
 
-fn verify_sapling_spend_with_anchor(
-    spend_vk: *const vk.PreparedKey(vk.sapling_spend_ic_count),
+fn output(t: *const transaction.Tx, i: u32) Error!batch.Statement(5) {
+    const s = &t.sapling;
+    assert(i < s.output_count);
+    assert(t.version >= 4 and t.version <= 6);
+    const legacy = t.version == 4;
+    const stride = if (legacy) sapling_v4_output_size else sapling_modern_output_size;
+    const out = s.outputs[i * stride ..][0..stride];
+    const offset = 256 * s.spend_count + i * vk.proof_size;
+    return .{
+        .inputs = try output_inputs(out[0..32], out[32..64], out[64..96]),
+        .proof = if (legacy) out[756..948] else s.auth[offset..][0..vk.proof_size],
+    };
+}
+
+fn spend_inputs(
     cv_bytes: *const [32]u8,
     anchor: *const bls12.Fr,
     nullifier: *const [32]u8,
     rk_bytes: *const [32]u8,
-    proof_bytes: *const [vk.proof_size]u8,
-) Error!void {
+) Error![sapling_spend_input_count]bls12.Fr {
     assert(anchor.is_canonical());
     const rk = try decode_jubjub_non_small(
         rk_bytes,
@@ -382,7 +381,7 @@ fn verify_sapling_spend_with_anchor(
         packed_nf[1],
     };
     assert(inputs[5].is_canonical());
-    return spend_vk.verify(proof_bytes, &inputs);
+    return inputs;
 }
 
 fn decode_jubjub_non_small(
@@ -908,4 +907,57 @@ test "swapped V4 proofs, non-canonical ZIP 216, order-4 torsion, and bad layouts
         .sapling = .{ .spend_count = 1, .spends = &.{}, .auth = &.{} },
     };
     try std.testing.expectError(error.InvalidBundleLayout, verify_sapling(&keys, &bad_layout));
+}
+
+test "Sapling batch checks both circuits and rejects cancellation and identity" {
+    const t = std.testing;
+    const block = @import("../block.zig");
+    const keys = try t.allocator.create(Keys);
+    defer t.allocator.destroy(keys);
+    try keys.init();
+    var rng = Random.init(@splat(27));
+    const raw = @embedFile("../../testdata/mainnet/main-1687106.bin");
+    const b = try block.Parsed.parse(raw, .mainnet);
+    var reader = try codec.Reader.init(b.transactions);
+    var spends: [6]batch.Statement(7) = undefined;
+    var outputs: [5]batch.Statement(5) = undefined;
+    var ns: u32 = 0;
+    var no: u32 = 0;
+    for (0..b.count) |_| {
+        const tr = try transaction.Tx.read(&reader);
+        const s = &tr.sapling;
+        const total = s.spend_count + s.output_count;
+        if (total == 0) continue;
+        try verify_sapling_range(keys, &tr, 0, total, &rng);
+        try verify_sapling_range(keys, &tr, 0, total, null);
+        const bad = error.InvalidBundleLayout;
+        try t.expectError(bad, verify_sapling_range(keys, &tr, 0, total + 1, &rng));
+        try t.expectError(bad, verify_sapling_range(keys, &tr, total, total, &rng));
+        for (0..s.spend_count) |i| {
+            spends[ns] = try spend(&tr, @intCast(i));
+            ns += 1;
+        }
+        for (0..s.output_count) |i| {
+            outputs[no] = try output(&tr, @intCast(i));
+            no += 1;
+        }
+    }
+    try t.expectEqual(spends.len, ns);
+    try t.expectEqual(outputs.len, no);
+    const svk = &keys.sapling_spend;
+    const ovk = &keys.sapling_output;
+    try t.expect(batch.combined(7, svk, &spends, &rng));
+    try t.expect(batch.combined(5, ovk, &outputs, &rng));
+    // With equal weights the two invalid public input offsets would cancel.
+    spends[0].inputs[4] = spends[0].inputs[4].add(&bls12.Fr.one);
+    spends[5].inputs[4] = spends[5].inputs[4].sub(&bls12.Fr.one);
+    try t.expect(!batch.combined(7, svk, &spends, &rng));
+    try t.expectError(error.InvalidProof, batch.verify(7, svk, &spends, &rng));
+    var proof = outputs[1].proof.*;
+    proof[0..48].* = bls12.G1Affine.identity.to_compressed();
+    outputs[1].proof = &proof;
+    try t.expect(!batch.combined(5, ovk, &outputs, &rng));
+    try t.expectError(error.IdentityProofPoint, batch.verify(5, ovk, &outputs, &rng));
+    @memset(&proof, 0);
+    try t.expectError(error.InvalidProofEncoding, batch.verify(5, ovk, &outputs, &rng));
 }

@@ -110,6 +110,8 @@ pub const Error = tx.Error || error{
     UnsupportedRule,
 };
 
+pub const nu7_action_limit: u32 = 330;
+
 pub const Budget = struct {
     sapling: u32 = 0,
     orchard: u32 = 0,
@@ -129,7 +131,7 @@ pub const Budget = struct {
         };
         if (active.at_least(.nu7)) {
             if (after.sapling > 300) return error.ShieldedBudget;
-            if (after.sapling + after.orchard + after.ironwood > 330) {
+            if (after.sapling + after.orchard + after.ironwood > nu7_action_limit) {
                 return error.ShieldedBudget;
             }
         }
@@ -260,4 +262,27 @@ test "BIP34 minimal sequence at sign and small-integer boundaries" {
     try std.testing.expectEqualSlices(u8, "\x01\x7f", height_script(127, &raw));
     try std.testing.expectEqualSlices(u8, "\x02\x80\x00", height_script(128, &raw));
     try std.testing.expectEqualSlices(u8, "\x03\x00\x80\x00", height_script(0x8000, &raw));
+}
+
+test "the NU7 shielded action budget does not apply to historical NU5 blocks" {
+    const expect = std.testing.expectEqual;
+    var budget = Budget{};
+    // Mainnet 1,780,001 contains a 526-action Orchard transaction.
+    var t = tx.Tx{ .version = 5 };
+    t.orchard.count = 526;
+    try budget.charge(&t, .nu5);
+    try expect(526, budget.orchard);
+    budget = .{};
+    try std.testing.expectError(error.ShieldedBudget, budget.charge(&t, .nu7));
+    try expect(0, budget.orchard);
+    t.orchard.count = 30;
+    t.sapling.output_count = 300;
+    try budget.charge(&t, .nu7);
+    t.orchard.count = 0;
+    t.sapling.output_count = 0;
+    t.ironwood.count = 1;
+    try std.testing.expectError(error.ShieldedBudget, budget.charge(&t, .nu7));
+    try expect(0, budget.ironwood);
+    try expect(300, budget.sapling);
+    try expect(30, budget.orchard);
 }
