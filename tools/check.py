@@ -216,6 +216,9 @@ def parse_args(argv=None):
     parser.add_argument("--stock", type=Path, metavar="PATH",
                         help="with --sockets, run disposable tools/interop.py modes against "
                              "stock zakurad at PATH")
+    parser.add_argument("--payments", type=Path, metavar="DIR",
+                        help="with --stock, bridge two stock nodes using the saved private "
+                             "prefix-1800 and payment-proof-set in DIR")
     parser.add_argument("-j", "--jobs", type=int, default=DEFAULT_JOBS, metavar="N",
                         help=f"zig build parallelism (1..{MAX_JOBS}, default {DEFAULT_JOBS})")
     args = parser.parse_args(argv)
@@ -231,6 +234,13 @@ def parse_args(argv=None):
         if not (stock.is_file() and os.access(stock, os.X_OK)):
             parser.error(f"--stock is not an executable file: {stock}")
         args.stock = stock
+    if args.payments is not None:
+        if args.stock is None:
+            parser.error("--payments requires --stock")
+        args.payments = args.payments.resolve()
+        for part in ("prefix-1800/chain.json", "payment-proof-set/proved.txt"):
+            if not (args.payments / part).is_file():
+                parser.error(f"missing recorded private fixture {args.payments / part}")
     return args
 
 
@@ -266,6 +276,10 @@ def main(argv=None):
             print("\n=== Stock Zakura Disposable Interop Modes ===", flush=True)
             for cmd in stock_commands(rel_bin, args.stock):
                 run_checked(cmd)
+            if args.payments is not None:
+                run_checked([sys.executable, "-B", ROOT / "tools/stock_bridge_test.py",
+                             "--bin", rel_bin, "--zakurad", args.stock,
+                             "--payments", args.payments, "--count", "16"])
     print(f"\nALL CHECKS PASSED ({time.monotonic() - started:.1f}s)", flush=True)
 
 
