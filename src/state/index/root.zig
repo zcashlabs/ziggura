@@ -89,6 +89,30 @@ const Cell = struct {
     value: Value = .{ .height = 0 },
 };
 
+/// Counts needed by compaction. Track the number of long probes so removing
+/// the last one clears the trigger without a scan for a new maximum.
+pub const Usage = struct {
+    pub const long_probe = max_probes / 2;
+    erased: u32 = 0,
+    live_bytes: u32 = 0,
+    long_probes: u32 = 0,
+
+    pub fn record(self: *Usage, before: *const Cell, after: *const Cell) void {
+        assert(@intFromPtr(before) != @intFromPtr(after));
+        if (before.tag == .erased) self.erased -= 1;
+        if (after.tag == .erased) self.erased += 1;
+        if (before.tag == .present) {
+            self.live_bytes -= before.value.size;
+            self.long_probes -= @intFromBool(before.ordinal >= long_probe - 1);
+        }
+        if (after.tag == .present) {
+            self.live_bytes += after.value.size;
+            self.long_probes += @intFromBool(after.ordinal >= long_probe - 1);
+        }
+        assert(after.tag != .present or self.live_bytes >= after.value.size);
+    }
+};
+
 const Write = struct { slot: u32, cell: Cell };
 const Search = struct { slot: u32, ordinal: u8, found: bool };
 
@@ -223,6 +247,9 @@ pub const Index = struct {
     prior: Stamp = .{ .generation = 0, .tip = c.zero },
     prior_live: u32 = 0,
     prior_used: u32 = 0,
+    // Derived only from committed cells. An imported or rewound view
+    // starts unmeasured, and maintenance seeds it at the next check.
+    usage: ?Usage = null,
 
     pub fn begin(self: *Index, parent: Stamp) Error!void {
         assert(self.state != .preparing);
@@ -425,7 +452,9 @@ pub const Index = struct {
         const append = self.pending_used - self.used;
         @memcpy(self.scripts[self.used..self.pending_used], self.added_scripts[0..append]);
         for (self.writes[0..self.changed]) |*write| {
-            std.mem.swap(Cell, &self.table[write.slot], &write.cell);
+            const slot = &self.table[write.slot];
+            if (self.usage) |*usage| usage.record(slot, &write.cell);
+            std.mem.swap(Cell, slot, &write.cell);
             self.mapping[write.slot] = 0;
         }
         self.live = self.pending_live;
@@ -444,6 +473,7 @@ pub const Index = struct {
         if (self.stamp.generation == std.math.maxInt(u64)) return error.GenerationExhausted;
         assert(self.prior.generation + 1 == self.stamp.generation);
         for (self.writes[0..self.changed]) |write| self.table[write.slot] = write.cell;
+        self.usage = null;
         self.live = self.prior_live;
         self.used = self.prior_used;
         self.stamp = .{ .tip = self.prior.tip, .generation = self.stamp.generation + 1 };

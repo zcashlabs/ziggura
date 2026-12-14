@@ -268,6 +268,15 @@ test "state_invariants: deliberate mutations detect every error class and Produc
     try testing.expectError(error.IndexCorrupt, inv.check(&host));
     host.index.live -= 1;
 
+    _ = @import("../../state/root.zig").index_compact.due(&host.index);
+    const valid = host.index.usage.?;
+    _ = try inv.check(&host);
+    inline for (.{ "erased", "live_bytes", "long_probes" }) |field| {
+        @field(host.index.usage.?, field) ^= 1;
+        try testing.expectError(error.IndexCorrupt, inv.check(&host));
+        host.index.usage = valid;
+    }
+
     for (host.index.table) |*cell| {
         if (cell.tag == .present and cell.key[0] == 0) {
             cell.value.height = 0;

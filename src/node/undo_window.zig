@@ -352,6 +352,7 @@ pub fn Window(comptime limit: u32) type {
             }
 
             spare.stamp = target_meta.prior_stamp;
+            spare.usage = null;
             spare.live = target_meta.prior_live;
             spare.used = target_meta.prior_used;
             spare.state = .idle;

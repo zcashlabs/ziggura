@@ -35,7 +35,7 @@
 //!     uniformly: tag 0 (coins), tags 1..6 (Sapling/Orchard/Ironwood nullifiers & anchors),
 //!     tags 7..8 (Sprout nullifiers & payload anchors), and tag 9 (future PQ entries, with or
 //!     without payload bytes in `scripts`).
-//!   - Original clean-room Zig implementation for `zakura-zig`. Seeded tests use `seed.zig`
+//!   - Original clean-room Zig implementation for `ziggura`. Seeded tests use `seed.zig`
 //!     (SplitMix64, Steele et al. 2014, public domain / CC0) and runtime `fixtures/nu7.zref`
 //!     via `reference.zig` in tests only.
 
@@ -50,7 +50,7 @@ pub const max_probes = index.max_probes;
 pub const tombstone_ratio_divisor: u32 = 4; // >= 25% of table slots are tombstones.
 pub const occupancy_numerator: u32 = 3; // >= 75% non-empty slots with >= 1 tombstone.
 pub const occupancy_denominator: u32 = 4;
-pub const probe_run_threshold: u32 = max_probes / 2; // >= 64 probes for a live key.
+pub const probe_run_threshold: u32 = index.Usage.long_probe; // >= 64 probes for a live key.
 pub const script_used_divisor: u32 = 2; // >= 50% of scripts arena used...
 pub const script_obsolete_divisor: u32 = 4; // ...with >= 25% of used bytes reclaimable.
 
@@ -71,6 +71,7 @@ pub const Stats = struct {
     live_script_bytes: u32 = 0,
     obsolete_script_bytes: u32 = 0,
     longest_probe: u32 = 0,
+    long_probes: u32 = 0,
 };
 
 /// Single-pass `O(table.len)` inspection of live entries, tombstones, successful search length,
@@ -88,7 +89,9 @@ pub fn inspect(active: *const index.Index) Stats {
             .present => {
                 out.live += 1;
                 live_bytes_u64 += cell.value.size;
-                out.longest_probe = @max(out.longest_probe, @as(u32, cell.ordinal) + 1);
+                const probes = @as(u32, cell.ordinal) + 1;
+                out.longest_probe = @max(out.longest_probe, probes);
+                out.long_probes += @intFromBool(probes >= probe_run_threshold);
             },
         }
     }
@@ -110,6 +113,37 @@ pub fn recommended(active: *const index.Index) bool {
 
     const st = inspect(active);
     assert(st.live <= active.table.len);
+    assert((st.longest_probe >= probe_run_threshold) == (st.long_probes != 0));
+    return policy(active, st);
+}
+
+/// The first check after an import or rewind measures the current table.
+/// Regular publication maintains the same counters while visiting writes.
+pub fn due(active: *index.Index) bool {
+    assert(active.state != .preparing);
+    assert(active.used <= active.scripts.len);
+    if (active.usage == null) {
+        const measured = inspect(active);
+        active.usage = .{
+            .erased = measured.erased,
+            .live_bytes = measured.live_script_bytes,
+            .long_probes = measured.long_probes,
+        };
+    }
+    const usage = active.usage.?;
+    assert(usage.long_probes <= active.live);
+    assert(usage.live_bytes <= active.used);
+    return policy(active, .{
+        .live = active.live,
+        .erased = usage.erased,
+        .obsolete_script_bytes = active.used - usage.live_bytes,
+        .long_probes = usage.long_probes,
+    });
+}
+
+fn policy(active: *const index.Index, st: Stats) bool {
+    assert(st.live <= active.table.len);
+    assert(st.obsolete_script_bytes <= active.used);
     if (st.erased == 0 and st.obsolete_script_bytes == 0) return false;
 
     const table_len: u64 = active.table.len;
@@ -117,7 +151,7 @@ pub fn recommended(active: *const index.Index) bool {
         const occupied: u64 = @as(u64, st.live) + st.erased;
         if (@as(u64, st.erased) * tombstone_ratio_divisor >= table_len) return true;
         if (occupied * occupancy_denominator >= table_len * occupancy_numerator) return true;
-        if (st.longest_probe >= probe_run_threshold) return true;
+        if (st.long_probes > 0) return true;
     }
 
     if (st.obsolete_script_bytes > 0) {
@@ -248,6 +282,7 @@ pub fn rebuild_into_target(
 
     var rebuilt_live: u32 = 0;
     var rebuilt_used: u32 = 0;
+    var long_probes: u32 = 0;
     for (active.table) |*cell| {
         if (cell.tag != .present) continue;
 
@@ -275,10 +310,12 @@ pub fn rebuild_into_target(
             .value = next_val,
         };
         rebuilt_live += 1;
+        long_probes += @intFromBool(dst.ordinal >= probe_run_threshold - 1);
     }
 
     if (rebuilt_live != active.live) return error.IndexCapacity;
     assert(rebuilt_used <= active.used);
+    target.usage = .{ .live_bytes = rebuilt_used, .long_probes = long_probes };
     return .{ .live = rebuilt_live, .used = rebuilt_used };
 }
 
@@ -323,6 +360,7 @@ fn commit_compacted(
     @memset(active.mapping, 0);
 
     // Preserve `active.stamp`; retire single-block `undo_last` before-images cleanly.
+    active.usage = spare.usage;
     active.live = rebuilt_live;
     active.used = rebuilt_used;
     active.state = .idle;
@@ -341,6 +379,7 @@ pub fn reset_empty(target: *index.Index) void {
     assert(target.mapping.len == target.table.len);
     @memset(target.table, .{});
     @memset(target.mapping, 0);
+    target.usage = null;
     target.live = 0;
     target.used = 0;
     target.state = .idle;
@@ -998,4 +1037,113 @@ test "index_compact: real NU7 transactions from fixtures/nu7.zref compact cleanl
     for (seed_anchors) |ak| {
         try std.testing.expect(try active.contains(ak));
     }
+}
+
+fn check_usage(active: *index.Index) !void {
+    assert(active.state != .preparing);
+    const measured = inspect(active);
+    try std.testing.expectEqual(recommended(active), due(active));
+    const usage = active.usage.?;
+    assert(usage.long_probes <= active.live);
+    try std.testing.expectEqual(measured.erased, usage.erased);
+    try std.testing.expectEqual(measured.live_script_bytes, usage.live_bytes);
+    try std.testing.expectEqual(measured.long_probes, usage.long_probes);
+}
+
+test "index maintenance tracks the last long probe across discard, undo and rebuild" {
+    const Mem = index.Memory(.{
+        .cells = 256,
+        .changes = 128,
+        .scripts = 512,
+        .added_scripts = 128,
+    });
+    var a: Mem = undefined;
+    var b: Mem = undefined;
+    var active = a.init(c.zero);
+    var spare = b.init(c.zero);
+    const keys = find_keys_for_slot(probe_run_threshold, 249, 255, 0x7d);
+    const coin = index.Coin{ .amount = 50, .height = 1, .coinbase = false, .script = "AB" };
+    try check_usage(&active);
+    try active.begin(active.stamp);
+    for (keys) |key| try active.insert(key, coin);
+    active.publish(@splat(1));
+    try check_usage(&active);
+    try std.testing.expectEqual(1, active.usage.?.long_probes);
+    try std.testing.expect(!due(&active));
+    try active.begin(active.stamp);
+    _ = try active.spend(keys[1]);
+    active.publish(@splat(2));
+    try check_usage(&active);
+    try std.testing.expect(due(&active));
+
+    for (0..2) |k| {
+        try active.begin(active.stamp);
+        _ = try active.spend(keys[probe_run_threshold - 1]);
+        if (k == 0) {
+            active.discard();
+            try check_usage(&active);
+            try std.testing.expect(due(&active));
+            continue;
+        }
+        active.publish(@splat(3));
+        try check_usage(&active);
+        try std.testing.expect(!due(&active));
+        try active.undo_last(active.stamp);
+        try check_usage(&active);
+        try std.testing.expect(due(&active));
+    }
+    try compact(&active, &spare);
+    try std.testing.expect(active.usage != null);
+    try check_usage(&active);
+    try std.testing.expect(!due(&active));
+}
+
+test "index maintenance counts final writes and matches scans during seeded churn" {
+    const Mem = index.Memory(.{
+        .cells = 128,
+        .changes = 32,
+        .scripts = 2048,
+        .added_scripts = 256,
+    });
+    var a: Mem = undefined;
+    var b: Mem = undefined;
+    var active = a.init(c.zero);
+    var spare = b.init(c.zero);
+    var rng = std.Random.DefaultPrng.init(0xd0c0_9841_a81e_faff);
+    const random = rng.random();
+    const script = [_]u8{0x51} ** 16;
+    try check_usage(&active);
+    var rebuilt: u32 = 0;
+    for (1..1025) |h| {
+        try active.begin(active.stamp);
+        for (0..12) |_| {
+            var key = index.outpoint(@splat(0x43), random.uintLessThan(u32, 48));
+            if (random.boolean()) key[0] = 9;
+            if (active.lookup(key, true)) |_| {
+                _ = try active.spend(key);
+            } else |err| {
+                try std.testing.expectEqual(error.MissingCoin, err);
+                const len = random.uintLessThan(u32, 17);
+                try active.insert(key, .{
+                    .amount = 1,
+                    .height = @intCast(h),
+                    .coinbase = false,
+                    .script = script[0..len],
+                });
+            }
+        }
+        if (h % 11 == 0) {
+            active.discard();
+        } else {
+            active.publish(@splat(@truncate(h)));
+            if (h % 19 == 0) try active.undo_last(active.stamp);
+        }
+        try check_usage(&active);
+        if (due(&active)) {
+            try compact(&active, &spare);
+            try check_usage(&active);
+            rebuilt += 1;
+        }
+    }
+    try std.testing.expect(rebuilt > 10);
 }

@@ -27,7 +27,7 @@
 //!     (`live * 8 > table.len * 3`) or `ProbeLimit` (`max_probes = 128`).
 //!
 //! Provenance & licensing:
-//!   - Original clean-room Zig implementation for `zakura-zig`, reusing
+//!   - Original clean-room Zig implementation for `ziggura`, reusing
 //!     `src/state/index/compact.zig`
 //!     probing (`Wyhash(0, key)`, `max_probes = 128`), overlap checking, and rebuild mechanics.
 
@@ -106,6 +106,33 @@ pub fn target_cells_for_load(current_cells: u32, live: u32, max_cells: u32) ?u32
     assert(cells > current_cells);
     assert(is_valid_cells(cells, max_cells));
     return cells;
+}
+
+/// Shared post-publication policy for a durable branch and archive replay.
+/// A true result invalidates slot-based undo history. Growth takes precedence
+/// over compaction, and the stamp stays stable even when a rebuild fails.
+pub fn maintain(
+    active: *index.Index,
+    backing: anytype,
+    spare: anytype,
+    height: u32,
+) index.Error!bool {
+    assert(active.state == .published);
+    const size: u32 = @intCast(active.table.len);
+    const limit: u32 = @intCast(backing.table.len);
+    const stamp = active.stamp;
+    assert(size <= limit);
+    defer assert(active.stamp.same(stamp));
+    if (target_cells_for_load(size, active.live, limit)) |cells| {
+        try resize_in_place(active, backing, spare, cells);
+        return true;
+    }
+    const free = active.scripts.len - active.used;
+    if (height % 4096 != 0 and free >= active.added_scripts.len) return false;
+    if (!compact.due(active)) return false;
+    var scratch = try init_prefix(spare, stamp.tip, size);
+    try compact.compact(active, &scratch);
+    return true;
 }
 
 /// Returns the next `2x` cell count when `active` is quiescent and exceeds `3/8` live load
@@ -397,6 +424,7 @@ fn commit_in_place(
     // Preserve `active.stamp`, expand active prefix slices, retire `undo_last`.
     active.table = backing.table[0..cells];
     active.mapping = backing.mapping[0..cells];
+    active.usage = spare_idx.usage;
     active.live = spare_idx.live;
     active.used = spare_idx.used;
     active.state = .idle;

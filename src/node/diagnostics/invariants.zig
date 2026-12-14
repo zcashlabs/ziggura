@@ -88,7 +88,7 @@ pub const Report = struct {
     history_leaves: u32,
 };
 
-const IndexStats = struct {
+pub const IndexStats = struct {
     live: u32 = 0,
     tombstones: u32 = 0,
     coins: u32 = 0,
@@ -107,12 +107,9 @@ pub fn check(host: anytype) Error!Report {
 
     try check_quiescent_and_links(host);
     try check_catalog_and_samples(&host.catalog, &host.head.chain);
-    try check_history(&host.head);
-    try check_note_trees(&host.head, &host.index);
+    const stats = try reconcile(&host.head, &host.index);
     host.memory.subtrees.check(host.head.notes.sizes(), host.head.chain.height) catch
         return error.NoteTreeMismatch;
-    try check_balances(&host.head);
-    const stats = try check_index(&host.index, &host.head);
 
     const report: Report = .{
         .height = host.head.chain.height,
@@ -197,7 +194,32 @@ fn check_quiescent_and_links(host: anytype) Error!void {
         return error.JournalTipMismatch;
     }
 
-    const index = &host.index;
+    try check_idle(&host.head, &host.index);
+    if (host.catalog.height != host.head.chain.height) return error.TipMismatch;
+    assert(!host.stopped);
+    assert(host.index.state != .preparing);
+}
+
+/// Validate the same ledger and index invariants for an offline archive
+/// without requiring a persistent journal, catalog, or subtree index.
+pub fn check_ledger(head: *const ledger.State, index: *const idx.Index) Error!IndexStats {
+    try check_idle(head, index);
+    assert(index.state != .preparing);
+    assert(std.mem.eql(u8, &head.chain.tip, &index.stamp.tip));
+    return reconcile(head, index);
+}
+
+fn reconcile(head: *const ledger.State, index: *const idx.Index) Error!IndexStats {
+    try check_history(head);
+    try check_note_trees(head, index);
+    try check_balances(head);
+    const stats = try check_index(index, head);
+    assert(stats.live == index.live);
+    assert(stats.coin_sum == head.balances[0]);
+    return stats;
+}
+
+fn check_idle(head: *const ledger.State, index: *const idx.Index) Error!void {
     if (index.state == .preparing) return error.IndexNotQuiescent;
     if (index.state == .idle and index.changed != 0) return error.IndexNotQuiescent;
     if (index.state == .published) {
@@ -211,10 +233,9 @@ fn check_quiescent_and_links(host: anytype) Error!void {
     for (index.mapping) |entry| {
         if (entry != 0) return error.IndexNotQuiescent;
     }
-    if (!std.mem.eql(u8, &index.stamp.tip, &host.head.chain.tip)) return error.TipMismatch;
-    if (host.catalog.height != host.head.chain.height) return error.TipMismatch;
-    assert(!host.stopped);
+    if (!std.mem.eql(u8, &index.stamp.tip, &head.chain.tip)) return error.TipMismatch;
     assert(index.state != .preparing);
+    assert(index.state == .published or index.changed == 0);
 }
 
 fn safe_catalog_height_of(cat: *const book.Catalog, hash: c.Hash) ?u32 {
@@ -555,6 +576,8 @@ fn check_index(index: *const idx.Index, head: *const ledger.State) Error!IndexSt
     if (index.used > index.scripts.len or index.live > index.table.len) return error.IndexCorrupt;
 
     var stats: IndexStats = .{};
+    var live_bytes: u64 = 0;
+    var long_probes: u32 = 0;
     const len: u32 = @intCast(index.table.len);
     var slot: u32 = 0;
     while (slot < len) : (slot += 1) {
@@ -563,11 +586,19 @@ fn check_index(index: *const idx.Index, head: *const ledger.State) Error!IndexSt
             .erased => stats.tombstones += 1,
             .present => {
                 try check_cell(index, head, slot, &stats);
+                const cell = &index.table[slot];
+                live_bytes += cell.value.size;
+                long_probes += @intFromBool(cell.ordinal + 1 >= idx.Usage.long_probe);
                 stats.live += 1;
             },
         }
     }
     if (stats.live != index.live or stats.anchors < 3) return error.IndexCorrupt;
+    if (live_bytes > index.used) return error.IndexCorrupt;
+    if (index.usage) |cached| {
+        if (cached.erased != stats.tombstones or cached.live_bytes != live_bytes or
+            cached.long_probes != long_probes) return error.IndexCorrupt;
+    }
     if (stats.coin_sum != @as(i128, head.balances[0])) return error.TransparentBalanceMismatch;
     assert(slot == len);
     assert(stats.live == index.live);
