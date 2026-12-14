@@ -37,8 +37,8 @@ const help =
     \\  proptest SEED [CASES [MODEL]]    use core, headers, pool, v7, forks, bp, or all
     \\  simulate SEED [CASES]            replay selected network and crash cases
     \\  powercut SEED [STEPS]            test reordered, short and failed disk operations
-    \\  daemon NETWORK LOG PORT RPC_PORT [DURATION_MS [TCP_PORT [QUIC_ID@PORT ...]]]
-    \\    options after TCP_PORT          --discover and --propagate (modern only for BPv1)
+    \\  daemon NETWORK LOG PORT RPC_PORT [DURATION_MS [TCP_PEER [QUIC_ID@PEER ...]]]
+    \\    options after TCP_PEER          --discover and --propagate (modern only for BPv1)
     \\  init NETWORK LOG                 create a new chain at genesis
     \\  status NETWORK LOG               reopen and verify the selected chain
     \\  import NETWORK LOG BLOCK...      verify and commit from raw block files
@@ -76,7 +76,7 @@ fn dispatch() !void {
     var args = std.process.args();
     defer args.deinit();
     if (!args.skip()) return error.InvalidArguments;
-    var operation = args.next() orelse return print("{s}", .{help});
+    var operation = args.next() orelse return std.fs.File.stdout().writeAll(help);
     var pool: batch.Pool = undefined;
     var workers: ?*batch.Pool = null;
     defer if (workers) |p| p.deinit();
@@ -91,7 +91,10 @@ fn dispatch() !void {
             workers = &pool;
         }
     }
-    if (std.mem.eql(u8, operation, "--help")) return print("{s}", .{help});
+    if (std.mem.eql(u8, operation, "--help") or std.mem.eql(u8, operation, "-h")) {
+        if (args.next() != null) return error.InvalidArguments;
+        return std.fs.File.stdout().writeAll(help);
+    }
     const full = std.mem.eql(u8, operation, "audit");
     if (full or std.mem.eql(u8, operation, "replay")) {
         const path = args.next() orelse "fixtures/nu7.zref";

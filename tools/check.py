@@ -15,6 +15,7 @@ Provenance & bounds:
     `powercut` uses 64 steps (`<= powercut.steps_max = 2048`).
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import difflib
 import os
 from pathlib import Path
@@ -76,7 +77,7 @@ def run_checked(argv):
 
 def run_captured(argv):
     cmd = [str(part) for part in argv]
-    proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, check=False)
+    proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, check=False, timeout=5400)
     if proc.returncode != 0:
         if proc.stdout:
             sys.stdout.write(proc.stdout)
@@ -122,6 +123,15 @@ def compare_deterministic(rel_bin, dbg_bin, cli_args):
         mode = "rel x2 + dbg"
     summary = rel_first.strip().splitlines()[-1]
     print(f"PASS [{mode}] {label} | {summary}", flush=True)
+
+
+def check_help(rel_bin, dbg_bin):
+    usage = run_captured([rel_bin])
+    assert usage.startswith("zakura-zig ") and "PEER is a loopback port" in usage
+    for binary in (rel_bin, dbg_bin):
+        for args in ([], ["-h"], ["--help"]):
+            assert run_captured([binary, *args]) == usage
+    print("PASS help output in Debug and ReleaseSafe", flush=True)
 
 
 def smoke_commands():
@@ -230,12 +240,17 @@ def main(argv=None):
         raise RuntimeError("Run without -O so validation checks remain enabled")
     run_checked([sys.executable, "-B", ROOT / "tools/count_prefix.py", "--through", "1200"])
     print("\n=== Deterministic Smoke Comparisons (ReleaseSafe x2 vs Debug) ===", flush=True)
+    check_help(rel_bin, dbg_bin)
     for cli_args in smoke_commands():
         compare_deterministic(rel_bin, dbg_bin, cli_args)
     if args.long:
         print("\n=== Long Deterministic Comparisons (ReleaseSafe x2, 65536 cases) ===", flush=True)
-        for cli_args in long_commands():
-            compare_deterministic(rel_bin, None, cli_args)
+        # Each pair runs in order. Separate suites use distinct processes and no shared state.
+        with ThreadPoolExecutor(max_workers=min(args.jobs, 4)) as pool:
+            jobs = [pool.submit(compare_deterministic, rel_bin, None, cmd)
+                    for cmd in long_commands()]
+            for job in jobs:
+                job.result()
         replay = [sys.executable, "-B", ROOT / "tools/early_history_test.py", "--bin", rel_bin]
         if args.sockets:
             replay.append("--sockets")

@@ -61,6 +61,8 @@ comptime {
 pub const Datagram = struct {
     port: u16,
     bytes: []const u8,
+    /// Set only by the outbound dialer, even for the final connection close.
+    outbound: ?@import("peer_book.zig").Endpoint = null,
 };
 
 /// Host-level fatal errors surfaced to the daemon caller; per-peer errors are isolated.

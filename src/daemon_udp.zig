@@ -13,6 +13,8 @@ const DiscoveryInfo = @import("rpc_wire.zig").DiscoveryInfo;
 const discovery = @import("discovery_session.zig");
 const local_record = @import("discovery_local.zig");
 const attachment = @import("v2_link_discovery.zig");
+const paths = @import("daemon_path.zig");
+const endpoint = @import("endpoint.zig");
 const quantum = 32;
 const dial_mod = @import("udp_dial.zig");
 const Service = @import("service.zig").Production;
@@ -33,11 +35,12 @@ pub const Endpoint = struct {
     dial_first: bool,
     identity: tls.ZakuraIdentity,
     fd: p.socket_t,
+    path: paths.Path,
     port: u16,
     node_id: [64]u8,
     inbox: [quic.max_datagram]u8,
     outbox: [quic.mtu]u8,
-    labels: [capacity][32]u8,
+    labels: [capacity][endpoint.max_formatted_len]u8,
     peers: [capacity]PeerInfo,
     reschedule: bool,
 
@@ -66,7 +69,8 @@ pub const Endpoint = struct {
         self.hub.init(owner.host, identity);
         self.hub.enable_relay(owner, &self.relays);
         self.dial_first = true;
-        try self.dial.init(owner, identity, std.crypto.random.int(u64));
+        self.path = .{};
+        try self.dial.init_scoped(owner, identity, std.crypto.random.int(u64), .any_unicast);
         self.reschedule = false;
         assert(self.port != 0);
         assert(port == 0 or self.port == port);
@@ -119,12 +123,20 @@ pub const Endpoint = struct {
 
     pub fn close(self: *Endpoint) void {
         assert(self.fd >= 0);
+        self.path.close();
         self.hub.clear();
         self.dial.clear();
         self.identity.wipe();
         p.close(self.fd);
         self.fd = -1;
         assert(self.fd == -1);
+    }
+
+    pub fn accept_path(self: *Endpoint, events: i16, now: u64) !void {
+        assert(self.port != 0);
+        const remote = &self.path;
+        assert(remote.fd != self.fd);
+        try remote.receive(&self.dial, events, now, quantum);
     }
 
     pub fn interest(self: *const Endpoint) net.Poll {
@@ -191,6 +203,7 @@ pub const Endpoint = struct {
     }
 
     pub fn advance(self: *Endpoint, host: *Host, now: u64, seconds: u64, events: i16) !void {
+        defer self.path.prune(&self.dial);
         try self.maintain_discovery(seconds);
         self.hub.wall_seconds = seconds;
         if (events & (net.fatal | net.hup) != 0) return error.DatagramFailed;
@@ -201,6 +214,13 @@ pub const Endpoint = struct {
         for (0..quantum) |_| {
             const dg = try self.next(host, now, seconds) orelse return;
             assert(dg.bytes.len <= self.outbox.len);
+            if (dg.outbound) |target| {
+                assert(target.port == dg.port);
+                if (!paths.shared(target)) {
+                    self.path.send(target, dg.bytes);
+                    continue;
+                }
+            }
             const address = net.address(dg.port);
             const sent = p.sendto(
                 self.fd,
@@ -254,9 +274,9 @@ pub const Endpoint = struct {
         }
         assert(n <= hub.count());
         if (self.dial.is_following()) {
-            const remote = self.dial.active_port().?;
-            const addr = std.fmt.bufPrint(&self.labels[n], "127.0.0.1:{d}", .{remote}) catch
-                unreachable;
+            const target = self.dial.active_endpoint().?;
+            const remote = endpoint.from_peer(target) catch unreachable;
+            const addr = endpoint.format(remote, &self.labels[n]) catch unreachable;
             const link = &self.dial.peer;
             self.peers[n] = .{
                 .addr = addr,

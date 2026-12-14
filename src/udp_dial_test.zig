@@ -20,9 +20,11 @@ const txpool = @import("txpool.zig");
 const quic = @import("quic.zig");
 const quic_tls = @import("quic_tls.zig");
 const listener = @import("quic_listener.zig");
+const peer_book = @import("peer_book.zig");
 const udp_hub = @import("udp_hub.zig");
 const udp_dial = @import("udp_dial.zig");
 const v2 = @import("v2_link.zig");
+const v2_control = @import("v2_exchange_control.zig");
 const v2_relay_link = @import("v2_relay_link.zig");
 
 const TrialHost = node.Trial;
@@ -132,6 +134,9 @@ fn step_dial_and_hubs(
     const now_sec = test_wall_sec + now_us / std.time.us_per_s;
     for (0..8) |_| {
         const dg = try dial.next(&wire, now_us, now_sec, rng) orelse break;
+        const out_ep = dg.outbound orelse return error.MissingOutboundEndpoint;
+        try testing.expectEqual(dg.port, out_ep.port);
+        try testing.expect(out_ep.eql(peer_book.Endpoint.loopback_v4(dg.port)));
         for (hubs) |hp| {
             if (hp.port == dg.port and !hp.blackholed) {
                 const h = &hp.box.host;
@@ -288,15 +293,30 @@ test "Dial Production contract and exact required method signatures" {
     try testing.expect(udp_dial.Datagram == udp_hub.Datagram);
     comptime {
         const Svc = service.Production;
+        assert(@FieldType(udp_dial.Datagram, "outbound") == ?peer_book.Endpoint);
         const init_fn: *const fn (
             *udp_dial.Dial,
             *Svc,
             *const quic_tls.ZakuraIdentity,
             u64,
         ) udp_dial.Error!void = &udp_dial.Dial.init;
+        const init_scoped_fn: *const fn (
+            *udp_dial.Dial,
+            *Svc,
+            *const quic_tls.ZakuraIdentity,
+            u64,
+            peer_book.Scope,
+        ) udp_dial.Error!void = &udp_dial.Dial.init_scoped;
         const add_fn: *const fn (*udp_dial.Dial, u16, [32]u8) udp_dial.Error!void =
             &udp_dial.Dial.add;
+        const add_ep_fn: *const fn (
+            *udp_dial.Dial,
+            peer_book.Endpoint,
+            [32]u8,
+        ) udp_dial.Error!void = &udp_dial.Dial.add_endpoint;
         const claims_fn: *const fn (*const udp_dial.Dial, u16) bool = &udp_dial.Dial.claims;
+        const claims_ep_fn: *const fn (*const udp_dial.Dial, peer_book.Endpoint) bool =
+            &udp_dial.Dial.claims_endpoint;
         const recv_fn: *const fn (
             *udp_dial.Dial,
             u16,
@@ -304,6 +324,13 @@ test "Dial Production contract and exact required method signatures" {
             u64,
             std.Random,
         ) udp_dial.Error!void = &udp_dial.Dial.receive;
+        const recv_ep_fn: *const fn (
+            *udp_dial.Dial,
+            peer_book.Endpoint,
+            []const u8,
+            u64,
+            std.Random,
+        ) udp_dial.Error!void = &udp_dial.Dial.receive_endpoint;
         const next_fn: *const fn (
             *udp_dial.Dial,
             *[quic.mtu]u8,
@@ -314,8 +341,14 @@ test "Dial Production contract and exact required method signatures" {
         const ann_fn: *const fn (*udp_dial.Dial, txpool.Ids) void = &udp_dial.Dial.announce;
         const ddl_fn: *const fn (*const udp_dial.Dial) ?u64 = &udp_dial.Dial.next_deadline_us;
         const port_fn: *const fn (*const udp_dial.Dial) ?u16 = &udp_dial.Dial.active_port;
+        const ep_fn: *const fn (*const udp_dial.Dial) ?peer_book.Endpoint =
+            &udp_dial.Dial.active_endpoint;
         const clr_fn: *const fn (*udp_dial.Dial) void = &udp_dial.Dial.clear;
-        _ = .{ init_fn, add_fn, claims_fn, recv_fn, next_fn, ann_fn, ddl_fn, port_fn, clr_fn };
+        _ = .{
+            init_fn,      init_scoped_fn, add_fn,     add_ep_fn, claims_fn,
+            claims_ep_fn, recv_fn,        recv_ep_fn, next_fn,   ann_fn,
+            ddl_fn,       port_fn,        ep_fn,      clr_fn,
+        };
     }
 }
 
@@ -503,6 +536,8 @@ test "optional TX relay negotiation and bidirectional real transaction relay ove
         const now_sec = test_wall_sec + now_us / std.time.us_per_s;
         for (0..8) |_| {
             const dg = try dial.next(&wire, now_us, now_sec, rng) orelse break;
+            try testing.expect(dg.outbound != null);
+            try testing.expect(dg.outbound.?.eql(peer_book.Endpoint.loopback_v4(43_001)));
             try r_srv.receive_dg(dg.bytes, now_us, rng);
         }
         for (0..8) |_| {
@@ -536,6 +571,8 @@ test "optional TX relay negotiation and bidirectional real transaction relay ove
         const now_sec = test_wall_sec + now_us / std.time.us_per_s;
         for (0..8) |_| {
             const dg = try dial.next(&wire, now_us, now_sec, rng) orelse break;
+            try testing.expect(dg.outbound != null);
+            try testing.expect(dg.outbound.?.eql(peer_book.Endpoint.loopback_v4(43_001)));
             try r_srv.receive_dg(dg.bytes, now_us, rng);
         }
         for (0..8) |_| {
@@ -634,4 +671,469 @@ test "validation, ingress isolation, clear, fatal host errors, and seeded loss s
     try testing.expectError(error.WrongNetwork, dial.next(&wire, now_us, test_wall_sec, rng));
     try testing.expectError(error.WrongNetwork, dial.receive(44_001, "x", now_us, rng));
     dh.network = .regtest;
+}
+
+const EndpointHubPeer = struct {
+    endpoint: peer_book.Endpoint,
+    box: *NodeBox,
+    hub: *TrialHub,
+    blackholed: bool = false,
+};
+
+fn step_dial_and_endpoint_hubs(
+    dial: *TrialDial,
+    hubs: []const EndpointHubPeer,
+    now_us: u64,
+    rng: std.Random,
+) !void {
+    assert(hubs.len > 0 and hubs.len <= 4);
+    var wire: [quic.mtu]u8 = undefined;
+    const now_sec = test_wall_sec + now_us / std.time.us_per_s;
+    for (0..8) |_| {
+        const dg = try dial.next(&wire, now_us, now_sec, rng) orelse break;
+        const out_ep = dg.outbound orelse return error.MissingOutboundEndpoint;
+        try testing.expectEqual(dg.port, out_ep.port);
+        for (hubs) |hp| {
+            if (hp.endpoint.eql(out_ep) and !hp.blackholed) {
+                const h = &hp.box.host;
+                try hp.hub.receive(h, client_udp_port, dg.bytes, now_us, rng);
+                break;
+            }
+        }
+    }
+    for (hubs) |hp| {
+        const h = &hp.box.host;
+        for (0..8) |_| {
+            const dg = try hp.hub.next(h, &wire, now_us) orelse break;
+            if (!hp.blackholed and dg.port == client_udp_port) {
+                try dial.receive_endpoint(hp.endpoint, dg.bytes, now_us, rng);
+            }
+        }
+    }
+    assert(dial.seed_count() <= udp_dial.max_seeds);
+}
+
+fn pump_endpoint_hubs_until_height(
+    dial: *TrialDial,
+    dial_box: *NodeBox,
+    hubs: []const EndpointHubPeer,
+    target_height: u32,
+    now_us: *u64,
+    rng: std.Random,
+    max_steps: u32,
+) !void {
+    assert(max_steps > 0);
+    const dh = &dial_box.host;
+    for (0..max_steps) |_| {
+        now_us.* += 25_000;
+        try step_dial_and_endpoint_hubs(dial, hubs, now_us.*, rng);
+        if (dh.catalog.height >= target_height) return;
+    }
+    assert(dh.catalog.height <= target_height);
+}
+
+fn test_v6_doc(last_byte: u8, port: u16) peer_book.Endpoint {
+    assert(last_byte != 0);
+    const ip = [16]u8{
+        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, last_byte,
+    };
+    const ep = peer_book.Endpoint.init_v6(ip, port);
+    assert(!ep.ip.is_loopback());
+    return ep;
+}
+
+fn test_v4_mapped(octets: [4]u8, port: u16) peer_book.Endpoint {
+    const ip = [16]u8{
+        0,         0,         0,         0,         0,    0,
+        0,         0,         0,         0,         0xff, 0xff,
+        octets[0], octets[1], octets[2], octets[3],
+    };
+    const ep = peer_book.Endpoint.init_v6(ip, port);
+    assert(ep.ip.is_v4_mapped());
+    return ep;
+}
+
+const SilentQuicServer = struct {
+    mem: quic.Memory,
+    srv: listener.Server,
+    box: *NodeBox,
+    started: bool,
+    inbox: [quic.max_datagram]u8,
+
+    fn create(box: *NodeBox) !*SilentQuicServer {
+        assert(!box.host.stopped);
+        const s = try page_alloc.create(SilentQuicServer);
+        s.box = box;
+        s.started = false;
+        @memset(&s.inbox, 0);
+        assert(!s.started);
+        return s;
+    }
+
+    fn destroy(self: *SilentQuicServer) void {
+        if (self.started) {
+            const srv = &self.srv;
+            srv.clear();
+        }
+        assert(self.inbox.len == quic.max_datagram);
+        page_alloc.destroy(self);
+    }
+
+    fn receive_dg(self: *SilentQuicServer, data: []const u8, now_us: u64, rng: std.Random) !void {
+        assert(data.len > 0 and data.len <= self.inbox.len);
+        @memcpy(self.inbox[0..data.len], data);
+        const srv = &self.srv;
+        if (!self.started) {
+            var ent: listener.Entropy = undefined;
+            ent.fill(rng);
+            defer ent.clear();
+            try srv.init(&self.mem, &self.box.identity, &ent, self.inbox[0..data.len], now_us);
+            self.started = true;
+        } else {
+            try srv.receive(self.inbox[0..data.len], now_us);
+        }
+        assert(self.started);
+    }
+
+    fn step_send(self: *SilentQuicServer, out: *[quic.mtu]u8, now_us: u64) !?[]const u8 {
+        if (!self.started) return null;
+        const srv = &self.srv;
+        const t = &srv.transport;
+        try t.tick(now_us);
+        assert(self.started);
+        return try srv.send(out, now_us);
+    }
+};
+
+test "init_scoped enforces loopback_only vs any_unicast, malformed endpoints, and pinned-only" {
+    const dial_box = try NodeBox.create(0x51);
+    defer dial_box.destroy();
+    const dial = try page_alloc.create(TrialDial);
+    defer page_alloc.destroy(dial);
+
+    // Stopped host fails closed in init_scoped too.
+    dial_box.host.stopped = true;
+    try testing.expectError(
+        error.RecoveryRequired,
+        dial.init_scoped(&dial_box.svc, &dial_box.identity, 0x5101, .any_unicast),
+    );
+    dial_box.host.stopped = false;
+
+    // 1. Default init is strictly loopback_only with allow_untrusted_dial = false.
+    try dial.init(&dial_box.svc, &dial_box.identity, 0x5102);
+    defer dial.clear();
+    try testing.expectEqual(peer_book.Scope.loopback_only, dial.book.config.scope);
+    try testing.expect(!dial.book.config.allow_untrusted_dial);
+
+    const id1: [32]u8 = @splat(0x61);
+    const id2: [32]u8 = @splat(0x62);
+    const id3: [32]u8 = @splat(0x63);
+    const id4: [32]u8 = @splat(0x64);
+    const id5: [32]u8 = @splat(0x65);
+    const id6: [32]u8 = @splat(0x66);
+    const ep_pub_v4 = peer_book.Endpoint.init_v4(.{ 198, 51, 100, 7 }, 8233);
+    const ep_pub_v6 = test_v6_doc(1, 8233);
+    const ep_v4_mapped = test_v4_mapped(.{ 127, 0, 0, 1 }, 8233);
+    const ep_zero_v4 = peer_book.Endpoint.init_v4(.{ 0, 0, 0, 0 }, 8233);
+    const ep_mcast_v4 = peer_book.Endpoint.init_v4(.{ 224, 0, 0, 1 }, 8233);
+    const ep_bcast_v4 = peer_book.Endpoint.init_v4(.{ 255, 255, 255, 255 }, 8233);
+    const ep_zero_v6 = peer_book.Endpoint.init_v6(@splat(0), 8233);
+    var mcast_v6_ip: [16]u8 = @splat(0);
+    mcast_v6_ip[0] = 0xff;
+    mcast_v6_ip[1] = 0x02;
+    mcast_v6_ip[15] = 0x01;
+    const ep_mcast_v6 = peer_book.Endpoint.init_v6(mcast_v6_ip, 8233);
+
+    try testing.expectError(error.NonLoopbackDisallowed, dial.add_endpoint(ep_pub_v4, id1));
+    try testing.expectError(error.NonLoopbackDisallowed, dial.add_endpoint(ep_pub_v6, id1));
+    try testing.expectError(
+        error.InvalidPort,
+        dial.add_endpoint(peer_book.Endpoint.loopback_v6(0), id1),
+    );
+    try testing.expectError(error.NonCanonicalAddress, dial.add_endpoint(ep_v4_mapped, id1));
+    try testing.expectError(error.InvalidAddress, dial.add_endpoint(ep_zero_v4, id1));
+    try testing.expectError(error.InvalidAddress, dial.add_endpoint(ep_mcast_v4, id1));
+    try testing.expectError(error.InvalidAddress, dial.add_endpoint(ep_bcast_v4, id1));
+    try testing.expectError(error.InvalidAddress, dial.add_endpoint(ep_zero_v6, id1));
+    try testing.expectError(error.InvalidAddress, dial.add_endpoint(ep_mcast_v6, id1));
+    try testing.expectError(
+        error.InvalidNodeId,
+        dial.add_endpoint(peer_book.Endpoint.loopback_v6(8233), @splat(0)),
+    );
+    try testing.expectError(
+        error.SelfNodeId,
+        dial.add_endpoint(peer_book.Endpoint.loopback_v6(8233), dial_box.identity.node_id),
+    );
+
+    // Distinct loopback endpoints may share the same port.
+    try dial.add_endpoint(peer_book.Endpoint.loopback_v4(8233), id1);
+    try dial.add_endpoint(peer_book.Endpoint.init_v4(.{ 127, 0, 0, 2 }, 8233), id2);
+    try dial.add_endpoint(peer_book.Endpoint.loopback_v6(8233), id3);
+    try testing.expectEqual(@as(u16, 3), dial.seed_count());
+
+    // 2. Explicit any_unicast keeps allow_untrusted_dial = false and still rejects malformed IPs.
+    try dial.init_scoped(&dial_box.svc, &dial_box.identity, 0x5103, .any_unicast);
+    try testing.expectEqual(peer_book.Scope.any_unicast, dial.book.config.scope);
+    try testing.expect(!dial.book.config.allow_untrusted_dial);
+
+    try dial.add_endpoint(ep_pub_v4, id1);
+    try dial.add_endpoint(peer_book.Endpoint.init_v4(.{ 198, 51, 100, 8 }, 8233), id2);
+    try dial.add_endpoint(ep_pub_v6, id3);
+    try dial.add_endpoint(test_v6_doc(2, 8233), id4);
+    try dial.add_endpoint(peer_book.Endpoint.loopback_v4(8233), id5);
+    try dial.add_endpoint(peer_book.Endpoint.loopback_v6(8233), id6);
+    try testing.expectEqual(@as(u16, 6), dial.seed_count());
+
+    try testing.expectError(error.EndpointConflict, dial.add_endpoint(ep_pub_v6, @splat(0x77)));
+    try testing.expectError(
+        error.NonCanonicalAddress,
+        dial.add_endpoint(test_v4_mapped(.{ 198, 51, 100, 9 }, 8233), @splat(0x78)),
+    );
+    try testing.expectError(error.InvalidAddress, dial.add_endpoint(ep_zero_v4, @splat(0x79)));
+    try testing.expectError(error.InvalidAddress, dial.add_endpoint(ep_mcast_v4, @splat(0x7a)));
+    try testing.expectError(error.InvalidAddress, dial.add_endpoint(ep_bcast_v4, @splat(0x7b)));
+    try testing.expectError(error.InvalidAddress, dial.add_endpoint(ep_zero_v6, @splat(0x7c)));
+    try testing.expectError(error.InvalidAddress, dial.add_endpoint(ep_mcast_v6, @splat(0x7d)));
+    try testing.expectError(
+        error.InvalidPort,
+        dial.add_endpoint(peer_book.Endpoint.init_v4(.{ 198, 51, 100, 9 }, 0), @splat(0x7e)),
+    );
+
+    // Malformed ingress endpoints fail closed into dropped_ingress without mutating state.
+    var prng = std.Random.DefaultPrng.init(0x5104);
+    const rng = prng.random();
+    try dial.receive_endpoint(peer_book.Endpoint.init_v4(.{ 0, 0, 0, 0 }, 0), "bad", 1_000, rng);
+    try dial.receive_endpoint(ep_v4_mapped, "bad", 2_000, rng);
+    try dial.receive_endpoint(ep_mcast_v6, "bad", 3_000, rng);
+    try testing.expectEqual(@as(u64, 3), dial.stats().dropped_ingress);
+    try testing.expect(dial.active_endpoint() == null);
+}
+
+test "simulated IPv4 and IPv6 endpoints sharing port: strict demux, no port fallback, failover" {
+    const shared_port: u16 = 8233;
+    const ep_v4a = peer_book.Endpoint.init_v4(.{ 198, 51, 100, 10 }, shared_port);
+    const ep_v4b = peer_book.Endpoint.init_v4(.{ 198, 51, 100, 11 }, shared_port);
+    const ep_v6 = test_v6_doc(1, shared_port);
+
+    const box_a = try NodeBox.create(0x61);
+    defer box_a.destroy();
+    const box_b = try NodeBox.create(0x62);
+    defer box_b.destroy();
+    const box_c = try NodeBox.create(0x63);
+    defer box_c.destroy();
+    const dial_box = try NodeBox.create(0x64);
+    defer dial_box.destroy();
+
+    try box_a.mine(3, 900);
+    try box_b.copy_blocks_from(box_a, 3);
+    try box_b.mine(1, 910);
+    try box_c.copy_blocks_from(box_b, 4);
+    try box_c.mine(1, 920);
+
+    const hub_a = try page_alloc.create(TrialHub);
+    defer page_alloc.destroy(hub_a);
+    hub_a.init(&box_a.host, &box_a.identity);
+    defer hub_a.clear();
+
+    const hub_b = try page_alloc.create(TrialHub);
+    defer page_alloc.destroy(hub_b);
+    hub_b.init(&box_b.host, &box_b.identity);
+    defer hub_b.clear();
+
+    const hub_c = try page_alloc.create(TrialHub);
+    defer page_alloc.destroy(hub_c);
+    hub_c.init(&box_c.host, &box_c.identity);
+    defer hub_c.clear();
+
+    const dial = try page_alloc.create(TrialDial);
+    defer page_alloc.destroy(dial);
+    try dial.init_scoped(&dial_box.svc, &dial_box.identity, 0x7a6b_6469_6201, .any_unicast);
+    defer dial.clear();
+
+    try dial.add_endpoint(ep_v4a, box_a.identity.node_id);
+    try dial.add_endpoint(ep_v4b, box_b.identity.node_id);
+    try dial.add_endpoint(ep_v6, box_c.identity.node_id);
+    try testing.expectEqual(@as(u16, 3), dial.seed_count());
+
+    var prng = std.Random.DefaultPrng.init(0x7a6b_6469_6201);
+    const rng = prng.random();
+    var hubs = [_]EndpointHubPeer{
+        .{ .endpoint = ep_v4a, .box = box_a, .hub = hub_a },
+        .{ .endpoint = ep_v4b, .box = box_b, .hub = hub_b },
+        .{ .endpoint = ep_v6, .box = box_c, .hub = hub_c },
+    };
+    var now_us: u64 = 100_000;
+    const dh = &dial_box.host;
+
+    // 1. Connect to IPv4 peer A on shared port 8233; verify strict endpoint matching.
+    try pump_endpoint_hubs_until_height(dial, dial_box, &hubs, 3, &now_us, rng, 700);
+    try testing.expectEqual(@as(u32, 3), dh.catalog.height);
+    try testing.expect(dial.active_endpoint().?.eql(ep_v4a));
+    try testing.expectEqual(@as(?u16, shared_port), dial.active_port());
+    try testing.expect(dial.claims_endpoint(ep_v4a));
+    try testing.expect(!dial.claims_endpoint(ep_v4b));
+    try testing.expect(!dial.claims_endpoint(ep_v6));
+    try testing.expect(!dial.claims(shared_port));
+    try testing.expect(!dial.claims_endpoint(test_v4_mapped(.{ 198, 51, 100, 10 }, shared_port)));
+
+    // Same-port spoofed ingress from other IPs (including 127.0.0.1 shorthand) is dropped.
+    const dropped_before = dial.stats().dropped_ingress;
+    try dial.receive_endpoint(ep_v4b, "wrong-ipv4", now_us, rng);
+    try dial.receive_endpoint(ep_v6, "wrong-ipv6", now_us, rng);
+    try dial.receive(shared_port, "wrong-loopback", now_us, rng);
+    try dial.receive_endpoint(
+        test_v4_mapped(.{ 198, 51, 100, 10 }, shared_port),
+        "wrong-v4-mapped",
+        now_us,
+        rng,
+    );
+    try testing.expectEqual(dropped_before + 4, dial.stats().dropped_ingress);
+    try testing.expect(dial.active_endpoint().?.eql(ep_v4a));
+    try testing.expect(dial.is_following());
+
+    // 2. Fail over across identical port 8233 to IPv4 peer B (different IPv4 address).
+    hub_a.clear();
+    hubs[0].blackholed = true;
+    now_us += udp_dial.idle_timeout_us + 1_000_000;
+    try step_dial_and_endpoint_hubs(dial, &hubs, now_us, rng);
+    try pump_endpoint_hubs_until_height(dial, dial_box, &hubs, 4, &now_us, rng, 800);
+    try testing.expectEqual(@as(u32, 4), dh.catalog.height);
+    try testing.expect(dial.active_endpoint().?.eql(ep_v4b));
+    try testing.expect(!dial.claims_endpoint(ep_v4a));
+    try testing.expect(dial.claims_endpoint(ep_v4b));
+    try testing.expect(!dial.claims(shared_port));
+
+    // 3. Fail over across identical port 8233 to IPv6 peer C ([2001:db8::1]:8233).
+    hub_b.clear();
+    hubs[1].blackholed = true;
+    now_us += udp_dial.idle_timeout_us + 1_000_000;
+    try step_dial_and_endpoint_hubs(dial, &hubs, now_us, rng);
+    try pump_endpoint_hubs_until_height(dial, dial_box, &hubs, 5, &now_us, rng, 800);
+    try testing.expectEqual(@as(u32, 5), dh.catalog.height);
+    try testing.expect(dial.active_endpoint().?.eql(ep_v6));
+    try testing.expectEqual(@as(?u16, shared_port), dial.active_port());
+    try testing.expect(!dial.claims_endpoint(ep_v4b));
+    try testing.expect(dial.claims_endpoint(ep_v6));
+    try testing.expect(!dial.claims(shared_port));
+    try testing.expectEqualSlices(u8, &box_c.host.catalog.tip(), &dh.catalog.tip());
+}
+
+test "terminal close datagram preserves outbound before drop; loopback v6 vs v4 same-port" {
+    const shared_port: u16 = 8233;
+    const ep_v6 = test_v6_doc(9, shared_port);
+    const ep_v4 = peer_book.Endpoint.init_v4(.{ 198, 51, 100, 9 }, shared_port);
+
+    const silent_box = try NodeBox.create(0x71);
+    defer silent_box.destroy();
+    const good_box = try NodeBox.create(0x72);
+    defer good_box.destroy();
+    const dial_box = try NodeBox.create(0x73);
+    defer dial_box.destroy();
+    try good_box.mine(2, 950);
+
+    const silent_srv = try SilentQuicServer.create(silent_box);
+    defer silent_srv.destroy();
+    const good_hub = try page_alloc.create(TrialHub);
+    defer page_alloc.destroy(good_hub);
+    good_hub.init(&good_box.host, &good_box.identity);
+    defer good_hub.clear();
+
+    const dial = try page_alloc.create(TrialDial);
+    defer page_alloc.destroy(dial);
+    try dial.init_scoped(&dial_box.svc, &dial_box.identity, 0x7a6b_6469_6202, .any_unicast);
+    defer dial.clear();
+    try dial.add_endpoint(ep_v6, silent_box.identity.node_id);
+    try dial.add_endpoint(ep_v4, good_box.identity.node_id);
+
+    var prng = std.Random.DefaultPrng.init(0x7a6b_6469_6202);
+    const rng = prng.random();
+    var wire: [quic.mtu]u8 = undefined;
+    var now_us: u64 = 100_000;
+
+    // 1. Complete hybrid QUIC handshake to IPv6 peer; server never speaks v2 control.
+    for (0..300) |_| {
+        now_us += 25_000;
+        const now_sec = test_wall_sec + now_us / std.time.us_per_s;
+        for (0..8) |_| {
+            const dg = try dial.next(&wire, now_us, now_sec, rng) orelse break;
+            try testing.expect(dg.outbound != null and dg.outbound.?.eql(ep_v6));
+            try testing.expectEqual(shared_port, dg.port);
+            try silent_srv.receive_dg(dg.bytes, now_us, rng);
+        }
+        for (0..8) |_| {
+            const bytes = try silent_srv.step_send(&wire, now_us) orelse break;
+            try dial.receive_endpoint(ep_v6, bytes, now_us, rng);
+        }
+        if (dial.is_following()) break;
+    }
+    try testing.expect(dial.is_following());
+    try testing.expect(dial.active_endpoint().?.eql(ep_v6));
+
+    // 2. Advance past v2 control timeout (< 15 s QUIC idle timeout): close_active_with_frame
+    // drops active state AND returns CONNECTION_CLOSE tagged with captured outbound endpoint.
+    now_us += (v2_control.default_control_timeout_ms + 500) * std.time.us_per_ms;
+    const now_sec_close = test_wall_sec + now_us / std.time.us_per_s;
+    const close_dg = try dial.next(&wire, now_us, now_sec_close, rng) orelse
+        return error.ExpectedTerminalCloseDatagram;
+    try testing.expect(dial.active_endpoint() == null);
+    try testing.expect(dial.active_port() == null);
+    try testing.expect(!dial.claims_endpoint(ep_v6));
+    try testing.expect(close_dg.outbound != null and close_dg.outbound.?.eql(ep_v6));
+    try testing.expectEqual(shared_port, close_dg.port);
+    try testing.expectError(
+        error.ConnectionClosed,
+        silent_srv.receive_dg(close_dg.bytes, now_us, rng),
+    );
+
+    // 3. Fail over on the same port 8233 to IPv4 fallback peer and sync height 2.
+    var fb_hubs = [_]EndpointHubPeer{
+        .{ .endpoint = ep_v4, .box = good_box, .hub = good_hub },
+    };
+    try pump_endpoint_hubs_until_height(dial, dial_box, &fb_hubs, 2, &now_us, rng, 700);
+    try testing.expectEqual(@as(u32, 2), dial_box.host.catalog.height);
+    try testing.expect(dial.active_endpoint().?.eql(ep_v4));
+
+    // 4. Loopback-only mode: [::1]:45001 and 127.0.0.1:45001 share a port; claims(port) is
+    // strictly 127.0.0.1 and never matches [::1].
+    const lb_port: u16 = 45_001;
+    const ep_lb_v6 = peer_book.Endpoint.loopback_v6(lb_port);
+    const ep_lb_v4 = peer_book.Endpoint.loopback_v4(lb_port);
+    const lb_dial_box = try NodeBox.create(0x74);
+    defer lb_dial_box.destroy();
+    const lb_hub_v6 = try page_alloc.create(TrialHub);
+    defer page_alloc.destroy(lb_hub_v6);
+    lb_hub_v6.init(&good_box.host, &good_box.identity);
+    defer lb_hub_v6.clear();
+    const lb_hub_v4 = try page_alloc.create(TrialHub);
+    defer page_alloc.destroy(lb_hub_v4);
+    lb_hub_v4.init(&silent_box.host, &silent_box.identity);
+    defer lb_hub_v4.clear();
+
+    try dial.init(&lb_dial_box.svc, &lb_dial_box.identity, 0x7a6b_6469_6203);
+    try dial.add_endpoint(ep_lb_v6, good_box.identity.node_id);
+    try dial.add(lb_port, silent_box.identity.node_id);
+    var lb_hubs = [_]EndpointHubPeer{
+        .{ .endpoint = ep_lb_v6, .box = good_box, .hub = lb_hub_v6 },
+        .{ .endpoint = ep_lb_v4, .box = silent_box, .hub = lb_hub_v4 },
+    };
+    now_us = 100_000;
+    try pump_endpoint_hubs_until_height(dial, lb_dial_box, &lb_hubs, 2, &now_us, rng, 700);
+    try testing.expect(dial.active_endpoint().?.eql(ep_lb_v6));
+    try testing.expect(dial.claims_endpoint(ep_lb_v6));
+    try testing.expect(!dial.claims(lb_port));
+
+    // Blackhole [::1]:45001 -> failover to 127.0.0.1:45001 where bare-port shorthand matches.
+    lb_hub_v6.clear();
+    lb_hubs[0].blackholed = true;
+    now_us += udp_dial.idle_timeout_us + 1_000_000;
+    try step_dial_and_endpoint_hubs(dial, &lb_hubs, now_us, rng);
+    for (0..400) |_| {
+        now_us += 25_000;
+        try step_dial_and_endpoint_hubs(dial, &lb_hubs, now_us, rng);
+        if (dial.is_following()) break;
+    }
+    try testing.expect(dial.is_following());
+    try testing.expect(dial.active_endpoint().?.eql(ep_lb_v4));
+    try testing.expect(dial.claims(lb_port));
+    try testing.expect(!dial.claims_endpoint(ep_lb_v6));
 }

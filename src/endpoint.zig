@@ -75,6 +75,41 @@ pub fn parse(token: []const u8) Error!net.Address {
     return addr;
 }
 
+const Peer = @import("peer_book.zig").Endpoint;
+
+/// A peer pin includes its full IP address, family and host-order port.
+pub fn to_peer(address: net.Address) Error!Peer {
+    const target = switch (address.any.family) {
+        posix.AF.INET => blk: {
+            const octets: [4]u8 = @bitCast(address.in.sa.addr);
+            try validate_ipv4(octets);
+            break :blk Peer.init_v4(octets, address.in.getPort());
+        },
+        posix.AF.INET6 => blk: {
+            if (address.in6.sa.scope_id != 0) return error.ScopeIdDisallowed;
+            const octets = address.in6.sa.addr;
+            try validate_ipv6(octets);
+            break :blk Peer.init_v6(octets, address.in6.getPort());
+        },
+        else => return error.UnsupportedFamily,
+    };
+    if (target.port == 0) return error.InvalidPort;
+    assert(target.port == address.getPort());
+    assert((target.ip == .v4) == (address.any.family == posix.AF.INET));
+    return target;
+}
+
+pub fn from_peer(target: Peer) Error!net.Address {
+    const address = switch (target.ip) {
+        .v4 => |ip| net.Address.initIp4(ip, target.port),
+        .v6 => |ip| net.Address.initIp6(ip, target.port, 0, 0),
+    };
+    const round_trip = try to_peer(address);
+    assert(round_trip.eql(target));
+    assert(address.getPort() != 0);
+    return address;
+}
+
 /// Formats a validated IPv4 or IPv6 `std.net.Address` canonically into `buf` (RFC 5952 for IPv6).
 pub fn format(address: net.Address, buf: []u8) Error![]const u8 {
     switch (address.any.family) {

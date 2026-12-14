@@ -136,3 +136,22 @@ test "endpoint: rejects unspecified, multicast, broadcast, scope_id, and short f
         endpoint.format(net.Address.initIp6(lo6, 8233, 0, 0), buf[0..9]),
     );
 }
+
+test "endpoint: routing and transport conversions preserve the whole peer address" {
+    const targets = [_][]const u8{
+        "8233", "127.0.0.2:8233", "192.0.2.7:8233", "[::1]:8233", "[2001:db8::1]:8233",
+    };
+    for (targets, 0..) |token, n| {
+        const address = try endpoint.parse(token);
+        const peer = try endpoint.to_peer(address);
+        const back = try endpoint.from_peer(peer);
+        try std.testing.expect(address.eql(back));
+        try std.testing.expectEqual(8233, peer.port);
+        for (targets[0..n]) |earlier| {
+            try std.testing.expect(!peer.eql(try endpoint.to_peer(try endpoint.parse(earlier))));
+        }
+    }
+    const Peer = @import("peer_book.zig").Endpoint;
+    try std.testing.expectError(error.InvalidPort, endpoint.from_peer(Peer.loopback_v4(0)));
+    try std.testing.expectError(error.InvalidPort, endpoint.from_peer(Peer.loopback_v6(0)));
+}

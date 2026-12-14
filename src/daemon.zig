@@ -1,4 +1,4 @@
-//! Single owner, explicit clocks, private loopback. Poll chooses ready slots.
+//! Single owner, explicit clocks, loopback listeners and explicit numeric upstreams.
 //! Once a turn starts, ascending slot indices determine the order of effects.
 //! No syscall in the signal handler, no abandoned journal write on SIGTERM.
 const std = @import("std");
@@ -17,13 +17,15 @@ const datagram = @import("daemon_udp.zig");
 const streams = stream.connections + stream.clients;
 const max_wait_ms = 25;
 
-const Seed = struct { id: [32]u8, port: u16 };
+const endpoints = @import("endpoint.zig");
+const Peer = @import("peer_book.zig").Endpoint;
+const Seed = struct { id: [32]u8, target: Peer };
 
 pub const Config = struct {
     peer_port: u16 = 0,
     rpc_port: u16 = 0,
     duration_ms: u64 = 0,
-    upstream: u16 = 0,
+    upstream: ?std.net.Address = null,
     seeds: [8]Seed = undefined,
     seed_count: u8 = 0,
     discover: bool = false,
@@ -37,7 +39,11 @@ pub const Config = struct {
             .rpc_port = try std.fmt.parseUnsigned(u16, api, 10),
         };
         if (args.next()) |ms| config.duration_ms = try std.fmt.parseUnsigned(u64, ms, 10);
-        if (args.next()) |port| config.upstream = try std.fmt.parseUnsigned(u16, port, 10);
+        if (args.next()) |destination| {
+            if (!std.mem.eql(u8, destination, "0")) {
+                config.upstream = try endpoints.parse(destination);
+            }
+        }
         while (args.next()) |arg| {
             if (std.mem.eql(u8, arg, "--propagate")) {
                 if (config.propagate) return error.DuplicateOption;
@@ -52,21 +58,28 @@ pub const Config = struct {
             if (config.seed_count == config.seeds.len) return error.SeedLimit;
             const split = std.mem.indexOfScalar(u8, arg, '@') orelse return error.InvalidSeed;
             const id = try @import("udp.zig").node_id(arg[0..split]);
-            const port = try std.fmt.parseUnsigned(u16, arg[split + 1 ..], 10);
-            if (port == 0) return error.InvalidSeed;
-            config.seeds[config.seed_count] = .{ .id = id, .port = port };
+            const address = endpoints.parse(arg[split + 1 ..]) catch return error.InvalidSeed;
+            const target = try endpoints.to_peer(address);
+            for (config.seeds[0..config.seed_count]) |known| {
+                if (known.target.eql(target)) return error.DuplicateEndpoint;
+                if (std.mem.eql(u8, &known.id, &id)) return error.DuplicateIdentity;
+            }
+            config.seeds[config.seed_count] = .{ .id = id, .target = target };
             config.seed_count += 1;
         }
         try config.validate(config.peer_port, config.rpc_port);
         assert(config.peer_port == 0 or config.peer_port != config.rpc_port);
-        assert(config.upstream == 0 or config.upstream != config.rpc_port);
+        assert(config.seed_count <= config.seeds.len);
         return config;
     }
 
     fn validate(self: Config, peer: u16, api: u16) !void {
         if (peer != 0 and peer == api) return error.ConflictingPorts;
-        if (self.upstream != 0 and (peer == self.upstream or api == self.upstream))
-            return error.SelfConnection;
+        if (self.upstream) |address| {
+            if (address.eql(net.address(peer)) or address.eql(net.address(api))) {
+                return error.SelfConnection;
+            }
+        }
         assert(self.rpc_port == 0 or api == self.rpc_port);
         assert(self.peer_port == 0 or peer == self.peer_port);
     }
@@ -118,11 +131,12 @@ const Loop = struct {
         if (duration != 0 and before >= duration) return false;
         slots.connect(.{ .ms = before, .seconds = try clock.seconds() });
         const udp = &self.udp;
-        var fds: [streams + 3]net.Poll = undefined;
+        var fds: [streams + 4]net.Poll = undefined;
         slots.interests(fds[0..streams]);
         fds[streams] = net.reader(&self.sync);
         fds[streams + 1] = net.reader(&self.rpc_server);
         fds[streams + 2] = udp.interest();
+        fds[streams + 3] = udp.path.interest();
         const limit = if (duration == 0) max_wait_ms else @min(max_wait_ms, duration - before);
         const replay = &self.state.replay;
         const timeout = if (replay.active())
@@ -137,6 +151,7 @@ const Loop = struct {
         assert(now >= before);
         if (duration != 0 and now >= duration) return false;
         const when = @import("driver.zig").Clock{ .ms = now, .seconds = try clock.seconds() };
+        try udp.accept_path(fds[streams + 3].revents, us);
         try udp.advance(self.owner.host, us, when.seconds, fds[streams + 2].revents);
         try self.owner.requeue_pending(when.seconds);
         try slots.advance(fds[0..streams], when, &self.auth, udp);
@@ -180,8 +195,8 @@ const Loop = struct {
         if (config.discover) try udp.enable_discovery(dir, try clock.seconds());
         if (config.propagate) try udp.enable_propagation();
         for (config.seeds[0..config.seed_count]) |seed| {
-            if (seed.port == udp.port) return error.SelfConnection;
-            try udp.dial.add(seed.port, seed.id);
+            if (seed.target.eql(Peer.loopback_v4(udp.port))) return error.SelfConnection;
+            try udp.dial.add_endpoint(seed.target, seed.id);
         }
         const port = self.sync.listen_address.getPort();
         const api = self.rpc_server.listen_address.getPort();
@@ -237,7 +252,11 @@ pub fn run(host: *node.Production, dir: std.fs.Dir, config: Config) !void {
 }
 
 test "listeners reject collisions before opening a file or socket" {
-    const config = Config{ .upstream = 402 };
+    const config = Config{ .upstream = net.address(402) };
+    const alt = Config{ .upstream = try endpoints.parse("127.0.0.2:402") };
+    const v6 = Config{ .upstream = try endpoints.parse("[::1]:402") };
+    try alt.validate(402, 0);
+    try v6.validate(0, 402);
     try config.validate(0, 0);
     try config.validate(400, 401);
     try std.testing.expectError(error.SelfConnection, config.validate(400, 402));

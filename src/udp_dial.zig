@@ -1,16 +1,22 @@
-//! Pure deterministic outbound QUIC `p2p-v2/5` client for the persistent loopback daemon.
+//! Pure deterministic outbound QUIC `p2p-v2/5` client for the persistent daemon.
 //!
 //! Manages continuous block following and optional TX relay negotiation (`v2_link.enable_relay`)
-//! over a single active outbound QUIC connection, selecting from operator-configured private
-//! loopback seeds via `src/peer_book.zig` with deterministic backoff, authenticated remote
-//! `NodeId` verification, and strict nonfatal peer-fault isolation. Shares a caller-owned
-//! `*const quic_tls.ZakuraIdentity` and loopback UDP socket with inbound `udp_hub.Hub`
-//! responders via `claims(port)` port demultiplexing. Zero sockets, zero heap, zero wall clock.
+//! over a single active outbound QUIC connection, selecting from operator-configured pinned
+//! seeds via `src/peer_book.zig` with deterministic backoff, authenticated remote `NodeId`
+//! verification, and strict nonfatal peer-fault isolation. Supports both default loopback-only
+//! (`init`) and explicit scoped IPv4/IPv6 unicast pins (`init_scoped`), demultiplexing inbound
+//! packets by exact `peer_book.Endpoint` (`claims_endpoint`, `receive_endpoint`) with no
+//! port-only fallback. Zero sockets, zero heap, zero wall clock.
 //!
 //! Operational invariants:
 //! - At most ONE active outbound connection at a time (`peer_book.max_active_leases == 1`).
-//! - Configured loopback seeds only (`Scope.loopback_only`, self-dial rejected via `identity`).
-//! - Pointer-initialized in place (`init(self: *Self, ...)`) with explicit intermediate pointer
+//! - Explicitly pinned seeds only (`allow_untrusted_dial == false`, self-dial rejected via
+//!   `identity`); `init` defaults to `Scope.loopback_only`, `init_scoped` selects explicit scope.
+//! - Every outbound `Datagram` emitted by the dialer populates `outbound` with the exact active
+//!   `peer_book.Endpoint` (including terminal `CONNECTION_CLOSE`, captured before dropping state)
+//!   and `port` with its actual UDP port.
+//! - Bare-port `add`/`claims`/`receive` are exact `127.0.0.1` shorthands only.
+//! - Pointer-initialized in place (`init` / `init_scoped`) with explicit intermediate pointer
 //!   locals so `-O Debug` never materializes multi-megabyte connection buffers on the stack.
 //! - Nonfatal QUIC/TLS/v2/bad-block faults fail closed on the active peer, emit best-effort
 //!   `CONNECTION_CLOSE`, back off via `peer_book`, and preserve the committed tip verbatim.
@@ -42,10 +48,10 @@ const v2 = @import("v2_link.zig");
 const v2_control = @import("v2_exchange_control.zig");
 const v2_relay_link = @import("v2_relay_link.zig");
 
-/// One outbound UDP datagram destined for loopback peer `127.0.0.1:port`.
+/// One outbound UDP datagram (`outbound` always carries the exact active `peer_book.Endpoint`).
 pub const Datagram = udp_hub.Datagram;
 
-/// Maximum configured loopback seeds tracked by one `Core(Host)` instance.
+/// Maximum configured pinned seeds tracked by one `Core(Host)` instance.
 pub const max_seeds: u16 = peer_book.default_capacity;
 
 /// Handshake, idle, and keepalive bounds in microseconds (aligned with `src/udp_hub.zig`).
@@ -58,6 +64,7 @@ comptime {
     assert(keepalive_interval_us < handshake_timeout_us);
     assert(handshake_timeout_us < idle_timeout_us);
     assert(@hasField(Datagram, "port") and @hasField(Datagram, "bytes"));
+    assert(@hasField(Datagram, "outbound"));
 }
 
 /// Fatal host/config/seed errors returned to the daemon caller; per-peer errors are isolated.
@@ -115,7 +122,7 @@ pub fn Core(comptime Host: type) type {
         network: rules.Network,
         stage: Stage,
         active_lease_id: u64,
-        active_peer_port: u16,
+        active_peer_endpoint: ?peer_book.Endpoint,
         active_peer_id: [32]u8,
         started_us: u64,
         last_received_us: u64,
@@ -125,19 +132,32 @@ pub fn Core(comptime Host: type) type {
         initialized: bool,
         stats_val: Stats,
 
-        /// Initializes `self` in place without copying large QUIC/v2/relay buffers onto the stack.
+        /// Initializes `self` in place for loopback-only seeds without large stack copies.
         pub fn init(
             self: *Self,
             owner: *Service,
             identity: *const quic_tls.ZakuraIdentity,
             seed: u64,
         ) Error!void {
+            try self.init_scoped(owner, identity, seed, .loopback_only);
+            assert(self.book.config.scope == .loopback_only);
+            assert(!self.book.config.allow_untrusted_dial);
+        }
+
+        /// Initializes `self` in place with explicit reachability `scope` and pinned-only dialing.
+        pub fn init_scoped(
+            self: *Self,
+            owner: *Service,
+            identity: *const quic_tls.ZakuraIdentity,
+            seed: u64,
+            scope: peer_book.Scope,
+        ) Error!void {
             const host = owner.host;
             if (host.stopped) return error.RecoveryRequired;
             const book = &self.book;
             try book.init(.{
                 .network = host.network,
-                .scope = .loopback_only,
+                .scope = scope,
                 .self_node_id = identity.node_id,
                 .seed = seed,
                 .max_active_leases = 1,
@@ -155,7 +175,7 @@ pub fn Core(comptime Host: type) type {
             self.network = host.network;
             self.stage = .idle;
             self.active_lease_id = 0;
-            self.active_peer_port = 0;
+            self.active_peer_endpoint = null;
             self.active_peer_id = @splat(0);
             self.started_us = 0;
             self.last_received_us = 0;
@@ -165,7 +185,7 @@ pub fn Core(comptime Host: type) type {
             self.stats_val = .{};
             self.initialized = true;
             assert(self.stage == .idle and self.active_lease_id == 0);
-            assert(book.count() == 0);
+            assert(self.active_peer_endpoint == null and book.count() == 0);
         }
 
         pub fn enable_discovery(
@@ -179,27 +199,54 @@ pub fn Core(comptime Host: type) type {
             self.discovery_storage = storage;
         }
 
-        /// Registers a configured private loopback seed `(127.0.0.1:port, authenticated_id)`.
-        pub fn add(self: *Self, port: u16, id: [32]u8) Error!void {
+        /// Registers an explicitly pinned seed `(target, id)` validated under configured scope.
+        pub fn add_endpoint(self: *Self, target: peer_book.Endpoint, id: [32]u8) Error!void {
             assert(self.initialized);
             const book = &self.book;
+            assert(!book.config.allow_untrusted_dial);
             const now_ms = self.last_now_us / std.time.us_per_ms;
-            try book.add_seed(id, peer_book.Endpoint.loopback_v4(port), now_ms);
+            try book.add_seed(id, target, now_ms);
             assert(book.lookup_by_node_id(id) != null);
         }
 
-        /// Returns true iff `port` belongs to the currently active outbound peer.
-        pub fn claims(self: *const Self, port: u16) bool {
+        /// Exact `127.0.0.1` shorthand registering loopback seed `(127.0.0.1:port, id)`.
+        pub fn add(self: *Self, port: u16, id: [32]u8) Error!void {
             assert(self.initialized);
-            assert((self.stage == .idle) == (self.active_peer_port == 0));
-            return self.stage != .idle and port != 0 and self.active_peer_port == port;
+            try self.add_endpoint(peer_book.Endpoint.loopback_v4(port), id);
+            assert(self.book.lookup_by_node_id(id) != null);
         }
 
-        /// Returns the loopback UDP port of the currently active outbound peer, if any.
+        /// Returns true iff `source` exactly matches the currently active outbound peer endpoint.
+        pub fn claims_endpoint(self: *const Self, source: peer_book.Endpoint) bool {
+            assert(self.initialized);
+            assert((self.stage == .idle) == (self.active_peer_endpoint == null));
+            const active = self.active_peer_endpoint orelse return false;
+            assert(active.port != 0);
+            return source.port != 0 and active.eql(source);
+        }
+
+        /// Exact `127.0.0.1` shorthand returning true iff `127.0.0.1:port` is the active peer.
+        pub fn claims(self: *const Self, port: u16) bool {
+            assert(self.initialized);
+            assert((self.stage == .idle) == (self.active_peer_endpoint == null));
+            return self.claims_endpoint(peer_book.Endpoint.loopback_v4(port));
+        }
+
+        /// Returns the exact endpoint of the currently active outbound peer, if any.
+        pub fn active_endpoint(self: *const Self) ?peer_book.Endpoint {
+            assert(self.initialized);
+            assert((self.stage == .idle) == (self.active_peer_endpoint == null));
+            if (self.active_peer_endpoint) |ep| assert(ep.port != 0);
+            return self.active_peer_endpoint;
+        }
+
+        /// Returns the UDP port of the currently active outbound peer, if any.
         pub fn active_port(self: *const Self) ?u16 {
             assert(self.initialized);
-            assert((self.stage == .idle) == (self.active_peer_port == 0));
-            return if (self.stage == .idle) null else self.active_peer_port;
+            assert((self.stage == .idle) == (self.active_peer_endpoint == null));
+            const ep = self.active_peer_endpoint orelse return null;
+            assert(ep.port != 0);
+            return ep.port;
         }
 
         /// Returns cumulative counters including live in-flight accepted block counts.
@@ -273,7 +320,7 @@ pub fn Core(comptime Host: type) type {
                 }
             }
             if (t.recovery.next_timer()) |tm| earliest = @min(earliest, tm.deadline_us);
-            assert(self.active_peer_port != 0);
+            assert(self.active_peer_endpoint != null);
             return earliest;
         }
 
@@ -289,10 +336,10 @@ pub fn Core(comptime Host: type) type {
             assert(inbox[0] == 0);
         }
 
-        /// Feeds one inbound UDP datagram from `127.0.0.1:port` into the active outbound peer.
-        pub fn receive(
+        /// Feeds one inbound UDP datagram from exact `source` into the active outbound peer.
+        pub fn receive_endpoint(
             self: *Self,
-            port: u16,
+            source: peer_book.Endpoint,
             data: []const u8,
             now_us: u64,
             random: std.Random,
@@ -304,7 +351,7 @@ pub fn Core(comptime Host: type) type {
                 self.drop_active(.timeout, now_us);
                 return;
             }
-            if (!self.claims(port) or data.len == 0 or data.len > quic.max_datagram) {
+            if (!self.claims_endpoint(source) or data.len == 0 or data.len > quic.max_datagram) {
                 self.stats_val.dropped_ingress +|= 1;
                 return;
             }
@@ -320,6 +367,24 @@ pub fn Core(comptime Host: type) type {
             if (self.stage == .handshaking and t.confirmed) {
                 try self.promote_to_following(now_us, random);
             }
+            assert(self.book.active_count() <= 1);
+        }
+
+        /// Exact `127.0.0.1` shorthand feeding one inbound UDP datagram from `127.0.0.1:port`.
+        pub fn receive(
+            self: *Self,
+            port: u16,
+            data: []const u8,
+            now_us: u64,
+            random: std.Random,
+        ) Error!void {
+            assert(self.initialized);
+            try self.receive_endpoint(
+                peer_book.Endpoint.loopback_v4(port),
+                data,
+                now_us,
+                random,
+            );
             assert(self.book.active_count() <= 1);
         }
 
@@ -396,10 +461,13 @@ pub fn Core(comptime Host: type) type {
 
         fn maybe_start_dial(self: *Self, now_us: u64, random: std.Random) Error!void {
             assert(self.stage == .idle and self.active_lease_id == 0);
+            assert(self.active_peer_endpoint == null);
             const book = &self.book;
+            assert(!book.config.allow_untrusted_dial);
             const now_ms = now_us / std.time.us_per_ms;
             const lease = try book.select_next_dial(now_ms) orelse return;
-            assert(lease.endpoint.ip.is_loopback() and lease.endpoint.port != 0);
+            assert(lease.endpoint.port != 0 and !lease.endpoint.ip.is_v4_mapped());
+            assert(book.config.scope != .loopback_only or lease.endpoint.ip.is_loopback());
 
             var entropy: quic.Entropy = undefined;
             entropy.fill(random);
@@ -412,14 +480,14 @@ pub fn Core(comptime Host: type) type {
             };
             self.stage = .handshaking;
             self.active_lease_id = lease.lease_id;
-            self.active_peer_port = lease.endpoint.port;
+            self.active_peer_endpoint = lease.endpoint;
             self.active_peer_id = lease.node_id;
             self.started_us = now_us;
             self.last_received_us = now_us;
             self.last_keepalive_us = now_us;
             self.link_established_reported = false;
             self.stats_val.dials_started +|= 1;
-            assert(self.stage == .handshaking and self.active_peer_port != 0);
+            assert(self.stage == .handshaking and self.active_peer_endpoint != null);
         }
 
         fn promote_to_following(self: *Self, now_us: u64, random: std.Random) Error!void {
@@ -470,7 +538,11 @@ pub fn Core(comptime Host: type) type {
             };
             peer.enable_relay(self.owner, &self.relay);
             if (self.directory) |directory| {
-                peer.enable_discovery(directory, self.discovery_storage.?);
+                // The signed directory only advertises our loopback listener.
+                const target = self.active_peer_endpoint.?;
+                if (self.claims(target.port)) {
+                    peer.enable_discovery(directory, self.discovery_storage.?);
+                }
             }
             if (self.propagation) |storage| {
                 peer.enable_propagation(storage, @import("v2_link_bp.zig").max_peers - 1);
@@ -542,7 +614,9 @@ pub fn Core(comptime Host: type) type {
         }
 
         fn send_active_datagram(self: *Self, out: *[quic.mtu]u8, now_us: u64) ?Datagram {
-            assert(self.stage != .idle and self.active_peer_port != 0);
+            assert(self.stage != .idle);
+            const peer_ep = self.active_peer_endpoint.?;
+            assert(peer_ep.port != 0);
             const cli = &self.client;
             const t = &cli.transport;
             const maybe_bytes = t.send(out, now_us) catch |err| {
@@ -552,7 +626,11 @@ pub fn Core(comptime Host: type) type {
             const bytes = maybe_bytes orelse return null;
             self.stats_val.datagrams_sent +|= 1;
             assert(bytes.len > 0 and bytes.len <= quic.mtu);
-            return Datagram{ .port = self.active_peer_port, .bytes = bytes };
+            return Datagram{
+                .port = peer_ep.port,
+                .bytes = bytes,
+                .outbound = peer_ep,
+            };
         }
 
         fn handle_quic_error(self: *Self, err: anyerror, now_us: u64) void {
@@ -581,8 +659,9 @@ pub fn Core(comptime Host: type) type {
             reason: peer_book.FailureReason,
             now_us: u64,
         ) ?Datagram {
-            assert(self.stage != .idle and self.active_peer_port != 0);
-            const peer_port = self.active_peer_port;
+            assert(self.stage != .idle);
+            const peer_ep = self.active_peer_endpoint.?;
+            assert(peer_ep.port != 0);
             const cli = &self.client;
             const t = &cli.transport;
             const maybe_bytes: ?[]const u8 = if (t.confirmed and t.close_code == null)
@@ -590,10 +669,14 @@ pub fn Core(comptime Host: type) type {
             else
                 null;
             self.drop_active(reason, now_us);
-            assert(self.stage == .idle);
+            assert(self.stage == .idle and self.active_peer_endpoint == null);
             if (maybe_bytes) |bytes| {
                 self.stats_val.datagrams_sent +|= 1;
-                return Datagram{ .port = peer_port, .bytes = bytes };
+                return Datagram{
+                    .port = peer_ep.port,
+                    .bytes = bytes,
+                    .outbound = peer_ep,
+                };
             }
             return null;
         }
@@ -623,13 +706,14 @@ pub fn Core(comptime Host: type) type {
             cli.clear();
             self.stage = .idle;
             self.active_lease_id = 0;
-            self.active_peer_port = 0;
+            self.active_peer_endpoint = null;
             self.active_peer_id = @splat(0);
             self.started_us = 0;
             self.last_received_us = 0;
             self.last_keepalive_us = 0;
             self.link_established_reported = false;
             assert(self.stage == .idle and self.active_lease_id == 0);
+            assert(self.active_peer_endpoint == null);
         }
 
         fn is_expired(self: *const Self, now_us: u64) bool {
