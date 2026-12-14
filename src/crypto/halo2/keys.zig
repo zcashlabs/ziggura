@@ -20,7 +20,7 @@
 //!   `zakura-core/common` (`crates/sensei`, `crates/sensei-artifacts`,
 //!   `crates/sensei-shared`, `crates/orchard`, MIT OR Apache-2.0).
 //! - Fixtures `src/testdata/halo-key-{srs,insecure,fixed,post-nu6-3}.bin` are generated
-//!   reproducibly offline by `tools/halo_keys.py` in canonical 32-byte compressed Vesta
+//!   reproducibly offline by `tools/fixtures/halo_keys.py` in canonical 32-byte compressed Vesta
 //!   point and canonical little-endian `Fp` encodings, with zero heap allocation or I/O
 //!   at runtime.
 

@@ -1044,7 +1044,7 @@ test "one queue step per turn, disconnected parent precedes a still pending chil
 }
 
 // Independently serialized Modern Regtest payments. The signer is not part of the node.
-// See tools/pq_test.py for fixture provenance, sighashes and stock interoperability checks.
+// See tools/interop/pq_test.py for fixture provenance, sighashes and stock interoperability checks.
 const PqPayment = struct {
     raw: []const u8,
     ids: txpool.Ids,

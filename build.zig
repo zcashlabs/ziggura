@@ -38,14 +38,14 @@ fn style_checks(b: *std.Build) *std.Build.Step {
     const lint = b.addExecutable(.{
         .name = "tigerstyle",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/style.zig"),
+            .root_source_file = b.path("tools/lint/style.zig"),
             .optimize = .Debug,
             .target = b.graph.host,
         }),
     });
     const lint_tests = b.addTest(.{
         .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/discipline.zig"),
+            .root_source_file = b.path("tools/lint/discipline.zig"),
             .optimize = .Debug,
             .target = b.graph.host,
         }),
@@ -97,7 +97,7 @@ fn index_load(
     const tool = b.addExecutable(.{
         .name = "index-load",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/index_load.zig"),
+            .root_source_file = b.path("tools/bench/index_load.zig"),
             .optimize = optimize,
             .target = target,
             .imports = &.{.{ .name = "zakura", .module = library }},
@@ -173,7 +173,7 @@ fn deterministic(b: *std.Build, node: *std.Build.Step.Compile) void {
 // matching Debug and ReleaseSafe runs. Review any change with its replay seed.
 fn traces(b: *std.Build, node: *std.Build.Step.Compile) *std.Build.Step {
     const step = b.step("traces", "Check seeded simulation and property reports byte for byte");
-    var records = std.mem.tokenizeSequence(u8, @embedFile("tools/traces.txt"), "$ ");
+    var records = std.mem.tokenizeSequence(u8, @embedFile("tools/fixtures/traces.txt"), "$ ");
     var previous: ?*std.Build.Step = null;
     var count: u32 = 0;
     while (records.next()) |record| {

@@ -1,6 +1,6 @@
 //! Genesis through Mainnet checkpoint 400. This recording needs no UTXOs,
 //! proofs or tree frontiers from a separate node. Raw block provenance and
-//! the recording format are in tools/pack_prefix.py. tools/count_prefix.py
+//! the recording format are in tools/fixtures/pack_prefix.py. tools/audit/count_prefix.py
 //! provides independent transaction, supply and spend counts.
 const std = @import("std");
 const testing = std.testing;

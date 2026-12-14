@@ -4,7 +4,7 @@
 Default offline stages:
   1. `tools/zig build check --summary all -Doptimize=ReleaseSafe -jN`
   2. `tools/zig build -p .lab/check-{release,debug}` for ReleaseSafe and Debug (`-jN`)
-  3. `tools/stack_check.py` on the Debug node and test binaries on x86_64 Linux
+  3. `tools/lint/stack_check.py` on the Debug node and test binaries on x86_64 Linux
   4. Exact stdout equality across 2x ReleaseSafe + 1x Debug for `simulate`, `powercut`,
      `proptest ... all`, `chaos`, `swarm`, and `propagate` using smoke seeds `1` and `2^64 - 2` (u64 wrap).
 
@@ -39,19 +39,20 @@ DEFAULT_JOBS = 4
 MAX_JOBS = 64
 
 SOCKET_SUITES = (
-    ("mainnet_audit_test.py", (("--sockets",),)),
-    ("daemon_test.py", ((), ("--modern",))),
-    ("relay_test.py", ((), ("--quic",), ("--modern",), ("--modern", "--quic"))),
-    ("reorg_test.py", ((), ("--quic",), ("--modern",), ("--modern", "--quic"))),
-    ("scale_reorg_test.py", ((), ("--quic",))),
-    ("pin_test.py", ((), ("--modern",))),
-    ("discovery_test.py", ((),)),
-    ("signed_discovery_test.py", ((),)),
-    ("endpoint_test.py", ((),)),
-    ("mixed_sync_test.py", ((),)),
-    ("lookup_test.py", ((),)),
-    ("propagation_test.py", ((), ("--discover",))),
-    ("propagation_mesh_test.py", ((), ("--discover",))),
+    ("tests.node.archive_test", (("--sockets",),)),
+    ("tests.node.mainnet_audit_test", (("--sockets",),)),
+    ("tests.node.daemon_test", ((), ("--modern",))),
+    ("tests.network.relay_test", ((), ("--quic",), ("--modern",), ("--modern", "--quic"))),
+    ("tests.network.reorg_test", ((), ("--quic",), ("--modern",), ("--modern", "--quic"))),
+    ("tests.network.scale_reorg_test", ((), ("--quic",))),
+    ("tests.network.pin_test", ((), ("--modern",))),
+    ("tests.network.discovery_test", ((),)),
+    ("tests.network.signed_discovery_test", ((),)),
+    ("tests.network.endpoint_test", ((),)),
+    ("tests.network.mixed_sync_test", ((),)),
+    ("tests.node.lookup_test", ((),)),
+    ("tests.network.propagation_test", ((), ("--discover",))),
+    ("tests.network.propagation_mesh_test", ((), ("--discover",))),
 )
 
 STOCK_MODES = (
@@ -160,18 +161,20 @@ def long_commands():
     )
 
 
+def python_module(module, *args):
+    return [sys.executable, "-B", "-m", f"tools.{module}", *args]
+
+
 def socket_commands(rel_bin):
-    py = sys.executable
-    archive = [py, ROOT / "tools/archive_test.py", "--bin", rel_bin, "--sockets"]
-    cmds = [archive]
-    for script, variants in SOCKET_SUITES:
-        for extra in variants:
-            cmds.append([py, ROOT / "tools" / script, "--bin", rel_bin, *extra])
-    return tuple(cmds)
+    return tuple(
+        python_module(module, "--bin", rel_bin, *extra)
+        for module, variants in SOCKET_SUITES
+        for extra in variants
+    )
 
 
 def stock_commands(rel_bin, stock_bin):
-    base = [sys.executable, ROOT / "tools/interop.py", "--zakurad", stock_bin, "--bin", rel_bin]
+    base = python_module("interop.stock", "--zakurad", stock_bin, "--bin", rel_bin)
     return tuple([*base, *flags] for flags in STOCK_MODES)
 
 
@@ -194,12 +197,11 @@ def run_builds(jobs):
     print("\n=== Stack Frame Check (x86_64 Linux Debug) ===", flush=True)
     machine = platform.machine()
     if sys.platform == "linux" and machine in ("x86_64", "amd64"):
-        stack = ROOT / "tools/stack_check.py"
-        run_checked([sys.executable, stack, dbg_bin])
+        run_checked(python_module("lint.stack_check", dbg_bin))
         debug_tests = DEBUG_PREFIX / "tests"
         run_checked([ZIG, "test", "src/tests.zig", "-O", "Debug", jflag, "--test-no-exec",
                      f"-femit-bin={debug_tests}"])
-        run_checked([sys.executable, stack, "--tests", debug_tests])
+        run_checked(python_module("lint.stack_check", "--tests", debug_tests))
     else:
         print(f"SKIP stack_check.py ({sys.platform}/{machine} is not x86_64 Linux)", flush=True)
     return rel_bin, dbg_bin
@@ -218,9 +220,9 @@ def parse_args(argv=None):
                         help="add 2x ReleaseSafe 65536-case checks (proptest all, chaos, swarm, "
                              "propagate, simulate), Mainnet replay to height 1200 and journal cuts")
     parser.add_argument("--sockets", action="store_true",
-                        help="run private loopback tools/*_test.py suites (no public peers)")
+                        help="run private loopback suites in tools/tests (no public peers)")
     parser.add_argument("--stock", type=Path, metavar="PATH",
-                        help="with --sockets, run disposable tools/interop.py modes against "
+                        help="with --sockets, run disposable tools.interop.stock modes against "
                              "stock zakurad at PATH")
     parser.add_argument("--payments", type=Path, metavar="DIR",
                         help="with --stock, bridge two stock nodes using the saved private "
@@ -256,9 +258,9 @@ def main(argv=None):
     rel_bin, dbg_bin = run_builds(args.jobs)
     if not __debug__:
         raise RuntimeError("Run without -O so validation checks remain enabled")
-    run_checked([sys.executable, "-B", ROOT / "tools/count_prefix.py", "--through", "1200"])
+    run_checked(python_module("audit.count_prefix", "--through", "1200"))
     if not args.sockets:
-        run_checked([sys.executable, "-B", ROOT / "tools/mainnet_audit_test.py"])
+        run_checked(python_module("tests.node.mainnet_audit_test"))
     print("\n=== Deterministic Smoke Comparisons (ReleaseSafe x2 vs Debug) ===", flush=True)
     check_help(rel_bin, dbg_bin)
     for cli_args in smoke_commands():
@@ -271,12 +273,12 @@ def main(argv=None):
                     for cmd in long_commands()]
             for job in jobs:
                 job.result()
-        replay = [sys.executable, "-B", ROOT / "tools/early_history_test.py",
-                  "--bin", rel_bin, "--group", "128"]
+        replay = python_module("tests.node.early_history_test",
+                  "--bin", rel_bin, "--group", "128")
         if args.sockets:
             replay.append("--sockets")
         run_checked(replay)
-        cuts = [sys.executable, "-B", ROOT / "tools/recovery_test.py", "--bin", rel_bin]
+        cuts = python_module("tests.node.recovery_test", "--bin", rel_bin)
         if args.sockets:
             cuts.append("--sockets")
         run_checked(cuts)
@@ -288,15 +290,15 @@ def main(argv=None):
             print("\n=== Stock Zakura Disposable Interop Modes ===", flush=True)
             for cmd in stock_commands(rel_bin, args.stock):
                 run_checked(cmd)
-            run_checked([sys.executable, "-B", ROOT / "tools/stock_work_test.py",
-                         "--bin", rel_bin, "--zakurad", args.stock])
+            run_checked(python_module("interop.stock_work_test",
+                         "--bin", rel_bin, "--zakurad", args.stock))
             for flags in ((), ("--quic",)):
-                run_checked([sys.executable, "-B", ROOT / "tools/pq_test.py",
-                             "--bin", rel_bin, "--zakurad", args.stock, *flags])
+                run_checked(python_module("interop.pq_test",
+                             "--bin", rel_bin, "--zakurad", args.stock, *flags))
             if args.payments is not None:
-                run_checked([sys.executable, "-B", ROOT / "tools/stock_bridge_test.py",
+                run_checked(python_module("interop.stock_bridge_test",
                              "--bin", rel_bin, "--zakurad", args.stock,
-                             "--payments", args.payments, "--count", "16"])
+                             "--payments", args.payments, "--count", "16"))
     print(f"\nALL CHECKS PASSED ({time.monotonic() - started:.1f}s)", flush=True)
 
 

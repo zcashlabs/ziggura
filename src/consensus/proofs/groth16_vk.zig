@@ -3,12 +3,12 @@
 //! Provenance and licensing of embedded Zcash public verifying keys (no proving parameters):
 //! - `src/params/groth16-sapling-spend.bin` (1,636 bytes, ic_len=8) and
 //!   `src/params/groth16-sapling-output.bin` (1,444 bytes, ic_len=6):
-//!   Extracted via `tools/groth16_keys.py` from `zakura-sapling-crypto`
+//!   Extracted via `tools/fixtures/groth16_keys.py` from `zakura-sapling-crypto`
 //!   (`../common/crates/sapling-crypto/src/circuit/bundled/{spend,output}.vk`,
 //!   dual-licensed MIT OR Apache-2.0, Copyright The Zakura Contributors; upstream Zcash
 //!   Sapling parameters by Electric Coin Company and Zcash contributors, MIT OR Apache-2.0).
 //! - `src/params/groth16-sprout.bin` (1,828 bytes, ic_len=10):
-//!   Extracted via `tools/groth16_keys.py` from `zakura-consensus`
+//!   Extracted via `tools/fixtures/groth16_keys.py` from `zakura-consensus`
 //!   (`../zakura/crates/zakura-consensus/src/primitives/groth16/sprout-groth16.vk`,
 //!   dual-licensed MIT OR Apache-2.0, Copyright The Zakura Contributors / Zcash Foundation;
 //!   upstream Zcash Sprout Groth16 ceremony parameters, MIT OR Apache-2.0).
