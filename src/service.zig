@@ -15,9 +15,10 @@ const admission = @import("admission.zig");
 const tx_lookup = @import("tx_lookup_service.zig");
 const Archive = @import("tx_archive.zig").Archive;
 const regtest = @import("regtest.zig");
+const propagation = @import("bp_block.zig");
 
 pub const Error = node.Error || tx_lookup.Error || regtest.Error || admission.Error ||
-    typed_admission.Error || bridge.Error || error{
+    typed_admission.Error || bridge.Error || propagation.Error || error{
     AlreadyConfirmed,
     QueryIndexUnavailable,
     GenerateLimit,
@@ -47,6 +48,7 @@ pub fn Service(comptime Host: type) type {
         event_count: u32,
         changes: u64,
         replay_failures: u64,
+        publisher: ?*propagation.Publisher,
 
         pub fn init(self: *Self, host: *Host, memory: *Memory, seed: u64) Error!void {
             try self.init_with_history(host, memory, seed, null);
@@ -67,6 +69,7 @@ pub fn Service(comptime Host: type) type {
             self.salt = seed;
             self.changes = 0;
             self.replay_failures = 0;
+            self.publisher = null;
             memory.replay.reset();
             self.event_count = 0;
             self.pending = admission.Pending.init(
@@ -247,6 +250,9 @@ pub fn Service(comptime Host: type) type {
                 .tag = self.salt,
                 .nonce = self.salt ^ 0xb727aab5d9a1df90,
             };
+            if (self.publisher) |publisher| {
+                return publisher.candidate(&h.head, params, &self.pending.pool, &mem.assembly);
+            }
             const template = if (h.head.modern) &regtest.modern_template else &regtest.template;
             const bytes = try template(
                 &h.head,
