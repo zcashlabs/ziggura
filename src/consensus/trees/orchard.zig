@@ -533,7 +533,158 @@ pub const Tree = struct {
         assert(tree.is_valid());
         return tree;
     }
+
+    /// Merges a precomputed aligned-subtree summary covering `[self.count, self.count + leaves)`.
+    pub fn append_summary(self: *Tree, summary: *const Summary) Error!?[32]u8 {
+        assert(self.is_valid());
+        assert(summary.leaves < subtree_leaves);
+        if (summary.leaves == 0) return null;
+        if (summary.leaves > max_leaves - self.count) return error.TreeFull;
+        const before = self.count;
+        var completed: ?pallas.Fp = null;
+        for (0..summary.len) |i| {
+            const sub = self.append_subtree_fp(summary.levels[i], summary.nodes[i]);
+            if (sub) |r| {
+                assert(completed == null);
+                completed = r;
+            }
+        }
+        assert(self.count == before + summary.leaves);
+        assert(self.is_valid());
+        if (completed) |subtree_root| {
+            const out = subtree_root.to_bytes();
+            assert((out[31] & 0x80) == 0);
+            return out;
+        }
+        return null;
+    }
+
+    fn append_subtree_fp(self: *Tree, start_level: u8, node: pallas.Fp) ?pallas.Fp {
+        assert(start_level < subtree_depth);
+        const span: u64 = @as(u64, 1) << @intCast(start_level);
+        assert((self.count & (span - 1)) == 0);
+        assert(self.count <= max_leaves - span);
+        var carry = node;
+        var level: u8 = start_level;
+        var completed: ?pallas.Fp = null;
+        while (level < depth and ((self.count >> @intCast(level)) & 1) == 1) : (level += 1) {
+            carry = sinsemilla.merkle_crh(level, self.peaks[level], carry);
+            self.peaks[level] = pallas.Fp.zero;
+            if (level == subtree_depth - 1) completed = carry;
+        }
+        assert(level <= depth);
+        self.peaks[level] = carry;
+        self.count += span;
+        return completed;
+    }
 };
+
+pub const max_summary_nodes: u32 = 32;
+
+/// Precomputed maximal aligned power-of-2 subtrees for one block's leaves.
+pub const Summary = struct {
+    nodes: [max_summary_nodes]pallas.Fp = undefined,
+    levels: [max_summary_nodes]u8 = undefined,
+    len: u8 = 0,
+    leaves: u32 = 0,
+};
+
+/// Streaming aligned-subtree reducer using batched Sinsemilla x-coordinate inversions.
+pub const Builder = struct {
+    cur: u64,
+    summary: Summary = .{},
+    chunk: [64]pallas.Fp = undefined,
+    chunk_len: u8 = 0,
+
+    pub fn init(start_count: u64) Builder {
+        assert(start_count <= max_leaves);
+        return .{ .cur = start_count };
+    }
+
+    pub fn push(self: *Builder, commitment: [32]u8) Error!void {
+        if (self.cur >= max_leaves) return error.TreeFull;
+        assert(self.summary.leaves < subtree_leaves - 1);
+        const leaf = pallas.Fp.from_bytes(commitment) catch return error.NonCanonicalCommitment;
+        if (self.chunk_len == 0 and (self.cur & 63) != 0) {
+            self.push_node(self.cur, 0, leaf);
+            self.cur += 1;
+            self.summary.leaves += 1;
+            return;
+        }
+        self.chunk[self.chunk_len] = leaf;
+        self.chunk_len += 1;
+        self.cur += 1;
+        self.summary.leaves += 1;
+        if (self.chunk_len == 64) {
+            const node = reduce_aligned_chunk(&self.chunk, 6);
+            self.push_node(self.cur - 64, 6, node);
+            self.chunk_len = 0;
+        }
+    }
+
+    pub fn finish(self: *Builder) Summary {
+        assert(self.chunk_len < 64);
+        var off: u8 = 0;
+        var pos = self.cur - self.chunk_len;
+        while (off < self.chunk_len) {
+            const rem = self.chunk_len - off;
+            const lvl = aligned_chunk_level(off, rem);
+            const span: u8 = @as(u8, 1) << @intCast(lvl);
+            const node = reduce_aligned_chunk(self.chunk[off .. off + span], lvl);
+            self.push_node(pos, lvl, node);
+            off += span;
+            pos += span;
+        }
+        assert(pos == self.cur);
+        self.chunk_len = 0;
+        return self.summary;
+    }
+
+    fn push_node(self: *Builder, start_pos: u64, start_lvl: u8, start_node: pallas.Fp) void {
+        assert(start_lvl < subtree_depth);
+        var pos = start_pos;
+        var lvl = start_lvl;
+        var node = start_node;
+        while (self.summary.len > 0 and
+            self.summary.levels[self.summary.len - 1] == lvl and
+            ((pos >> @intCast(lvl)) & 1) == 1)
+        {
+            const left = self.summary.nodes[self.summary.len - 1];
+            self.summary.len -= 1;
+            node = sinsemilla.merkle_crh(lvl, left, node);
+            pos -= @as(u64, 1) << @intCast(lvl);
+            lvl += 1;
+            assert(lvl < subtree_depth);
+        }
+        assert(self.summary.len < max_summary_nodes);
+        self.summary.nodes[self.summary.len] = node;
+        self.summary.levels[self.summary.len] = lvl;
+        self.summary.len += 1;
+    }
+};
+
+fn aligned_chunk_level(off: u8, rem: u8) u8 {
+    assert(rem > 0 and rem <= 64);
+    const max_align: u8 = if (off == 0) 6 else @intCast(@ctz(off));
+    const max_fit: u8 = 7 - @as(u8, @intCast(@clz(rem)));
+    const lvl = @min(max_align, max_fit);
+    assert((@as(u8, 1) << @intCast(lvl)) <= rem);
+    return lvl;
+}
+
+fn reduce_aligned_chunk(buf: []pallas.Fp, target_level: u8) pallas.Fp {
+    const count: usize = @as(usize, 1) << @intCast(target_level);
+    assert(buf.len == count and target_level <= 6);
+    var cur = count;
+    var lvl: u8 = 0;
+    while (lvl < target_level) : (lvl += 1) {
+        const next = cur / 2;
+        sinsemilla.merkle_crh_batch(lvl, buf[0..cur], buf[0..next]);
+        cur = next;
+    }
+    assert(cur == 1);
+    return buf[0];
+}
 
 comptime {
     assert(depth == 32);
@@ -1171,4 +1322,66 @@ test "Orchard append_tracking: seeded sweep and fixtures/nu7.zref Orchard/Ironwo
         &i_upper.upper_ommers,
         i_sample[28..32],
     );
+}
+
+test "Orchard Builder and append_summary match append_tracking across alignments and 65536" {
+    const testing = std.testing;
+    var rng = std.Random.DefaultPrng.init(0x0c4a_12d9_5512_cafe);
+    var leaves: [200][32]u8 = undefined;
+    for (&leaves, 0..) |*leaf, i| {
+        rng.random().bytes(leaf);
+        leaf[31] &= 0x0f;
+        leaf[0] ^= @truncate(i);
+    }
+
+    // 1. Multi-batch sequence from empty tree through odd/even/64-aligned sizes.
+    var seq = Tree.init();
+    var bat = Tree.init();
+    const sizes = [_]usize{ 0, 1, 1, 2, 3, 63, 64, 65, 130, 17, 199 };
+    var idx_pos: usize = 0;
+    for (sizes) |n| {
+        var b = Builder.init(bat.size());
+        var exp_comp: ?[32]u8 = null;
+        for (0..n) |j| {
+            const cm = leaves[(idx_pos + j) % leaves.len];
+            if (try seq.append_tracking(cm)) |r| exp_comp = r;
+            try b.push(cm);
+        }
+        const sum = b.finish();
+        const got_comp = try bat.append_summary(&sum);
+        try testing.expectEqual(exp_comp, got_comp);
+        try testing.expect(std.meta.eql(seq, bat));
+        try testing.expectEqualSlices(u8, &seq.root(), &bat.root());
+        idx_pos += n;
+    }
+
+    // 2. Subtree completion boundary (65,536) from odd, even, middle, and exact end offsets.
+    for ([_]u64{ 65_500, 65_534, 65_535 }) |start_at| {
+        for ([_]usize{ 1, 2, 3, 40, 100 }) |count| {
+            var s_tree = Tree.init();
+            s_tree.count = start_at;
+            for (0..depth) |d| {
+                if (((start_at >> @intCast(d)) & 1) == 1) {
+                    s_tree.peaks[d] = try pallas.Fp.from_bytes(leaves[d + 2]);
+                }
+            }
+            var b_tree = s_tree;
+            var b = Builder.init(b_tree.size());
+            var exp_comp: ?[32]u8 = null;
+            for (0..count) |j| {
+                const cm = leaves[(j + 35) % leaves.len];
+                if (try s_tree.append_tracking(cm)) |r| exp_comp = r;
+                try b.push(cm);
+            }
+            const sum = b.finish();
+            const got_comp = try b_tree.append_summary(&sum);
+            try testing.expectEqual(exp_comp, got_comp);
+            try testing.expect(std.meta.eql(s_tree, b_tree));
+            try testing.expectEqualSlices(u8, &s_tree.root(), &b_tree.root());
+        }
+    }
+
+    // 3. Non-canonical commitment fails closed.
+    var bad_builder = Builder.init(0);
+    try testing.expectError(error.NonCanonicalCommitment, bad_builder.push([_]u8{0xff} ** 32));
 }

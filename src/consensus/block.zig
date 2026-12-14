@@ -156,6 +156,7 @@ fn accumulate_report(report: *Report, t: *const block_tx.BlockTx) void {
     report.pq_outputs += pq_outs;
     report.v7_tx += @intFromBool(t.is_v7());
     report.sapling_tx += @intFromBool(t.has_sapling());
+    report.sapling_outputs += t.standard_tx().sapling.output_count;
     report.orchard_tx += @intFromBool(t.has_orchard());
     report.ironwood_tx += @intFromBool(t.has_ironwood());
 }
@@ -167,6 +168,7 @@ pub const Report = struct {
     pq_outputs: u32 = 0,
     v7_tx: u32 = 0,
     sapling_tx: u32 = 0,
+    sapling_outputs: u32 = 0,
     orchard_tx: u32 = 0,
     ironwood_tx: u32 = 0,
     sigops: sigops.Budget = .{},

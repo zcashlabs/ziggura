@@ -160,6 +160,42 @@ pub const Trees = struct {
         try self.actions(index, height, .ironwood, &t.ironwood);
     }
 
+    /// Checks anchors and marks nullifiers without hashing note commitments.
+    /// Caller must supply a verified precomputed block tree state before finish().
+    pub fn check_and_mark(index: *idx.Index, height: u32, t: *const tx.Tx) Error!void {
+        const bundle = &t.sapling;
+        const modern = t.version >= 5;
+        const stride: u32 = if (modern) 96 else 384;
+        assert(bundle.spends.len == stride * bundle.spend_count);
+        if (modern and bundle.spend_count > 0) {
+            try require(index, .sapling, bundle.anchor[0..32].*);
+        }
+        for (0..bundle.spend_count) |n| {
+            const spend = bundle.spends[n * stride ..];
+            if (!modern) try require(index, .sapling, spend[32..64].*);
+            const nf = if (modern) spend[32..64] else spend[64..96];
+            try index.mark(idx.nullifier(.sapling, nf.*), height);
+        }
+        try check_actions(index, height, .orchard, &t.orchard);
+        try check_actions(index, height, .ironwood, &t.ironwood);
+    }
+
+    fn check_actions(
+        index: *idx.Index,
+        height: u32,
+        pool: idx.Pool,
+        bundle: *const tx.Actions,
+    ) Error!void {
+        if (bundle.count == 0) return;
+        assert(pool != .sapling);
+        assert(bundle.items.len == bundle.count * 820);
+        try require(index, pool, bundle.anchor[0..32].*);
+        for (0..bundle.count) |n| {
+            const action = bundle.items[n * 820 ..];
+            try index.mark(idx.nullifier(pool, action[32..64].*), height);
+        }
+    }
+
     fn actions(
         self: *Trees,
         index: *idx.Index,
