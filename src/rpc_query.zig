@@ -42,6 +42,7 @@ const difficulty = @import("difficulty.zig");
 const catalog = @import("catalog.zig");
 const idx = @import("index.zig");
 const pools = @import("pools.zig");
+const ReserveState = @import("funding.zig").ReserveState;
 const peer = @import("peer.zig");
 const sapling = @import("sapling_tree.zig");
 const sprout = @import("sprout.zig");
@@ -181,8 +182,9 @@ const HostView = struct {
     chain: *const headers.Chain,
     notes: *const pools.Trees,
     sprout_tree: *const sprout.Tree,
-    balances: [6]i64,
-    fdldf_balance: ?i64,
+    balances: pools.Balances,
+    fdldf: i64,
+    reserve: ?ReserveState,
     index: *const idx.Index,
     size_on_disk: u64,
 
@@ -352,9 +354,6 @@ fn extract_view(host: anytype) Error!HostView {
         host.log.committed_tail()
     else
         host.catalog.used;
-    const bal_len = @typeInfo(@TypeOf(host.head.balances)).array.len;
-    comptime assert(bal_len >= 6);
-    const fdldf: ?i64 = if (bal_len >= 7) host.head.balances[6] else null;
     const view: HostView = .{
         .network = host.network,
         .modern = modern,
@@ -362,8 +361,9 @@ fn extract_view(host: anytype) Error!HostView {
         .chain = &host.head.chain,
         .notes = &host.head.notes,
         .sprout_tree = &host.head.sprout_tree,
-        .balances = host.head.balances[0..6].*,
-        .fdldf_balance = fdldf,
+        .balances = host.head.balances,
+        .fdldf = host.head.fdldf,
+        .reserve = host.head.reserve,
         .index = &host.index,
         .size_on_disk = size_on_disk,
     };
@@ -552,13 +552,14 @@ fn handle_getblockchaininfo(work: *Workspace, view: *const HostView) Error!rpc.R
     const active = v7_profile.active_epoch(view.network, view.modern, tip_height);
     const next_epoch = try v7_profile.next_epoch(view.network, view.modern, tip_height);
     const diff = try bits_to_difficulty(view.network, view.chain.samples[0].bits);
-    const supply = try populate_value_pools(work, &view.balances, view.fdldf_balance, active);
+    const supply = try populate_value_pools(work, &view.balances, view.fdldf);
+    const reserve = try nsm_balance(view.reserve, next_epoch);
     const upgrades = populate_upgrades(work, view.network, view.modern, tip_height);
     const work_u64: u64 = @intCast(@min(view.chain.work, std.math.maxInt(u64)));
     // Only regtest is self-contained without an external wall clock or peer view.
     const progress: f64 = if (view.network == .regtest) 1.0 else 0.0;
     assert(upgrades.len <= max_upgrades);
-    assert(supply.pools.len >= 5);
+    assert(supply.pools.len == max_value_pools);
     return .{
         .blockchain_info = .{
             .chain = chain_name(view.network),
@@ -576,9 +577,10 @@ fn handle_getblockchaininfo(work: *Workspace, view: *const HostView) Error!rpc.R
             .chain_supply = .{
                 .id = "",
                 .chain_value_zat = supply.total,
-                .monitored = true,
+                .monitored = supply.total != 0,
             },
             .value_pools = supply.pools,
+            .nsm = reserve,
             .upgrades = upgrades,
             .consensus = .{
                 .chain_tip = active.branch(),
@@ -593,54 +595,38 @@ const PoolSummary = struct {
     pools: []const rpc.ValuePool,
 };
 
+// Stock RPC keeps all seven positions at every height. The ledger stores
+// Ironwood before Lockbox, and the second lockbox separately from both.
 fn populate_value_pools(
     work: *Workspace,
-    balances: *const [6]i64,
-    fdldf_balance: ?i64,
-    active: rules.Epoch,
+    balances: *const pools.Balances,
+    fdldf: i64,
 ) Error!PoolSummary {
-    var total: i128 = 0;
-    for (balances.*) |val| {
-        if (val < 0 or val > c.max_money) return error.SupplyOverflow;
-        total += val;
-    }
-    if (fdldf_balance) |val| {
-        if (val < 0 or val > c.max_money) return error.SupplyOverflow;
-        total += val;
-    }
-    if (total < 0 or total > c.max_money) return error.SupplyOverflow;
-
-    work.value_pools[0] = .{
-        .id = "transparent",
-        .chain_value_zat = balances[0],
-        .monitored = true,
+    const names = [max_value_pools][]const u8{
+        "transparent", "sprout", "sapling", "orchard", "lockbox", "ironwood", "fdldf",
     };
-    work.value_pools[1] = .{ .id = "sprout", .chain_value_zat = balances[1], .monitored = true };
-    work.value_pools[2] = .{ .id = "sapling", .chain_value_zat = balances[2], .monitored = true };
-    work.value_pools[3] = .{ .id = "orchard", .chain_value_zat = balances[3], .monitored = true };
-    work.value_pools[4] = .{ .id = "lockbox", .chain_value_zat = balances[5], .monitored = true };
-    var count: u32 = 5;
-    if (active.at_least(.nu6_3) or balances[4] > 0) {
-        work.value_pools[count] = .{
-            .id = "ironwood",
-            .chain_value_zat = balances[4],
-            .monitored = true,
-        };
-        count += 1;
+    const amounts = balances[0..4].* ++ [3]i64{ balances[5], balances[4], fdldf };
+    var total: i64 = 0;
+    for (names, amounts, &work.value_pools) |name, amount, *entry| {
+        if (amount < 0 or amount > c.max_money - total) return error.SupplyOverflow;
+        total += amount;
+        entry.* = .{ .id = name, .chain_value_zat = amount, .monitored = amount != 0 };
+        assert(total >= amount);
     }
-    if (fdldf_balance) |val| {
-        if (active.at_least(.nu8) or val > 0) {
-            work.value_pools[count] = .{
-                .id = "fdldf",
-                .chain_value_zat = val,
-                .monitored = true,
-            };
-            count += 1;
-        }
-    }
-    assert(count >= 5);
-    assert(count <= max_value_pools);
-    return .{ .total = @intCast(total), .pools = work.value_pools[0..count] };
+    assert(total <= c.max_money);
+    return .{ .total = total, .pools = &work.value_pools };
+}
+
+// The reserve starts at the parent of NU7. It is an accounting counter and
+// must never contribute to the sum of the spendable and locked pools.
+fn nsm_balance(reserve: ?ReserveState, next: rules.Epoch) Error!rpc.ValuePool {
+    const monitored = next.at_least(.nu7);
+    if (monitored != (reserve != null)) return error.InvalidProfile;
+    const value = if (reserve) |state| state.balance else 0;
+    if (value > c.max_money) return error.SupplyOverflow;
+    assert(monitored or value == 0);
+    assert(value <= std.math.maxInt(i64));
+    return .{ .id = "nsm", .chain_value_zat = @intCast(value), .monitored = monitored };
 }
 
 fn populate_upgrades(
@@ -992,7 +978,10 @@ test "read-only RPC suite on live Regtest node.Trial with known and mined blocks
     try testing.expectEqual(@as(f64, 1.0), bi.verification_progress);
     try testing.expectEqual(host.log.committed_tail(), bi.size_on_disk);
     try testing.expectEqual(@as(u32, 4), bi.estimated_height);
-    try testing.expectEqual(@as(usize, 5), bi.value_pools.len);
+    try testing.expectEqual(@as(usize, 7), bi.value_pools.len);
+    try testing.expect(!bi.nsm.?.monitored);
+    try testing.expectEqual(@as(i64, 0), bi.nsm.?.chain_value_zat);
+    for (bi.value_pools[1..]) |pool| try testing.expect(!pool.monitored);
     try testing.expectEqual(host.head.balances[0], bi.value_pools[0].chain_value_zat);
     try testing.expectEqual(host.head.balances[0], bi.chain_supply.?.chain_value_zat);
     try testing.expectEqual(rules.Epoch.canopy.branch(), bi.consensus.chain_tip);
@@ -1231,7 +1220,7 @@ test "negative errors, stale index, rollback, stopped node, and RpcError mapping
     const bad_balances = [6]i64{ c.max_money, 1, 0, 0, 0, 0 };
     try testing.expectError(
         error.SupplyOverflow,
-        populate_value_pools(&work, &bad_balances, null, .canopy),
+        populate_value_pools(&work, &bad_balances, 0),
     );
 
     // Poisoned / stopped node fails closed with NodeStopped.
@@ -1482,7 +1471,9 @@ const MockModernHead = struct {
     chain: headers.Chain,
     notes: pools.Trees,
     sprout_tree: sprout.Tree,
-    balances: [7]i64 = @splat(0),
+    balances: pools.Balances = @splat(0),
+    fdldf: i64 = 0,
+    reserve: ?ReserveState = .{ .balance = 41 },
     modern: bool = true,
 };
 
@@ -1518,7 +1509,8 @@ fn test_init_modern_host(
             .chain = chain,
             .notes = pools.Trees.init(),
             .sprout_tree = sprout.Tree.init(),
-            .balances = .{ 1_000, 0, 0, 0, 500, 100, 50 },
+            .balances = .{ 1_000, 0, 0, 0, 500, 100 },
+            .fdldf = 50,
             .modern = true,
         },
         .index = index,
@@ -1789,6 +1781,10 @@ test "modern regtest NU8 v7 blocks decode coinbase, legacy, PQ, and shielded TXs
     try testing.expectEqual(rpc.UpgradeStatus.active, bi25.upgrades[11].status);
     try testing.expectEqual(@as(usize, 7), bi25.value_pools.len);
     try testing.expectEqualStrings("fdldf", bi25.value_pools[6].id);
+    try testing.expectEqual(@as(i64, 50), bi25.value_pools[6].chain_value_zat);
+    try testing.expectEqual(@as(i64, 1_650), bi25.chain_supply.?.chain_value_zat);
+    try testing.expectEqual(@as(i64, 41), bi25.nsm.?.chain_value_zat);
+    try testing.expect(bi25.nsm.?.monitored);
     _ = try expect_reply_encodes_valid_json(bi25_rep, json_buf);
 
     // Height 25 getblock verbosity 0, 1, 2 (streams all 4 v7 txs cleanly!).
@@ -1951,4 +1947,33 @@ test "contiguous 26-block modern regtest chain from .lab/modern/1..26.bin (when 
         try testing.expect(ts.tree_state.ironwood != null);
         _ = try expect_reply_encodes_valid_json(ts, json_buf);
     }
+}
+
+test "RPC separates the reserve from all seven value pools at zero and the supply cap" {
+    var work: Workspace = undefined;
+    work.init();
+    const amounts = pools.Balances{ 1, 2, 0, 4, 5, 6 };
+    const reported = try populate_value_pools(&work, &amounts, 7);
+    try testing.expectEqual(@as(i64, 25), reported.total);
+    const order = [7]i64{ 1, 2, 0, 4, 6, 5, 7 };
+    for (reported.pools, order) |pool, amount| {
+        try testing.expectEqual(amount, pool.chain_value_zat);
+        try testing.expectEqual(amount != 0, pool.monitored);
+    }
+    const empty = pools.Balances{ 0, 0, 0, 0, 0, 0 };
+    const full = try populate_value_pools(&work, &empty, c.max_money);
+    try testing.expectEqual(c.max_money, full.total);
+    try testing.expectError(error.SupplyOverflow, populate_value_pools(&work, &empty, -1));
+    try testing.expectError(
+        error.SupplyOverflow,
+        populate_value_pools(&work, &amounts, c.max_money),
+    );
+    const zero = ReserveState{ .balance = 0 };
+    try testing.expect(!(try nsm_balance(null, .nu6_3)).monitored);
+    try testing.expect((try nsm_balance(zero, .nu7)).monitored);
+    try testing.expect((try nsm_balance(zero, .nu8)).monitored);
+    try testing.expectError(error.InvalidProfile, nsm_balance(null, .nu7));
+    try testing.expectError(error.InvalidProfile, nsm_balance(zero, .nu6_3));
+    const large = ReserveState{ .balance = std.math.maxInt(u64) };
+    try testing.expectError(error.SupplyOverflow, nsm_balance(large, .nu8));
 }

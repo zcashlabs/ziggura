@@ -218,6 +218,7 @@ pub const BlockchainInfo = struct {
     estimated_height: u32,
     chain_supply: ?ValuePool = null,
     value_pools: []const ValuePool = &.{},
+    nsm: ?ValuePool = null,
     upgrades: []const UpgradeInfo = &.{},
     consensus: ConsensusBranches,
 };
@@ -863,6 +864,12 @@ fn write_blockchain_info_tail(w: *json.Writer, info: *const BlockchainInfo) Erro
         try write_value_pool(w, pool);
     }
     try w.put_byte(']');
+    if (info.nsm) |nsm| {
+        try w.put_key("nsmValueBalance", false);
+        try write_value_pool(w, &nsm);
+        try w.put_key("nsmValueBalanceZat", false);
+        try w.put_int(i64, nsm.chain_value_zat);
+    }
     try w.put_key("upgrades", false);
     try w.put_byte('{');
     for (info.upgrades, 0..) |*up, i| {
