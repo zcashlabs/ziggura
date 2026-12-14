@@ -226,15 +226,9 @@ fn PrimeField(comptime cfg: FieldConfig) type {
             return lt_modulus(self.limbs);
         }
 
-        fn lt_modulus(limbs: [4]u64) bool {
-            var i: u32 = 4;
-            while (i > 0) {
-                i -= 1;
-                if (limbs[i] < modulus_limbs[i]) return true;
-                if (limbs[i] > modulus_limbs[i]) return false;
-            }
-            return false;
-        }
+        const math = @import("../montgomery.zig").Field(modulus_limbs, mont_inv);
+        const lt_modulus = math.canonical;
+        const mont_mul_limbs = math.mul;
 
         fn sub_limbs_checked(a: [4]u64, b: [4]u64) [4]u64 {
             assert(u256_from_limbs(a) >= u256_from_limbs(b));
@@ -251,28 +245,6 @@ fn PrimeField(comptime cfg: FieldConfig) type {
             return out;
         }
 
-        fn add_limbs_raw(a: [4]u64, b: [4]u64) struct { limbs: [4]u64, carry: u64 } {
-            var out: [4]u64 = undefined;
-            var carry: u64 = 0;
-            var i: u32 = 0;
-            while (i < 4) : (i += 1) {
-                const sum: u128 = @as(u128, a[i]) + @as(u128, b[i]) + @as(u128, carry);
-                out[i] = @truncate(sum);
-                carry = @truncate(sum >> 64);
-            }
-            assert(carry <= 1);
-            return .{ .limbs = out, .carry = carry };
-        }
-
-        fn reduce_once(limbs: [4]u64) [4]u64 {
-            if (lt_modulus(limbs)) {
-                return limbs;
-            }
-            const reduced = sub_limbs_checked(limbs, modulus_limbs);
-            assert(lt_modulus(reduced));
-            return reduced;
-        }
-
         fn reduce_u256_limbs(raw: [4]u64) [4]u64 {
             // Since modulus > 2^254, any 256-bit integer satisfies raw < 4 * modulus.
             var cur = raw;
@@ -283,47 +255,6 @@ fn PrimeField(comptime cfg: FieldConfig) type {
             }
             assert(lt_modulus(cur));
             return cur;
-        }
-
-        fn mont_mul_limbs(a: [4]u64, b: [4]u64) [4]u64 {
-            assert(lt_modulus(a));
-            assert(lt_modulus(b));
-
-            var t = [4]u64{ 0, 0, 0, 0 };
-            var i: u32 = 0;
-            while (i < 4) : (i += 1) {
-                var carry: u64 = 0;
-                var j: u32 = 0;
-                while (j < 4) : (j += 1) {
-                    const prod: u128 = @as(u128, t[j]) +
-                        (@as(u128, a[i]) * @as(u128, b[j])) +
-                        @as(u128, carry);
-                    t[j] = @truncate(prod);
-                    carry = @truncate(prod >> 64);
-                }
-                const t4: u64 = carry;
-
-                const k: u64 = t[0] *% mont_inv;
-                const p0: u128 = @as(u128, t[0]) + (@as(u128, k) * @as(u128, modulus_limbs[0]));
-                assert(@as(u64, @truncate(p0)) == 0);
-                var r_carry: u64 = @truncate(p0 >> 64);
-
-                var rj: u32 = 1;
-                while (rj < 4) : (rj += 1) {
-                    const pj: u128 = @as(u128, t[rj]) +
-                        (@as(u128, k) * @as(u128, modulus_limbs[rj])) +
-                        @as(u128, r_carry);
-                    t[rj - 1] = @truncate(pj);
-                    r_carry = @truncate(pj >> 64);
-                }
-                const top = @addWithOverflow(t4, r_carry);
-                assert(top[1] == 0);
-                t[3] = top[0];
-            }
-
-            const result = reduce_once(t);
-            assert(lt_modulus(result));
-            return result;
         }
 
         pub fn from_u64(value: u64) Self {
@@ -413,33 +344,13 @@ fn PrimeField(comptime cfg: FieldConfig) type {
         pub fn add(self: Self, other: Self) Self {
             assert(self.is_canonical());
             assert(other.is_canonical());
-            const sum = add_limbs_raw(self.limbs, other.limbs);
-            assert(sum.carry == 0);
-            const res = Self{ .limbs = reduce_once(sum.limbs) };
-            assert(res.is_canonical());
-            return res;
+            return .{ .limbs = math.add(self.limbs, other.limbs) };
         }
 
         pub fn sub(self: Self, other: Self) Self {
             assert(self.is_canonical());
             assert(other.is_canonical());
-            var diff: [4]u64 = undefined;
-            var borrow: u64 = 0;
-            var i: u32 = 0;
-            while (i < 4) : (i += 1) {
-                const sub1 = @subWithOverflow(self.limbs[i], other.limbs[i]);
-                const sub2 = @subWithOverflow(sub1[0], borrow);
-                diff[i] = sub2[0];
-                borrow = @as(u64, sub1[1]) + @as(u64, sub2[1]);
-            }
-            if (borrow != 0) {
-                const fixed = add_limbs_raw(diff, modulus_limbs);
-                assert(fixed.carry == 1);
-                diff = fixed.limbs;
-            }
-            const res = Self{ .limbs = diff };
-            assert(res.is_canonical());
-            return res;
+            return .{ .limbs = math.sub(self.limbs, other.limbs) };
         }
 
         pub fn neg(self: Self) Self {
@@ -461,6 +372,7 @@ fn PrimeField(comptime cfg: FieldConfig) type {
         }
 
         pub fn mul(self: Self, other: Self) Self {
+            @setEvalBranchQuota(20_000);
             assert(self.is_canonical());
             assert(other.is_canonical());
             const res = Self{ .limbs = mont_mul_limbs(self.limbs, other.limbs) };
@@ -540,7 +452,15 @@ fn PrimeField(comptime cfg: FieldConfig) type {
             return r;
         }
 
-        /// Tonelli-Shanks square root with explicitly bounded loops.
+        fn correct(r: Self, b: Self) ?Self {
+            comptime assert(two_adicity == 32);
+            assert(!r.is_zero() and !b.is_zero());
+            if (@inComptime()) return tonelli_shanks_loop(r, b);
+            const table = @import("roots.zig").Corrections(Self, root_of_unity);
+            return table.apply(r, b);
+        }
+
+        /// Square root after the odd-part exponentiation.
         pub fn sqrt(self: Self) ?Self {
             assert(self.is_canonical());
             if (self.is_zero()) {
@@ -549,7 +469,7 @@ fn PrimeField(comptime cfg: FieldConfig) type {
             const w = self.pow(t_minus_1_over_2_limbs);
             const r_init = self.mul(w);
             const b_init = r_init.mul(w);
-            const root = tonelli_shanks_loop(r_init, b_init) orelse return null;
+            const root = correct(r_init, b_init) orelse return null;
             assert(root.square().eql(self));
             return root;
         }
@@ -564,13 +484,13 @@ fn PrimeField(comptime cfg: FieldConfig) type {
             const w = self.pow(t_minus_1_over_2_limbs);
             const r_init = self.mul(w);
             const b_init = r_init.mul(w);
-            if (tonelli_shanks_loop(r_init, b_init)) |root| {
+            if (correct(r_init, b_init)) |root| {
                 assert(root.square().eql(self));
                 return .{ .root = root, .is_square = true };
             }
             const r_ns = r_init.mul(gen_pow_t_plus_1_over_2);
             const b_ns = b_init.mul(root_of_unity);
-            const root_ns = tonelli_shanks_loop(r_ns, b_ns).?;
+            const root_ns = correct(r_ns, b_ns).?;
             assert(root_ns.square().eql(self.mul(generator_elem)));
             return .{ .root = root_ns, .is_square = false };
         }
@@ -961,6 +881,13 @@ pub const Point = struct {
     /// Jacobian doubling (EFD dbl-2009-l for a = 0).
     pub fn double(self: Point) Point {
         assert(self.is_valid());
+        const result = self.double_on_curve();
+        assert(result.is_valid());
+        return result;
+    }
+
+    fn double_on_curve(self: Point) Point {
+        assert(self.z.is_canonical());
         if (self.z.is_zero() or self.y.is_zero()) {
             return identity;
         }
@@ -977,7 +904,7 @@ pub const Point = struct {
         const z3 = self.y.mul(self.z).double();
 
         const res = Point{ .x = x3, .y = y3, .z = z3 };
-        assert(res.is_valid());
+        assert(!res.z.is_zero());
         return res;
     }
 
@@ -985,6 +912,13 @@ pub const Point = struct {
     pub fn add(self: Point, other: Point) Point {
         assert(self.is_valid());
         assert(other.is_valid());
+        const result = self.add_on_curve(other);
+        assert(result.is_valid());
+        return result;
+    }
+
+    fn add_on_curve(self: Point, other: Point) Point {
+        assert(self.z.is_canonical());
         if (self.z.is_zero()) return other;
         if (other.z.is_zero()) return self;
 
@@ -996,7 +930,7 @@ pub const Point = struct {
         const y2_scaled = other.y.mul(self.z).mul(z1z1);
 
         if (x1_scaled.eql(x2_scaled)) {
-            if (y1_scaled.eql(y2_scaled)) return self.double();
+            if (y1_scaled.eql(y2_scaled)) return self.double_on_curve();
             return identity;
         }
 
@@ -1010,7 +944,7 @@ pub const Point = struct {
         const z3 = self.z.add(other.z).square().sub(z1z1).sub(z2z2).mul(h);
 
         const res = Point{ .x = x3, .y = y3, .z = z3 };
-        assert(res.is_valid());
+        assert(!res.z.is_zero());
         return res;
     }
 
@@ -1074,33 +1008,60 @@ pub const Point = struct {
         return acc;
     }
 
-    /// Bounded 255-bit simultaneous double scalar multiplication [s0]p0 + [s1]p1.
+    const glv = @import("glv.zig");
+    const Table = [glv.odd_count]Point;
+
+    comptime {
+        assert(fq_modulus == glv.order);
+        const beta = Fp.from_u256_comptime(glv.beta);
+        assert(beta.square().mul(beta).eql(Fp.one));
+    }
+
+    /// Keep a single odd-multiple table per base. Apply the endomorphism
+    /// on demand, so the two half-scalars share all precomputation.
+    fn odd_multiples(base: Point) Table {
+        assert(base.is_valid());
+        const twice = base.double_on_curve();
+        var out: Table = undefined;
+        out[0] = base;
+        for (1..out.len) |i| out[i] = out[i - 1].add_on_curve(twice);
+        assert(out[out.len - 1].is_valid());
+        return out;
+    }
+
+    fn add_digit(self: Point, table: *const Table, digit: i8, comptime endo: bool) Point {
+        if (digit == 0) return self;
+        assert(@abs(digit) < 2 * table.len and @abs(digit) % 2 == 1);
+        var term = table[@abs(digit) >> 1];
+        if (term.z.is_zero()) return self;
+        if (digit < 0) term.y = term.y.neg();
+        if (endo) term.x = term.x.mul(Fp.from_u256_comptime(glv.beta));
+        assert(term.z.is_canonical());
+        return self.add_on_curve(term);
+    }
+
+    /// Simultaneous [s0]p0 + [s1]p1 for public verification.
     pub fn mul_double(p0: Point, s0: Fq, p1: Point, s1: Fq) Point {
-        assert(p0.is_valid());
-        assert(p1.is_valid());
-        assert(s0.is_canonical());
-        assert(s1.is_canonical());
-
-        const limbs0 = s0.to_limbs();
-        const limbs1 = s1.to_limbs();
-        assert((limbs0[3] >> 63) == 0);
-        assert((limbs1[3] >> 63) == 0);
-
-        const p01 = p0.add(p1);
+        assert(p0.is_valid() and p1.is_valid());
+        assert(s0.is_canonical() and s1.is_canonical());
+        const a = glv.split(u256_from_limbs(s0.to_limbs()));
+        const b = glv.split(u256_from_limbs(s1.to_limbs()));
+        const d0 = glv.recode(a[0]);
+        const d1 = glv.recode(a[1]);
+        const d2 = glv.recode(b[0]);
+        const d3 = glv.recode(b[1]);
+        const left = odd_multiples(p0);
+        const right = odd_multiples(p1);
         var acc = identity;
-        var bit_index: u32 = scalar_bit_len;
-        while (bit_index > 0) {
-            bit_index -= 1;
-            acc = acc.double();
-            const b0 = limb_bit(limbs0, bit_index);
-            const b1 = limb_bit(limbs1, bit_index);
-            if (b0 == 1 and b1 == 1) {
-                acc = acc.add(p01);
-            } else if (b0 == 1) {
-                acc = acc.add(p0);
-            } else if (b1 == 1) {
-                acc = acc.add(p1);
-            }
+        var i: u32 = d0.len;
+        while (i != 0) {
+            i -= 1;
+            acc = acc.double_on_curve();
+            acc = acc.add_digit(&left, d0[i], false);
+            acc = acc.add_digit(&left, d1[i], true);
+            acc = acc.add_digit(&right, d2[i], false);
+            acc = acc.add_digit(&right, d3[i], true);
+            if (i % 16 == 0) assert(acc.is_valid());
         }
         assert(acc.is_valid());
         return acc;
@@ -1247,13 +1208,28 @@ pub fn verify(kind: Kind, key: [32]u8, signature: [64]u8, message: []const u8) E
     }
     assert(message.len <= message_len_max);
 
-    const vk = Point.from_bytes(key) catch return error.MalformedVerificationKey;
+    const decoded = Affine.from_bytes(key) catch return error.MalformedVerificationKey;
+    assert(std.mem.eql(u8, &key, &decoded.to_bytes()));
+    return verify_affine(kind, decoded, signature, message);
+}
+
+/// Verify an already decoded public key. Derive the hash input directly from
+/// the checked affine point so the signature and the proof use the same key.
+pub fn verify_affine(
+    kind: Kind,
+    key: Affine,
+    signature: [64]u8,
+    message: []const u8,
+) Error!void {
+    if (message.len > message_len_max) return error.MessageTooLong;
+    if (!key.is_valid()) return error.MalformedVerificationKey;
+    const vk = Point.from_affine(key);
     const r_bytes: [32]u8 = signature[0..32].*;
     const s_bytes: [32]u8 = signature[32..64].*;
 
     const r = Point.from_bytes(r_bytes) catch return error.InvalidSignature;
     const s = Fq.from_bytes(s_bytes) catch return error.InvalidSignature;
-    const c = try hash_to_scalar(r_bytes, key, message);
+    const c = try hash_to_scalar(r_bytes, key.to_bytes(), message);
 
     const base = basepoint(kind);
     assert(base.is_valid());
@@ -2416,5 +2392,54 @@ test "double_and_add_incomplete matches two incomplete additions on small multip
                 try testing.expect(actual == null);
             }
         }
+    }
+}
+
+test "Pasta byte corrections agree with Tonelli-Shanks for both fields" {
+    const testing = std.testing;
+    var prng = std.Random.DefaultPrng.init(0xe11e_4ca7_f09a_db31);
+    inline for (.{ Fp, Fq }) |F| {
+        var raw: [64]u8 = undefined;
+        var power = F.root_of_unity;
+        // Visit all 256 projections in each position, including every odd
+        // low digit (non-residue) and carries through three higher bytes.
+        for (0..4) |_| {
+            var b = F.one;
+            for (0..256) |_| {
+                const expected = F.tonelli_shanks_loop(F.one, b);
+                const found = F.correct(F.one, b);
+                try testing.expectEqual(expected, found);
+                b = b.mul(power);
+            }
+            power = b;
+        }
+        try testing.expectEqual(F.one, power);
+        for (0..128) |_| {
+            prng.random().bytes(&raw);
+            const x = F.from_bytes_wide(raw);
+            if (x.is_zero()) continue;
+            const y = x.sqrt_or_nonsquare();
+            const check = if (y.is_square) x else x.mul(F.generator_elem);
+            try testing.expectEqual(check, y.root.square());
+            try testing.expectEqual(y.is_square, x.sqrt() != null);
+        }
+    }
+}
+
+test "Pallas endomorphism, identity, opposite terms and boundary scalars" {
+    const glv = Point.glv;
+    const beta = Fp.from_u256_comptime(glv.beta);
+    const lambda = Fq.from_u256_comptime(glv.lambda);
+    const bases = [_]Point{ Point.generator, Point.spend_auth_base, Point.binding_base };
+    for (bases) |p| {
+        const image = Point{ .x = p.x.mul(beta), .y = p.y, .z = p.z };
+        try std.testing.expect(p.mul(lambda).eql(image));
+        const minus = Fq.one.neg();
+        try std.testing.expect(Point.mul_double(p, minus, Point.identity, lambda).eql(p.neg()));
+        try std.testing.expect(Point.mul_double(Point.identity, minus, p, lambda).eql(image));
+        try std.testing.expect(Point.mul_double(p, lambda, p.neg(), lambda).is_identity());
+        try std.testing.expect(Point.mul_double(p, Fq.zero, p, Fq.zero).is_identity());
+        try std.testing.expect(Point.mul_double(p, Fq.one, p, Fq.one).eql(p.double()));
+        try std.testing.expect(Point.mul_double(p, minus, p, Fq.one).is_identity());
     }
 }

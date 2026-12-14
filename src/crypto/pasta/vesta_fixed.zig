@@ -4,7 +4,7 @@
 //! cofactor 1) with zero batching, zero challenge changes, and zero weakened validations.
 //! Exploits the structure of Zcash Orchard/Ironwood Halo 2 proofs (`src/crypto/halo2/root.zig`):
 //! - 2,048 SRS coefficient bases (`keys.coefficients`) shared across all 3 circuit versions.
-//! - 10 SRS Lagrange instance bases (`keys.instances`) evaluated once per Action (`1..330`).
+//! - 10 SRS Lagrange instance bases (`keys.instances`) evaluated once per Action (`1..632`).
 //! - Dynamic proof & VK commitments (`60..7,337` points) evaluated via hoisted-scalar
 //!   signed-window Pippenger (fast Jacobian for small/medium counts, defer-queue batch-affine
 //!   for large counts).
@@ -30,7 +30,7 @@
 //!   (Daniel J. Bernstein and Tanja Lange).
 //! - Local field, curve, and Halo 2 SRS interfaces: `src/crypto/pasta/pallas.zig`,
 //!   `src/crypto/pasta/vesta.zig`,
-//!   `src/crypto/halo2/keys.zig`, and `src/crypto/halo2/root.zig` (zakura-zig).
+//!   `src/crypto/halo2/keys.zig`, and `src/crypto/halo2/root.zig` (ziggura).
 
 const std = @import("std");
 const assert = std.debug.assert;

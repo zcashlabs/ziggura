@@ -228,6 +228,39 @@ pub fn merkle_crh(level: u8, left: pallas.Fp, right: pallas.Fp) pallas.Fp {
     return result;
 }
 
+/// Evaluates up to 32 MerkleCRH^Orchard hashes at `level` over adjacent pairs
+/// `(pairs[2*i], pairs[2*i + 1])`, sharing a single field inversion for x extraction.
+pub fn merkle_crh_batch(level: u8, pairs: []const pallas.Fp, out: []pallas.Fp) void {
+    assert(level < merkle_depth);
+    assert(out.len > 0 and out.len <= 32);
+    assert(pairs.len == out.len * 2);
+    const domain = Domain.from_q(merkle_crh_q.to_point());
+    var pts: [32]pallas.Point = undefined;
+    var prefix: [32]pallas.Fp = undefined;
+    var acc = pallas.Fp.one;
+    for (0..out.len) |i| {
+        const words = pack_merkle_words(level, pairs[2 * i], pairs[2 * i + 1]);
+        const pt = (domain.hash_words_to_point(&words) catch unreachable) orelse
+            pallas.Point.identity;
+        pts[i] = pt;
+        prefix[i] = acc;
+        if (!pt.z.is_zero()) acc = acc.mul(pt.z);
+    }
+    var inv = acc.invert().?;
+    var i: usize = out.len;
+    while (i > 0) {
+        i -= 1;
+        if (pts[i].z.is_zero()) {
+            out[i] = pallas.Fp.zero;
+            continue;
+        }
+        const z_inv = prefix[i].mul(inv);
+        inv = inv.mul(pts[i].z);
+        out[i] = pts[i].x.mul(z_inv.square());
+    }
+    assert(inv.eql(pallas.Fp.one));
+}
+
 /// Checked byte-level wrapper around `merkle_crh` rejecting non-canonical field bytes.
 pub fn merkle_crh_bytes(level: u8, left: [32]u8, right: [32]u8) Error![32]u8 {
     if (level >= merkle_depth) {

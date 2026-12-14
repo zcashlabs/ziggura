@@ -1,6 +1,6 @@
 //! Native Zig Halo 2 public verifier for Zcash Orchard and Ironwood Action proofs.
 //!
-//! Verifies single proofs covering 1..=330 Actions across all three pinned circuit
+//! Verifies single proofs covering 1..=632 Actions across all three pinned circuit
 //! versions (`insecure`, `fixed`, `post_nu6_3`) using caller-owned `Workspace` memory
 //! with zero heap allocation and no recursion.
 //!
@@ -55,8 +55,8 @@ comptime {
     assert(blind_slot == 2102);
     assert(ipa_slot == 2103);
     assert(dynamic_offset == 2104);
-    assert(max_proof_points == 7293);
-    assert(max_msm_terms == 9397);
+    assert(max_proof_points == 13_937);
+    assert(max_msm_terms == 16_041);
     assert(max_msm_terms <= vesta.msm_terms_max);
     assert(halo_gates.gate_count == 193);
     assert(halo_gates.lookup_count == queries.lookup_count);
@@ -102,7 +102,7 @@ const OpeningResult = struct {
     x3: Fp,
 };
 
-/// Caller-owned reusable verification scratch covering up to 330 Actions with no heap usage.
+/// Caller-owned reusable verification scratch covering up to 632 Actions with no heap usage.
 pub const Workspace = struct {
     msm_points: [max_msm_terms]Point = undefined,
     msm_scalars: [max_msm_terms]Fp = undefined,
@@ -189,7 +189,7 @@ pub const Verifier = struct {
     }
 };
 
-/// Verifies a single Halo 2 proof against `statements` (1..=330 Actions) for `version`.
+/// Verifies a single Halo 2 proof against `statements` (1..=632 Actions) for `version`.
 pub fn verify(
     workspace: *Workspace,
     keys: *const Keys,
@@ -1179,7 +1179,7 @@ test "fixed version strict rules and excess action count fail closed" {
     @memcpy(TestBuffers.proof_copy[0..plen], p1.proof);
     TestBuffers.proof_copy[plen] = 0x00;
 
-    // Fixed version rejects trailing bytes, non-zero slot 9, and >330 actions.
+    // Fixed version rejects trailing bytes, non-zero slot 9, and >632 actions.
     try testing.expectError(
         Error.InvalidProofLength,
         verify(
@@ -1245,5 +1245,24 @@ test "seeded single-bit corruptions across proof fail closed and workspace reuse
         .post_nu6_3,
         TestBuffers.statements[0..1],
         p1.proof,
+    );
+}
+
+test "historical Halo statement capacity follows the block byte limit" {
+    const buf = try testing.allocator.alloc(u8, queries.proof_bytes(queries.max_actions));
+    defer testing.allocator.free(buf);
+    try TestBuffers.keys.init(.insecure);
+    @memset(&TestBuffers.statements, @splat(Fp.zero));
+    const key = &TestBuffers.keys;
+    for ([_]u32{ 330, 331, 526, 632 }) |n| {
+        const statements = TestBuffers.statements[0..n];
+        const proof = buf[0..queries.proof_bytes(n)];
+        const shape = try validate_inputs(key, .insecure, statements, proof);
+        try testing.expectEqual(n, shape.action_count);
+        try testing.expectEqual(proof.len, shape.expected_proof_len);
+    }
+    try testing.expectError(
+        error.InvalidActionCount,
+        validate_inputs(key, .insecure, &TestBuffers.statements, buf),
     );
 }

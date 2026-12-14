@@ -29,7 +29,11 @@ pub const lookup_count: u32 = 3;
 pub const instance_value_count: u32 = 10;
 pub const legacy_instance_value_count: u32 = 9;
 pub const point_sets: u32 = 5;
-pub const max_actions: u32 = 330;
+// Size scratch for historical NU5 and NU6 blocks. Every Action costs 820 bytes
+// of effecting data, a 64-byte signature and 2,272 bytes of proof. Omitting all
+// other overhead except the fixed proof prefix gives a conservative upper bound.
+// The smaller NU7 block budget belongs to the epoch rules, outside the circuit.
+pub const max_actions: u32 = 632;
 
 pub const point_bytes: u32 = 32;
 pub const scalar_bytes: u32 = 32;
@@ -332,9 +336,11 @@ test "query tables and lookup indices are bijective and exact" {
     try testing.expectEqual(@as(u32, 4992), proof_bytes(1));
     try testing.expectEqual(@as(u32, 7264), proof_bytes(2));
     try testing.expectEqual(@as(u32, 150_400), proof_bytes(65));
-    try testing.expectEqual(@as(u32, 752_480), proof_bytes(max_actions));
+    try testing.expectEqual(@as(u32, 752_480), proof_bytes(330));
+    try testing.expectEqual(@as(u32, 632), max_actions);
+    try testing.expectEqual(@as(u32, 1_438_624), proof_bytes(max_actions));
     try testing.expectEqual(@as(u32, 55), proof_point_count(1));
-    try testing.expectEqual(@as(u32, 7293), proof_point_count(max_actions));
+    try testing.expectEqual(@as(u32, 13_937), proof_point_count(max_actions));
 }
 
 test "rotate_point respects forward and inverse rotations" {
