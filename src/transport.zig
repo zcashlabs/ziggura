@@ -12,7 +12,7 @@ const Host = node.Production;
 const Conversation = driver.Driver(Host);
 const Stream = net.Stream;
 const steps_limit = 4_000_000;
-const connection_ms = 300_000;
+const Deadline = @import("sync_progress.zig").Deadline;
 
 pub const Memory = struct {
     inbox: [peer.max_frame]u8,
@@ -23,7 +23,7 @@ pub const Memory = struct {
 pub const Stats = struct {
     received: u64 = 0,
     sent: u64 = 0,
-    frames: u32 = 0,
+    frames: u64 = 0,
     accepted: u32 = 0,
     removed: u32 = 0,
     served: u32 = 0,
@@ -37,15 +37,6 @@ pub fn seconds() error{InvalidClock}!u32 {
     assert(time >= 0);
     assert(time <= std.math.maxInt(u32));
     return @intCast(time);
-}
-
-fn clock(timer: *std.time.Timer) !driver.Clock {
-    const ms = timer.read() / std.time.ns_per_ms;
-    if (ms > connection_ms) return error.ConnectionDeadline;
-    assert(ms <= connection_ms);
-    const tick = driver.Clock{ .ms = ms, .seconds = try seconds() };
-    assert(tick.ms == ms);
-    return tick;
 }
 
 fn loopback(port: u16) net.Address {
@@ -132,28 +123,39 @@ const Link = struct {
     memory: *Memory,
     stats: Stats = .{},
     protocol: Conversation,
+    deadline: Deadline,
+
+    fn clock(self: *Link) !driver.Clock {
+        const ms = self.timer.read() / std.time.ns_per_ms;
+        if (self.deadline.expired(ms)) return error.ConnectionDeadline;
+        assert(ms >= self.deadline.since_ms);
+        const tick = driver.Clock{ .ms = ms, .seconds = try seconds() };
+        assert(tick.ms == ms);
+        return tick;
+    }
 
     fn send(self: *Link, message: peer.Message) !void {
         const network = self.protocol.session.config.network;
         const bytes = try message.encode(network, &self.memory.outbox);
         var offset: u32 = 0;
-        const started = (try clock(&self.timer)).ms;
+        const started = (try self.clock()).ms;
         while (offset < bytes.len) {
-            if ((try clock(&self.timer)).ms - started > 10_000) return error.WriteTimeout;
+            if ((try self.clock()).ms - started > 10_000) return error.WriteTimeout;
             const size = try posix.send(self.stream.handle, bytes[offset..], posix.MSG.NOSIGNAL);
             if (size == 0) return error.NoProgress;
             offset += @intCast(size);
             assert(offset <= bytes.len);
         }
         assert(offset == bytes.len);
-        self.stats.sent += offset;
+        self.stats.sent +|= offset;
     }
 
     fn deliver(self: *Link, host: *Host, decoder: *peer.Decoder) !void {
         const frame = try decoder.frame();
         const out = &self.memory.payload;
-        const when = try clock(&self.timer);
+        const when = try self.clock();
         const first = try self.protocol.receive(host, frame, when, out);
+        self.deadline.observe(host.catalog.height, self.timer.read() / std.time.ns_per_ms);
         if (first) |msg| try self.send(msg);
         for (0..sync.served_per_request) |_| {
             const next = try self.protocol.more(host, out) orelse break;
@@ -168,22 +170,12 @@ const Link = struct {
     fn run(self: *Link, host: *Host) !Stats {
         const out = &self.memory.payload;
         var decoder = peer.Decoder.init(host.network, &self.memory.inbox);
-        try self.send(try self.protocol.start(try clock(&self.timer), out));
-        for (0..steps_limit) |_| {
-            const when = try clock(&self.timer);
-            const nonce = self.protocol.session.config.nonce +% self.stats.frames;
-            if (try self.protocol.tick(when, nonce, out)) |ping| try self.send(ping);
-            if (!try readable(self.stream, 500)) continue;
-            const count = try self.stream.read(decoder.writable());
-            if (count == 0) {
-                if (decoder.filled != 0) return error.Truncated;
-                if (self.protocol.role == .follow) return error.PrematureClose;
-                if (self.protocol.session.phase != .ready) return error.HandshakeOrder;
-                break;
-            }
-            self.stats.received += count;
-            if (try decoder.received(@intCast(count))) try self.deliver(host, &decoder);
-            if (self.protocol.complete()) break;
+        try self.send(try self.protocol.start(try self.clock(), out));
+        // A window can restart only at a strictly higher published height.
+        // Leave one final window for completion, including an empty headers reply.
+        const windows = host.catalog.entries.len - host.catalog.height;
+        for (0..windows) |_| {
+            if (try self.run_window(host, &decoder)) break;
         } else return error.StepLimit;
         self.stats.remote = self.protocol.session.remote_height;
         self.stats.accepted = self.protocol.blocks;
@@ -193,6 +185,30 @@ const Link = struct {
         assert(self.stats.frames >= 2);
         assert(self.stats.sent > 0 and self.stats.received > 0);
         return self.stats;
+    }
+
+    fn run_window(self: *Link, host: *Host, decoder: *peer.Decoder) !bool {
+        const out = &self.memory.payload;
+        const before = self.deadline.high;
+        assert(self.protocol.role == .follow or before == host.catalog.height);
+        assert(before >= host.catalog.height);
+        for (0..steps_limit) |_| {
+            const when = try self.clock();
+            const nonce = self.protocol.session.config.nonce +% self.stats.frames;
+            if (try self.protocol.tick(when, nonce, out)) |ping| try self.send(ping);
+            if (!try readable(self.stream, 500)) continue;
+            const count = try self.stream.read(decoder.writable());
+            if (count == 0) {
+                if (decoder.filled != 0) return error.Truncated;
+                if (self.protocol.role == .follow) return error.PrematureClose;
+                if (self.protocol.session.phase != .ready) return error.HandshakeOrder;
+                return true;
+            }
+            self.stats.received +|= count;
+            if (try decoder.received(@intCast(count))) try self.deliver(host, decoder);
+            if (self.protocol.complete()) return true;
+            if (self.deadline.high > before) return false;
+        } else return error.StepLimit;
     }
 };
 
@@ -223,6 +239,7 @@ fn exchange(
         .stream = stream,
         .memory = mem,
         .timer = try std.time.Timer.start(),
+        .deadline = .{ .transport = .tcp, .high = host.catalog.height },
         .protocol = Conversation.init(host, role, nonce, port),
     };
     link.protocol.session.config.remote = vers_address(remote);

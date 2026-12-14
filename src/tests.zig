@@ -5,6 +5,7 @@ test {
     _ = @import("epoch_vectors.zig");
     _ = @import("signed_vectors.zig");
     _ = @import("rpc_wire.zig");
+    _ = @import("sync_progress.zig");
     _ = @import("rpc.zig");
     _ = @import("relay_driver.zig");
     _ = @import("driver_race_test.zig");

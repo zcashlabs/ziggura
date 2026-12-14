@@ -222,10 +222,12 @@ fn attempt(
     errdefer describe(link);
     const mux = &connection.client.transport.mux;
     const before = host.catalog.height;
+    var deadline = @import("sync_progress.zig").Deadline{ .transport = .quic, .high = before };
     while (!link.complete()) {
         const ms = connection.now_us() / 1000;
-        if (ms > 120_000) return error.SyncTimeout;
+        if (deadline.expired(ms)) return error.SyncTimeout;
         try link.pump(host, mux, ms, try @import("transport.zig").seconds());
+        deadline.observe(host.catalog.height, connection.now_us() / 1000);
         if (link.is_closed()) return error.PeerClosed;
         if (link.complete()) break;
         // A one-shot follow command need not wait for a future block that was
