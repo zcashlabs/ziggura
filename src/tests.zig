@@ -9,6 +9,8 @@ test {
     _ = @import("relay_driver.zig");
     _ = @import("driver_race_test.zig");
     _ = @import("daemon.zig");
+    _ = @import("daemon_clients.zig");
+    _ = @import("daemon_path.zig");
     _ = @import("identity_store.zig");
     _ = @import("udp_hub.zig");
     _ = @import("peer_book.zig");
@@ -23,6 +25,7 @@ test {
     _ = @import("udp_dial.zig");
     _ = @import("v2_relay_link.zig");
     _ = @import("quic_lab.zig");
+    _ = @import("quic_lab_swarm.zig");
     _ = @import("state_digest.zig");
     _ = @import("verify_batch_test.zig");
     _ = @import("verify_schedule_test.zig");
@@ -30,6 +33,7 @@ test {
     _ = @import("vesta_fixed.zig");
     _ = @import("halo_circuit_vectors.zig");
     _ = @import("state_compare.zig");
+    _ = @import("state_compare_test.zig");
     _ = @import("property.zig");
     _ = @import("group_model.zig");
     _ = @import("utxo_model.zig");
@@ -95,4 +99,14 @@ test {
     _ = @import("v2.zig");
     _ = @import("script.zig");
     _ = @import("jubjub.zig");
+    _ = @import("test_inventory.zig");
+}
+
+// Keep the registry check in the aggregate suite. Standalone module tests remain independent.
+test "the complete suite registers all Zig source modules with tests" {
+    const std = @import("std");
+    var dir = try std.fs.cwd().openDir("src", .{ .iterate = true });
+    defer dir.close();
+    const registry = @import("builtin").test_functions;
+    try @import("test_inventory.zig").check(std.testing.allocator, dir, registry);
 }
