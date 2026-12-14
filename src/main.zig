@@ -7,6 +7,7 @@ const block = @import("block.zig");
 const headers = @import("headers.zig");
 const reference = @import("reference.zig");
 const node = @import("node.zig");
+const batch = @import("verify_batch.zig");
 const audit = @import("audit.zig");
 const sim = @import("simulator.zig");
 const model = @import("model.zig");
@@ -21,6 +22,7 @@ const daemon = @import("daemon.zig");
 const help =
     \\zakura-zig 0.1.0-dev    local research node
     \\
+    \\  --workers N COMMAND ...          verify blocks with 1..8 workers (node or audit)
     \\  replay [fixtures/nu7.zref]       check the fixed 401-block recording
     \\  audit [fixtures/nu7.zref]        execute 286 blocks from a partial recorded parent
     \\  inspect NETWORK HEIGHT PATH      inspect a raw block and proof of work
@@ -73,13 +75,27 @@ fn dispatch() !void {
     var args = std.process.args();
     defer args.deinit();
     if (!args.skip()) return error.InvalidArguments;
-    const operation = args.next() orelse return print("{s}", .{help});
+    var operation = args.next() orelse return print("{s}", .{help});
+    var pool: batch.Pool = undefined;
+    var workers: ?*batch.Pool = null;
+    defer if (workers) |p| p.deinit();
+    if (std.mem.eql(u8, operation, "--workers")) {
+        const value = args.next() orelse return error.InvalidWorkerCount;
+        const count = std.fmt.parseUnsigned(u32, value, 10) catch return error.InvalidWorkerCount;
+        operation = args.next() orelse return error.InvalidArguments;
+        if (std.meta.stringToEnum(Operation, operation) == null and
+            !std.mem.eql(u8, operation, "audit")) return error.InvalidArguments;
+        if (count != 1) {
+            try pool.init(std.heap.page_allocator, count);
+            workers = &pool;
+        }
+    }
     if (std.mem.eql(u8, operation, "--help")) return print("{s}", .{help});
     const full = std.mem.eql(u8, operation, "audit");
     if (full or std.mem.eql(u8, operation, "replay")) {
         const path = args.next() orelse "fixtures/nu7.zref";
         if (args.next() != null) return error.InvalidArguments;
-        if (full) return differential(path);
+        if (full) return differential(path, workers);
         return replay(path);
     }
     if (std.mem.eql(u8, operation, "inspect")) {
@@ -98,7 +114,7 @@ fn dispatch() !void {
     if (std.mem.eql(u8, operation, "powercut")) return powercut(&args);
     if (std.mem.eql(u8, operation, "handshake")) return handshake(&args);
     const mode = std.meta.stringToEnum(Operation, operation) orelse return error.InvalidArguments;
-    return run_node(mode, &args);
+    return run_node(mode, &args, workers);
 }
 
 fn handshake(args: *std.process.ArgIterator) !void {
@@ -277,6 +293,7 @@ fn attach(
     op: Operation,
     network: rules.Network,
     modern: bool,
+    workers: ?*batch.Pool,
 ) !OpenFiles {
     var dir = try std.fs.cwd().openDir(std.fs.path.dirname(path) orelse ".", .{ .iterate = true });
     errdefer dir.close();
@@ -287,7 +304,7 @@ fn attach(
     errdefer storage.close();
     var id: journal.JournalId = undefined;
     std.crypto.random.bytes(&id);
-    try host.open_mapped(
+    try host.open_with_workers(
         storage.memory,
         journal.FileStore.init(file),
         network,
@@ -295,13 +312,14 @@ fn attach(
         try transport.seconds(),
         modern,
         storage.mapping,
+        workers,
     );
     assert(!host.stopped);
     assert(host.network == network and host.modern == modern);
     return .{ .dir = dir, .file = file, .storage = storage };
 }
 
-fn run_node(op: Operation, args: *std.process.ArgIterator) !void {
+fn run_node(op: Operation, args: *std.process.ArgIterator, workers: ?*batch.Pool) !void {
     const name = args.next() orelse return error.MissingNetwork;
     const modern = std.mem.eql(u8, name, "modern");
     const network = if (modern)
@@ -314,7 +332,7 @@ fn run_node(op: Operation, args: *std.process.ArgIterator) !void {
     const buffers = try allocator.create(transport.Memory);
     defer allocator.destroy(buffers);
     var host: node.Production = undefined;
-    var files = try attach(&host, path, op, network, modern);
+    var files = try attach(&host, path, op, network, modern, workers);
     defer files.close();
     const dir = files.dir;
     switch (op) {
@@ -401,14 +419,14 @@ fn progress(result: transport.Stats) !void {
     );
 }
 
-fn differential(path: []const u8) !void {
+fn differential(path: []const u8, workers: ?*batch.Pool) !void {
     const allocator = std.heap.page_allocator;
     const memory = try allocator.create(audit.Memory);
     defer allocator.destroy(memory);
     const buffer = try allocator.alloc(u8, reference.file_size);
     defer allocator.free(buffer);
     const bytes = try read_into(path, buffer);
-    const stats = audit.run(bytes, memory) catch |err| {
+    const stats = audit.run_with_workers(bytes, memory, workers) catch |err| {
         std.debug.print("Stopped at height {d} before publication.\n", .{memory.height});
         return err;
     };
@@ -590,7 +608,8 @@ fn fingerprint(host: *node.Production) !void {
 fn compare(left: *node.Production, path: []const u8) !void {
     const diff = @import("state_compare.zig");
     var right: node.Production = undefined;
-    var files = try attach(&right, path, .compare, left.network, left.modern);
+    const work = &left.memory.work;
+    var files = try attach(&right, path, .compare, left.network, left.modern, work.workers);
     defer files.close();
     const allocator = std.heap.page_allocator;
     const a = try allocator.alloc(u32, diff.required_workspace(left));

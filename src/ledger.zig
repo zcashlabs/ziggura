@@ -21,6 +21,7 @@ const sprout_ledger = @import("sprout_ledger.zig");
 
 const modern_rules = @import("modern_regtest.zig");
 const typed = @import("v7_ledger.zig");
+pub const Workers = @import("verify_batch.zig").Pool;
 const bridge = @import("v7_bridge.zig");
 
 pub const Error = idx.Error || pools.Error || auth.Error || sprout_ledger.Error ||
@@ -104,6 +105,7 @@ pub const Stats = struct {
 
 pub const Workspace = struct {
     verification: auth.Workspace,
+    workers: ?*Workers,
     // At least version, count, input, count, output, locktime (60 bytes).
     // Transactions without transparent inputs or outputs need larger bundles.
     ids: [c.max_block / 60]c.Hash,
@@ -115,6 +117,7 @@ pub const Workspace = struct {
 
     /// Initialize both authorization paths before any block or mempool transaction.
     pub fn init(self: *Workspace) void {
+        self.workers = null;
         const standard = &self.verification;
         const typed_work = &self.typed_mem;
         standard.init();
@@ -145,7 +148,12 @@ pub const Workspace = struct {
         try index.begin(stamp);
         errdefer index.discard();
         var sprout_session = sprout_ledger.Session.init(self.next.sprout_tree);
-        try self.transactions(index, &sprout_session, parsed, active);
+        // Script slices remain valid until discard or publication. Always
+        // finish the batch before either action, even on a later state error.
+        if (self.workers) |workers| workers.begin();
+        const result = self.transactions(index, &sprout_session, parsed, active);
+        if (self.workers) |workers| try workers.finish();
+        try result;
         try sprout_session.finish(index, chain.height, &self.next.sprout_tree);
         try self.next.notes.finish(index, chain.height);
         try pools.commit(
@@ -213,16 +221,21 @@ pub const Workspace = struct {
         const first = self.stats.transactions == 0;
         assert(first == transaction.is_coinbase());
         assert(index.state == .preparing);
-        if (transaction.* == .legacy) return self.apply_transaction(
+        if (self.workers) |pool| {
+            assert(pool.active);
+            if (pool.first_error) |err| return err;
+        }
+        if (transaction.* == .legacy) return self.apply_legacy(
             index,
             context.session,
             &transaction.legacy,
             context.active,
             delta,
+            self.workers,
         );
         if (!context.active.at_least(.nu8)) return error.Version;
         const work = &self.typed_mem;
-        const result = try typed.apply(
+        const result = try typed.apply_in_block(
             index,
             &self.next.notes,
             delta,
@@ -237,6 +250,7 @@ pub const Workspace = struct {
             },
             &transaction.v7,
             work,
+            self.workers,
         );
         if (!first) self.stats.burns += result.nsm_removed;
         self.stats.fees += result.fees;
@@ -344,6 +358,21 @@ pub const Workspace = struct {
         active: rules.Epoch,
         delta: *pools.Delta,
     ) Error!void {
+        // Mempool admission is synchronous even when the node has block workers.
+        assert(index.state == .preparing);
+        assert(self.workers == null or !self.workers.?.active);
+        try self.apply_legacy(index, sprout_session, t, active, delta, null);
+    }
+
+    fn apply_legacy(
+        self: *Workspace,
+        index: *idx.Index,
+        sprout_session: *sprout_ledger.Session,
+        t: *const tx.Tx,
+        active: rules.Epoch,
+        delta: *pools.Delta,
+        workers: ?*Workers,
+    ) Error!void {
         const height = self.next.chain.height;
         assert(height > 0);
         assert(self.stats.transactions < self.ids.len);
@@ -364,7 +393,11 @@ pub const Workspace = struct {
             if (self.stats.fees > c.max_money) return error.Money;
         }
         try self.next.notes.add(index, height, t);
-        try auth.verify(&self.verification, t, active);
+        if (workers != null and !t.is_coinbase()) {
+            workers.?.submit(t, active, &self.verification);
+        } else {
+            try auth.verify(&self.verification, t, active);
+        }
         delta.account(t, input);
         if (sprout_summary.count > 0) delta.account_sprout(sprout_summary.pool_delta);
         const id = digest.ids(t).txid;

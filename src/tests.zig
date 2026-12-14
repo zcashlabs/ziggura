@@ -23,6 +23,7 @@ test {
     _ = @import("v2_relay_link.zig");
     _ = @import("quic_lab.zig");
     _ = @import("state_digest.zig");
+    _ = @import("verify_batch_test.zig");
     _ = @import("state_invariants_test.zig");
     _ = @import("vesta_fixed.zig");
     _ = @import("halo_circuit_vectors.zig");

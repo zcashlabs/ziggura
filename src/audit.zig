@@ -253,9 +253,21 @@ fn reserve(item: *const reference.Record) Error!u64 {
 }
 
 pub fn run(bytes: []const u8, memory: *Memory) Error!Stats {
+    const stats = try run_with_workers(bytes, memory, null);
+    assert(stats.blocks == reference.last - reference.activation);
+    assert(stats.transactions >= stats.blocks);
+    return stats;
+}
+
+pub fn run_with_workers(
+    bytes: []const u8,
+    memory: *Memory,
+    workers: ?*ledger.Workers,
+) Error!Stats {
     memory.height = reference.first;
     var reader = try reference.Reader.init(bytes);
     try memory.begin(&reader);
+    memory.work.workers = workers;
     try memory.seed(&reader);
     for (reference.activation + 1..reference.last + 1) |height| {
         memory.height = @intCast(height);

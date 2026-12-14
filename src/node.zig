@@ -142,6 +142,23 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             modern: bool,
             mapping: ?[]const u8,
         ) Error!void {
+            try self.open_with_workers(memory, store, network, id, now, modern, mapping, null);
+            const scratch = &self.memory.work;
+            assert(scratch.workers == null);
+            assert(!self.stopped);
+        }
+
+        pub fn open_with_workers(
+            self: *Self,
+            memory: *Memory,
+            store: Store,
+            network: rules.Network,
+            id: journal.JournalId,
+            now: u64,
+            modern: bool,
+            mapping: ?[]const u8,
+            workers: ?*ledger.Workers,
+        ) Error!void {
             if (modern and network != .regtest) return error.NetworkMismatch;
             self.mapping = mapping;
             self.modern = modern;
@@ -155,6 +172,7 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             self.fork_cache_hits = 0;
             self.fork_replays = 0;
             memory.work.init();
+            memory.work.workers = workers;
             self.network = network;
             const net: journal.Network = switch (network) {
                 .mainnet => .mainnet,

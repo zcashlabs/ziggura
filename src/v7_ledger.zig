@@ -37,8 +37,8 @@ const assert = std.debug.assert;
 const c = @import("codec.zig");
 const tx = @import("transaction.zig");
 const rules = @import("rules.zig");
-const sighash = @import("sighash.zig");
-const script = @import("script.zig");
+const checks = @import("v7_verification.zig");
+const batch = @import("verify_batch.zig");
 const sigops = @import("sigops.zig");
 const idx = @import("index.zig");
 const pools = @import("pools.zig");
@@ -64,7 +64,7 @@ pub const encode_pq_lock = pq.encode_pq_lock;
 pub const decode_pq_lock = pq.decode_pq_lock;
 
 /// Maximum transparent inputs (legacy or PQ) possible inside one `max_block`-bounded v7 tx.
-pub const max_tx_inputs: u32 = c.max_block / 40;
+pub const max_tx_inputs = checks.max_tx_inputs;
 
 comptime {
     assert(pq_utxo_namespace == 9);
@@ -113,19 +113,7 @@ pub const TxStats = struct {
 };
 
 /// Reusable caller-owned workspace for v7 transaction execution (zero heap allocation).
-pub const Workspace = struct {
-    legacy_script: script.Workspace,
-    pq_script: pq.ScriptWorkspace,
-    shielded: auth.ShieldedWorkspace,
-    legacy_coins: [max_tx_inputs]sighash.Coin,
-    pq_coins: [max_tx_inputs]v7.PqSpent,
-
-    pub fn init(self: *Workspace) void {
-        comptime assert(max_tx_inputs == c.max_block / 40);
-        comptime assert(@sizeOf(sighash.Coin) <= 32);
-        self.shielded.init();
-    }
-};
+pub const Workspace = checks.Workspace;
 
 /// Validated v7 coinbase economic and lockbox report.
 pub const V7CoinbaseReport = struct {
@@ -169,6 +157,24 @@ pub fn apply(
     t: *const bridge.V7Tx,
     work: *Workspace,
 ) Error!TxStats {
+    const stats = try apply_in_block(index, notes, delta, sig_budget, context, t, work, null);
+    assert(stats.txid.len == 32);
+    assert(index.state == .preparing);
+    return stats;
+}
+
+/// The ledger owner must drain all outstanding authorization work before
+/// publishing or discarding this block. Single-transaction callers use apply().
+pub fn apply_in_block(
+    index: *idx.Index,
+    notes: *pools.Trees,
+    delta: *pools.Delta,
+    sig_budget: *sigops.Budget,
+    context: Context,
+    t: *const bridge.V7Tx,
+    work: *Workspace,
+    workers: ?*batch.Pool,
+) Error!TxStats {
     assert(index.state == .preparing);
     assert(t.view.version == v7.tx_version);
     try preflight_checks(context, t);
@@ -188,7 +194,11 @@ pub fn apply(
 
     // Check shielded anchors, mark nullifiers, and update note trees before heavy crypto.
     try notes.add(index, context.height, &t.standard);
-    try verify_all_authorization(t, work, resolved.legacy_spent, resolved.pq_spent);
+    if (workers != null and (!t.is_coinbase() or t.requirements.has_any_shielded())) {
+        workers.?.submit_v7(t, work);
+    } else {
+        try checks.verify(t, work, resolved.legacy_spent, resolved.pq_spent);
+    }
     try t.account_pools(delta, resolved.legacy_total, resolved.pq_total);
 
     const created = try insert_all_outputs(index, context, t);
@@ -374,48 +384,6 @@ fn spend_pq_checked(
         },
         else => return err,
     };
-}
-
-fn verify_all_authorization(
-    t: *const bridge.V7Tx,
-    work: *Workspace,
-    legacy_count: u32,
-    pq_count: u32,
-) Error!void {
-    assert(legacy_count == t.view.transparent.input_count);
-    assert(pq_count == t.view.transparent.pq_input_count);
-    const has_shielded = t.requirements.has_any_shielded();
-    if (legacy_count == 0 and pq_count == 0 and !has_shielded) return;
-
-    const legacy_coins = work.legacy_coins[0..legacy_count];
-    const pq_coins = work.pq_coins[0..pq_count];
-    const prepared = try bridge.PreparedV7Sighash.init_coins(t, legacy_coins, pq_coins);
-
-    if (legacy_count > 0) {
-        var iter = try t.legacy_input_iter();
-        var pos: u32 = 0;
-        while (try iter.next()) |inp| : (pos += 1) {
-            try bridge.verify_v7_legacy_input(
-                &work.legacy_script,
-                t,
-                &prepared,
-                inp,
-                legacy_coins[pos],
-            );
-        }
-        assert(pos == legacy_count);
-    }
-    if (pq_count > 0) {
-        var pq_iter = try t.prepare_pq_spends(&prepared, pq_coins);
-        var pos: u32 = 0;
-        while (try pq_iter.next()) |req| : (pos += 1) {
-            try pq.verify_pq_spend(&work.pq_script, t, req);
-        }
-        assert(pos == pq_count);
-    }
-    if (has_shielded) {
-        try auth.verify_all_shielded(&work.shielded, t, &prepared);
-    }
 }
 
 fn insert_all_outputs(
