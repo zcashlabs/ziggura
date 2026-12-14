@@ -28,10 +28,12 @@ pub const subsidy = @import("rewards/subsidy.zig");
 test {
     _ = bctv14;
     _ = checkpoints;
+    _ = @import("checkpoints_proptest_test.zig");
     _ = funding;
     _ = sprout;
     _ = sprout_ed25519;
     _ = script;
     _ = sigops;
     _ = sprout_tree;
+    _ = @import("trees/summary_proptest_test.zig");
 }
