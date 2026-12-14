@@ -1892,7 +1892,7 @@ fn test_sign_der(
     std.mem.writeInt(u256, &z_be, z_mod, .big);
     const z = Secp256k1.scalar.Scalar.fromBytes(z_be, .big) catch unreachable;
 
-    const r_point = Secp256k1.basePoint.mul(k.toBytes(.little), .little) catch unreachable;
+    const r_point = @import("secp_fixture.zig").point(k.toBytes(.little), .little);
     const r_x = r_point.affineCoordinates().x.toBytes(.big);
     const r_int = std.mem.readInt(u256, &r_x, .big);
     const r_mod = if (r_int >= Secp256k1.scalar.field_order)
@@ -1950,7 +1950,7 @@ fn test_pubkey_compressed(sk_u64: u64) [33]u8 {
     assert(sk_u64 > 0);
     var sk_le: [32]u8 = @splat(0);
     std.mem.writeInt(u64, sk_le[0..8], sk_u64, .little);
-    const pt = Secp256k1.basePoint.mul(sk_le, .little) catch unreachable;
+    const pt = @import("secp_fixture.zig").point(sk_le, .little);
     const comp = pt.toCompressedSec1();
     assert(comp[0] == 0x02 or comp[0] == 0x03);
     return comp;

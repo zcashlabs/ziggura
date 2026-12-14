@@ -246,8 +246,8 @@ test "secp256k1 BIP-66 DER, Zcash high-S acceptance, SEC1 hybrid keys, and RIPEM
         32,
         "4b688df40bcedbe641ddb16ff0a1842d9c67ea1c3bf63f3e0471baa664531d1a",
     );
-    const pk_pt = Secp256k1.basePoint.mul(sk.toBytes(.little), .little) catch unreachable;
-    const r_pt = Secp256k1.basePoint.mul(k_nonce.toBytes(.little), .little) catch unreachable;
+    const pk_pt = @import("secp_fixture.zig").point(sk.toBytes(.little), .little);
+    const r_pt = @import("secp_fixture.zig").point(k_nonce.toBytes(.little), .little);
     const r_x = r_pt.affineCoordinates().x.toBytes(.big);
     const r = Secp256k1.scalar.Scalar.fromBytes(r_x, .big) catch unreachable;
     const z = Secp256k1.scalar.Scalar.fromBytes(digest, .big) catch unreachable;

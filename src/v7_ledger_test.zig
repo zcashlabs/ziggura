@@ -121,7 +121,7 @@ fn secp_pubkey_compressed(sk_u64: u64) [33]u8 {
     assert(sk_u64 > 0);
     var sk_le: [32]u8 = @splat(0);
     std.mem.writeInt(u64, sk_le[0..8], sk_u64, .little);
-    const pt = Secp256k1.basePoint.mul(sk_le, .little) catch unreachable;
+    const pt = @import("secp_fixture.zig").point(sk_le, .little);
     const out = pt.toCompressedSec1();
     assert(out[0] == 0x02 or out[0] == 0x03);
     return out;
@@ -146,7 +146,7 @@ fn sign_secp_der(out: *[73]u8, digest_bytes: [32]u8, sk_u64: u64, nonce_u64: u64
     var z_be: [32]u8 = undefined;
     std.mem.writeInt(u256, &z_be, z_int, .big);
     const z = Secp256k1.scalar.Scalar.fromBytes(z_be, .big) catch unreachable;
-    const r_pt = Secp256k1.basePoint.mul(k.toBytes(.little), .little) catch unreachable;
+    const r_pt = @import("secp_fixture.zig").point(k.toBytes(.little), .little);
     const r_int = std.mem.readInt(u256, &r_pt.affineCoordinates().x.toBytes(.big), .big) %
         Secp256k1.scalar.field_order;
     var r_be: [32]u8 = undefined;

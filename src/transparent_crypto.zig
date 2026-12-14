@@ -624,7 +624,7 @@ fn test_sign_digest_for_test(
     assert(!secret_key.isZero());
     assert(!nonce_k.isZero());
 
-    const r_point = Secp256k1.basePoint.mul(nonce_k.toBytes(.little), .little) catch unreachable;
+    const r_point = @import("secp_fixture.zig").point(nonce_k.toBytes(.little), .little);
     const r = reduce_u256_mod_order(r_point.affineCoordinates().x.toBytes(.big));
     assert(!r.isZero());
 
@@ -1155,7 +1155,7 @@ test "seeded property test: ECDSA roundtrip, high-S, hybrid keys, and bit-flip r
         const k = reduce_u256_mod_order(k_raw);
         if (sk.isZero() or k.isZero()) continue;
 
-        const pub_point = Secp256k1.basePoint.mul(sk.toBytes(.little), .little) catch unreachable;
+        const pub_point = @import("secp_fixture.zig").point(sk.toBytes(.little), .little);
         const sig = test_sign_digest_for_test(digest, sk, k);
         const sig_alt_s = DerSignature{ .r = sig.r, .s = sig.s.neg() };
 

@@ -239,7 +239,7 @@ fn secp_pubkey(sk_u64: u64) [33]u8 {
     assert(sk_u64 != 0);
     var sk: [32]u8 = @splat(0);
     std.mem.writeInt(u64, sk[24..32], sk_u64, .big);
-    const pt = Secp256k1.basePoint.mul(sk, .big) catch unreachable;
+    const pt = @import("secp_fixture.zig").point(sk, .big);
     const out = pt.toCompressedSec1();
     assert(out[0] == 2 or out[0] == 3);
     return out;
@@ -273,7 +273,7 @@ fn secp_sign_der(sk_u64: u64, digest: c.Hash, out: *[73]u8) []const u8 {
     @memcpy(k_seed[32..64], &digest);
     const k_hash = c.sha256d(&k_seed);
     const k = Secp256k1.scalar.Scalar.fromBytes(k_hash, .big) catch unreachable;
-    const r_pt = Secp256k1.basePoint.mul(k.toBytes(.big), .big) catch unreachable;
+    const r_pt = @import("secp_fixture.zig").point(k.toBytes(.big), .big);
     const r = Secp256k1.scalar.Scalar.fromBytes(
         r_pt.affineCoordinates().x.toBytes(.big),
         .big,
