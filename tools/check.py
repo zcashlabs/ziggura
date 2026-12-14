@@ -210,7 +210,7 @@ def parse_args(argv=None):
     )
     parser.add_argument("--long", action="store_true",
                         help="add 2x ReleaseSafe 65536-case checks (proptest all, chaos, swarm, "
-                             "propagate, simulate) and the Mainnet replay through height 1200")
+                             "propagate, simulate), Mainnet replay to height 1200 and journal cuts")
     parser.add_argument("--sockets", action="store_true",
                         help="run private loopback tools/*_test.py suites (no public peers)")
     parser.add_argument("--stock", type=Path, metavar="PATH",
@@ -268,6 +268,10 @@ def main(argv=None):
         if args.sockets:
             replay.append("--sockets")
         run_checked(replay)
+        cuts = [sys.executable, "-B", ROOT / "tools/recovery_test.py", "--bin", rel_bin]
+        if args.sockets:
+            cuts.append("--sockets")
+        run_checked(cuts)
     if args.sockets:
         print("\n=== Private Loopback Socket Suites ===", flush=True)
         for cmd in socket_commands(rel_bin):
