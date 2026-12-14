@@ -25,7 +25,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const profile = @import("profile.zig");
+const profile = @import("../../wire/root.zig").propagation.profile;
 
 /// Maximum proposer neighbours supported by one bounded `Plan`.
 pub const max_peers: usize = 16;

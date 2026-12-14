@@ -6,12 +6,12 @@ const assert = std.debug.assert;
 const p = std.posix;
 const testing = std.testing;
 const discovery_book = @import("book.zig");
-const dr = @import("record.zig");
+const dr = @import("../../wire/root.zig").discovery.record;
 const identity_store = @import("../../daemon/root.zig").identity_store;
 const local = @import("local.zig");
 const rules = @import("../../chain/root.zig").rules;
 const tls = @import("../../quic/root.zig").tls;
-const v2_hs = @import("../v2/handshake.zig");
+const v2_hs = @import("../../wire/root.zig").v2.handshake;
 const codec = @import("../../common/root.zig").codec;
 
 const base_now: u64 = 1_800_000_000;

@@ -15,7 +15,7 @@ const assert = std.debug.assert;
 const block = @import("../../../consensus/root.zig").block;
 const codec_chain = @import("../../../common/root.zig").codec;
 const rules = @import("../../../chain/root.zig").rules;
-const v2 = @import("../root.zig");
+const v2 = @import("../../../wire/root.zig").v2;
 const hdr_sync = @import("headers.zig");
 const src = @import("source.zig");
 

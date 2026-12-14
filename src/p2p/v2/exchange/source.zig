@@ -8,7 +8,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const catalog = @import("../../../storage/root.zig").catalog;
-const v2 = @import("../root.zig");
+const v2 = @import("../../../wire/root.zig").v2;
 
 /// Maximum unique locator hashes carried by Stream 5 Version 9 `SubscribeHeaders(Open)`.
 pub const max_v9_locators: usize = v2.header_sync.max_locator_hashes;

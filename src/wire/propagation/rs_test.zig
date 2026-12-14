@@ -1,5 +1,5 @@
 //! Independent known-answer, W2 exhaustive, boundary, corruption, and real-transaction tests
-//! for `src/p2p/propagation/rs.zig`.
+//! for `src/wire/propagation/rs.zig`.
 //!
 //! Provenance & Licenses:
 //! - Independent SHA-256 parity digests (`reed_solomon_simd_kats`) are copied verbatim from
@@ -9,7 +9,7 @@
 //!   `ChaCha8Rng::from_seed([seed; 32])` (`MIT OR Apache-2.0`, Rand project; D. J. Bernstein).
 //! - Real Mainnet transactions are loaded at runtime from `fixtures/nu7.zref` via
 //!   `src/audit/reference.zig`, `src/consensus/block.zig`, `src/chain/transaction.zig`, and
-//!   `src/p2p/propagation/profile.zig`.
+//!   `src/wire/propagation/profile.zig`.
 
 const std = @import("std");
 const assert = std.debug.assert;

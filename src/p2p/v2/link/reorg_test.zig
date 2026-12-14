@@ -16,7 +16,7 @@ const quic_streams = @import("../../../quic/root.zig").streams;
 const quic_wire_frame = @import("../../../quic/root.zig").frame;
 const rules = @import("../../../chain/root.zig").rules;
 const tx = @import("../../../chain/root.zig").transaction;
-const v2 = @import("../root.zig");
+const v2 = @import("../../../wire/root.zig").v2;
 const v2_link = @import("root.zig");
 
 const test_journal_id = [_]u8{0x6b} ** 16;

@@ -22,7 +22,7 @@ const assert = std.debug.assert;
 const branch = @import("../../../node/root.zig").branch;
 const catalog = @import("../../../storage/root.zig").catalog;
 const locator = @import("../locator.zig");
-const v2 = @import("../root.zig");
+const v2 = @import("../../../wire/root.zig").v2;
 const v2_exchange = @import("../exchange/root.zig");
 
 pub const Error = locator.Error || v2_exchange.Error;

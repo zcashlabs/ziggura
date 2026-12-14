@@ -4,7 +4,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const testing = std.testing;
-const profile = @import("profile.zig");
+const profile = @import("../../wire/root.zig").propagation.profile;
 const seeds = @import("seeds.zig");
 
 fn make_peer_id(tag: u8) [32]u8 {

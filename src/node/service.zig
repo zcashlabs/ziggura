@@ -16,10 +16,9 @@ const tx_lookup = @import("../storage/root.zig").tx_query;
 const Archive = @import("../storage/root.zig").tx_archive.Archive;
 const Utxos = @import("../state/root.zig").utxo_stats.Stats;
 const regtest = @import("regtest/root.zig");
-const propagation = @import("../p2p/root.zig").bp_block;
 
-pub const Error = node.Error || tx_lookup.Error || regtest.Error || admission.Error ||
-    typed_admission.Error || bridge.Error || propagation.Error || error{
+pub const Error = node.Error || tx_lookup.Error || regtest.CandidateError || admission.Error ||
+    typed_admission.Error || bridge.Error || error{
     AlreadyConfirmed,
     QueryIndexUnavailable,
     GenerateLimit,
@@ -49,7 +48,7 @@ pub fn Service(comptime Host: type) type {
         event_count: u32,
         changes: u64,
         replay_failures: u64,
-        publisher: ?*propagation.Publisher,
+        template_source: ?regtest.TemplateSource,
         utxos: ?*Utxos,
 
         pub fn init(self: *Self, host: *Host, memory: *Memory, seed: u64) Error!void {
@@ -71,7 +70,7 @@ pub fn Service(comptime Host: type) type {
             self.salt = seed;
             self.changes = 0;
             self.replay_failures = 0;
-            self.publisher = null;
+            self.template_source = null;
             self.utxos = null;
             memory.replay.reset();
             self.event_count = 0;
@@ -276,17 +275,12 @@ pub fn Service(comptime Host: type) type {
                 .tag = self.salt,
                 .nonce = self.salt ^ 0xb727aab5d9a1df90,
             };
-            if (self.publisher) |publisher| {
-                return publisher.candidate(&h.head, params, &self.pending.pool, &mem.assembly);
-            }
             const template = if (h.head.modern) &regtest.modern_template else &regtest.template;
-            const bytes = try template(
-                &h.head,
-                params,
-                &self.pending.pool,
-                &mem.assembly,
-                &mem.raw,
-            );
+            const pool = &self.pending.pool;
+            const bytes = if (self.template_source) |source|
+                try source.build(source.context, &h.head, params, pool, &mem.assembly)
+            else
+                try template(&h.head, params, pool, &mem.assembly, &mem.raw);
             assert(bytes.len <= mem.raw.len);
             assert(self.pending.stamp.same(h.index.stamp));
             return bytes;
@@ -411,4 +405,57 @@ test "optional UTXO counts stop at capacity without disabling admission or block
     try testing.expectEqualDeep(previous, restored);
     try testing.expectEqual(2, projection.rebuilds);
     try testing.expect(owner.indexed);
+}
+
+test "a detached template source leaves the same candidate and no partial publication" {
+    const testing = std.testing;
+    const journal = @import("../storage/root.zig").journal;
+    const Source = struct {
+        attempts: u32 = 0,
+
+        fn fail(
+            context: *anyopaque,
+            head: *const @import("../state/root.zig").ledger.State,
+            params: regtest.Params,
+            pending: *const txpool.Pool,
+            _: *regtest.Workspace,
+        ) regtest.CandidateError![]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            assert(head.chain.height == 0);
+            assert(pending.count == 0);
+            assert(params.nonce == params.tag ^ 0xb727aab5d9a1df90);
+            self.attempts += 1;
+            return error.CandidateChanged;
+        }
+    };
+    const alloc = testing.allocator;
+    const memory = try alloc.create(node.Trial.Memory);
+    defer alloc.destroy(memory);
+    const data = try alloc.create(Memory);
+    defer alloc.destroy(data);
+    var raw: [2 * 65536]u8 = undefined;
+    var disk = journal.FaultStore.init(raw[0..65536], raw[65536..]);
+    var host: node.Trial = undefined;
+    const now = 1_900_000_000;
+    try host.open(memory, &disk, .regtest, @splat(1), now);
+    var owner: Trial = undefined;
+    try owner.init(&host, data, 66);
+    const before = try alloc.dupe(u8, try owner.candidate());
+    defer alloc.free(before);
+    const stamp = host.index.stamp;
+    const records = host.log.record_count();
+    var source = Source{};
+    owner.template_source = .{ .context = &source, .build = Source.fail };
+    try testing.expectError(error.CandidateChanged, owner.candidate());
+    owner.template_source = null;
+    try testing.expectEqualSlices(u8, before, try owner.candidate());
+    owner.template_source = .{ .context = &source, .build = Source.fail };
+    try testing.expectError(error.CandidateChanged, owner.generate(1, now));
+    try testing.expectEqual(2, source.attempts);
+    try testing.expectEqual(records, host.log.record_count());
+    try testing.expect(host.index.stamp.same(stamp));
+    try testing.expectEqual(0, host.head.chain.height);
+    owner.template_source = null;
+    _ = try owner.generate(1, now);
+    try testing.expectEqual(1, host.head.chain.height);
 }

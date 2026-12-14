@@ -9,7 +9,7 @@
 //!   txid/auth digests), ZIP 273 (PQ transparent bundle), and ZIP 280 (NU8) (MIT License).
 //! - Local integration with `src/chain/v7/root.zig`, `src/state/v7/bridge.zig`,
 //!   `src/chain/digest.zig`, and
-//!   `src/p2p/legacy/wire.zig`.
+//!   `src/wire/legacy.zig`.
 
 const std = @import("std");
 const assert = std.debug.assert;

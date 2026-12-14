@@ -5,7 +5,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const c = @import("../../common/root.zig").codec;
 const bp = @import("block.zig");
-const wire = @import("wire.zig");
+const wire = @import("../../wire/root.zig").propagation.wire;
 const seeds = @import("seeds.zig");
 const ledger = @import("../../state/root.zig").ledger;
 

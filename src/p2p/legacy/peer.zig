@@ -4,7 +4,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const c = @import("../../common/root.zig").codec;
 const rules = @import("../../chain/root.zig").rules;
-const wire = @import("wire.zig");
+const wire = @import("../../wire/root.zig").legacy;
 
 pub const local_version: u32 = 170_200;
 pub const handshake_ms: u64 = 10_000;

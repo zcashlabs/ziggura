@@ -24,8 +24,8 @@ const assert = std.debug.assert;
 const c = @import("../common/root.zig").codec;
 const auth = @import("../quic/root.zig").auth;
 const disc_local = @import("../p2p/root.zig").discovery_local;
-const disc_rec = @import("../p2p/root.zig").discovery_record;
-const disc_wire = @import("../p2p/root.zig").discovery_wire;
+const disc_rec = @import("../wire/root.zig").discovery.record;
+const disc_wire = @import("../wire/root.zig").discovery.wire;
 const index = @import("../state/root.zig").index;
 const journal = @import("../storage/root.zig").journal;
 const link_bp = @import("../p2p/root.zig").v2_link_bp;
@@ -539,7 +539,7 @@ const PeerRig = struct {
         const mux = &self.mux;
 
         bp.init(local_id);
-        owner.publisher = &bp.mesh.publisher;
+        owner.template_source = bp.mesh.publisher.template_source();
 
         book.init(.{
             .local_node_id = local_id,

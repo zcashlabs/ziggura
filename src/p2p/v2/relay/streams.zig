@@ -9,8 +9,8 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const v2 = @import("../root.zig");
-const wire = @import("wire.zig");
+const v2 = @import("../../../wire/root.zig").v2;
+const wire = @import("../../../wire/root.zig").tx_relay;
 
 /// Default timeout to complete pairing both Data (9) and State (10) member streams.
 pub const default_setup_timeout_ms: u64 = 3_000;

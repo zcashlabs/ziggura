@@ -17,8 +17,8 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const Blake2b = std.crypto.hash.blake2.Blake2b(64);
-const digest = @import("../../../chain/root.zig").digest;
-const v2 = @import("../root.zig");
+const digest = @import("../../chain/root.zig").digest;
+const v2 = @import("root.zig");
 
 /// Control handshake capability bit negotiating Zakura `tx-relay` (`ZAKURA_CAP_TX_RELAY`).
 pub const cap_tx_relay: u64 = 1 << 11;

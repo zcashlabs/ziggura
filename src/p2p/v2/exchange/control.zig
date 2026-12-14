@@ -11,7 +11,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const rules = @import("../../../chain/root.zig").rules;
-const v2 = @import("../root.zig");
+const v2 = @import("../../../wire/root.zig").v2;
 
 /// Control stream length-prefix width in bytes (`CONTROL_LENGTH_BYTES` in Zakura `handler.rs`).
 pub const control_length_bytes: u32 = 4;

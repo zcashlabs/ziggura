@@ -5,8 +5,8 @@ const testing = std.testing;
 const assert = std.debug.assert;
 const c = @import("../../common/root.zig").codec;
 const bp = @import("block.zig");
-const body = @import("body.zig");
-const wire = @import("wire.zig");
+const body = @import("../../wire/root.zig").propagation.body;
+const wire = @import("../../wire/root.zig").propagation.wire;
 const fix = @import("../../testing/root.zig").v7_admission_fixture;
 const index = @import("../../state/root.zig").index;
 const service = @import("../../node/root.zig").service;
@@ -34,7 +34,7 @@ const Lab = struct {
         try self.owner.init(&self.host, &self.data, 99455);
         self.sender.init(@splat(52));
         self.receiver.init();
-        self.owner.publisher = &self.sender;
+        self.owner.template_source = self.sender.template_source();
         assert(self.host.head.modern);
         assert(self.sender.current(&self.host.head) == null);
     }
@@ -128,9 +128,9 @@ test "bp_block commits v7 payment, repairs a lost shard, validates and reopens" 
     const sender = &lab.sender;
     const receiver = &lab.receiver;
     const host = &lab.host;
-    owner.publisher = null;
+    owner.template_source = null;
     _ = try owner.generate(100, now);
-    owner.publisher = &lab.sender;
+    owner.template_source = lab.sender.template_source();
     const txid = try lab.payment();
     const raw = try owner.candidate();
     const slots = &sender.slots;

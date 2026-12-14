@@ -22,7 +22,7 @@ const reference = @import("../../../audit/root.zig").reference;
 const tx = @import("../../../chain/root.zig").transaction;
 const tx_lookup = @import("../../../storage/root.zig").tx_query;
 const txpool = @import("../../../mempool/root.zig").pool;
-const v2 = @import("../root.zig");
+const v2 = @import("../../../wire/root.zig").v2;
 const relay = @import("root.zig");
 
 const PoolMem = txpool.Memory(.{

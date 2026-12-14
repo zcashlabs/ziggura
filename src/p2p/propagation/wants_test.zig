@@ -3,8 +3,8 @@
 
 const std = @import("std");
 const testing = std.testing;
-const profile = @import("profile.zig");
-const wire = @import("wire.zig");
+const profile = @import("../../wire/root.zig").propagation.profile;
+const wire = @import("../../wire/root.zig").propagation.wire;
 const wants = @import("wants.zig");
 
 fn bitmap_from_slots(slots: []const u32) wire.WantBitmap {

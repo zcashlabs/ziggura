@@ -22,10 +22,10 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const codec = @import("../v2/codec.zig");
+const codec = @import("../../wire/root.zig").v2.codec;
 const discovery_book = @import("book.zig");
-const discovery_record = @import("record.zig");
-const wire = @import("wire.zig");
+const discovery_record = @import("../../wire/root.zig").discovery.record;
+const wire = @import("../../wire/root.zig").discovery.wire;
 const quic_streams = @import("../../quic/root.zig").streams;
 
 pub const Book = discovery_book.Book(64);

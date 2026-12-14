@@ -12,8 +12,8 @@ const auth = @import("../../quic/root.zig").auth;
 const quic_streams = @import("../../quic/root.zig").streams;
 const quic_frame = @import("../../quic/root.zig").frame;
 const discovery_book = @import("book.zig");
-const discovery_record = @import("record.zig");
-const wire = @import("wire.zig");
+const discovery_record = @import("../../wire/root.zig").discovery.record;
+const wire = @import("../../wire/root.zig").discovery.wire;
 const ds = @import("session.zig");
 
 const test_now_s: u64 = 1_700_000_000;

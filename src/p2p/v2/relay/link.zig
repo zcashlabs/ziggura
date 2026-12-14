@@ -29,7 +29,7 @@ const node = @import("../../../node/root.zig").host;
 const quic_streams = @import("../../../quic/root.zig").streams;
 const service = @import("../../../node/root.zig").service;
 const txpool = @import("../../../mempool/root.zig").pool;
-const v2 = @import("../root.zig");
+const v2 = @import("../../../wire/root.zig").v2;
 const v2_relay = @import("root.zig");
 
 pub const mux_helpers = @import("link_mux.zig");

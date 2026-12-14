@@ -8,11 +8,11 @@
 
 const std = @import("std");
 const testing = std.testing;
-const codec = @import("../v2/codec.zig");
+const codec = @import("../../wire/root.zig").v2.codec;
 const quic_streams = @import("../../quic/root.zig").streams;
 const quic_frame = @import("../../quic/root.zig").frame;
-const profile = @import("profile.zig");
-const wire = @import("wire.zig");
+const profile = @import("../../wire/root.zig").propagation.profile;
+const wire = @import("../../wire/root.zig").propagation.wire;
 const bp_channels = @import("channels.zig");
 
 const mainnet_block_0 = @embedFile("../../testdata/mainnet/main-0.bin");

@@ -24,7 +24,7 @@
 //! - Local pool, index, admission, and v2 codec integration: `src/mempool/pool.zig`,
 //!   `src/storage/transactions/lookup.zig`,
 //!   `src/mempool/admission.zig`, `src/chain/transaction.zig`, `src/chain/digest.zig`,
-//!   `src/p2p/v2/root.zig`.
+//!   `src/wire/v2/root.zig`.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -35,9 +35,9 @@ const index = @import("../../../state/root.zig").index;
 const ledger = @import("../../../state/root.zig").ledger;
 const tx_lookup = @import("../../../storage/root.zig").tx_query;
 const txpool = @import("../../../mempool/root.zig").pool;
-const v2 = @import("../root.zig");
+const v2 = @import("../../../wire/root.zig").v2;
 
-pub const wire = @import("wire.zig");
+pub const wire = @import("../../../wire/root.zig").tx_relay;
 pub const streams = @import("streams.zig");
 pub const state = @import("state.zig");
 

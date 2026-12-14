@@ -40,6 +40,23 @@ pub const Error = c.Error || funding.Error || difficulty.Error || txpool.Error |
     UnsupportedBpCommitment,
 };
 
+pub const CandidateError = Error || @import("../../consensus/root.zig").headers.Error ||
+    @import("../../wire/root.zig").propagation.BlockError;
+
+/// An optional assembler can retain a candidate and supply a commitment for its coinbase.
+/// The caller keeps context alive until detach. Returned bytes are borrowed through the
+/// next assembly. Selection and durable acceptance remain with the node.
+pub const TemplateSource = struct {
+    context: *anyopaque,
+    build: *const fn (
+        context: *anyopaque,
+        parent: *const ledger.State,
+        params: Params,
+        pending: *const txpool.Pool,
+        work: *Workspace,
+    ) CandidateError![]const u8,
+};
+
 pub const Params = struct {
     nonce: u64,
     tag: u64,

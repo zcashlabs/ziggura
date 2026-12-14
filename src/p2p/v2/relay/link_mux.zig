@@ -15,7 +15,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const quic_streams = @import("../../../quic/root.zig").streams;
-const v2 = @import("../root.zig");
+const v2 = @import("../../../wire/root.zig").v2;
 const v2_relay = @import("root.zig");
 
 /// Maximum outbound frame byte length staged in `Adapter.tx_buf` (covers full 2 MiB `Tx`).

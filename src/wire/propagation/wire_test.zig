@@ -1,5 +1,5 @@
-//! Strict protocol tests and known-answer vectors for `src/p2p/propagation/wire.zig` and
-//! `src/p2p/propagation/profile.zig`.
+//! Strict protocol tests and known-answer vectors for `src/wire/propagation/wire.zig` and
+//! `src/wire/propagation/profile.zig`.
 //!
 //! Covers 21-byte multi-stream `SessionPrelude`, `WantBitmap`, byte-exact KATs for all 7 BPv1
 //! stream-v2 messages (Control kind 11 & Data kind 12), real mainnet genesis block header/coinbase

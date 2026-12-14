@@ -2,9 +2,9 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const c = @import("../../../common/root.zig").codec;
-const v2 = @import("../root.zig");
+const v2 = @import("../../../wire/root.zig").v2;
 const ex = @import("../exchange/root.zig");
-const wire = @import("../../propagation/wire.zig");
+const wire = @import("../../../wire/root.zig").propagation.wire;
 const bp = @import("../../propagation/session.zig");
 const streams = @import("../../../quic/root.zig").streams;
 

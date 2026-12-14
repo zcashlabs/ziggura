@@ -212,8 +212,8 @@ const Link = struct {
     }
 };
 
-fn vers_address(address: net.Address) @import("../p2p/root.zig").wire.NetAddr {
-    const Addr = @import("../p2p/root.zig").wire.NetAddr;
+fn vers_address(address: net.Address) @import("../wire/root.zig").legacy.NetAddr {
+    const Addr = @import("../wire/root.zig").legacy.NetAddr;
     const port = address.getPort();
     assert(port != 0);
     if (address.any.family == posix.AF.INET) {

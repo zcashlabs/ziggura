@@ -12,6 +12,7 @@ test {
     _ = zakura.mempool;
     _ = zakura.node;
     _ = zakura.quic;
+    _ = zakura.wire;
     _ = zakura.p2p;
     _ = zakura.rpc;
     _ = zakura.daemon;

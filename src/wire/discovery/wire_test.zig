@@ -1,4 +1,4 @@
-//! Tests for `src/p2p/discovery/wire.zig` (Stream 4, Version 2 native Zakura discovery codec).
+//! Tests for `src/wire/discovery/wire.zig` (Stream 4, Version 2 native Zakura discovery codec).
 //!
 //! Covers stream preludes, byte-exact known-answer vectors for all 5 message types and 3 known
 //! service summaries plus opaque tags, real signed records via `discovery_record.sign`, boundary

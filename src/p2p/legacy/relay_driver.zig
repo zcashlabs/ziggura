@@ -27,12 +27,12 @@
 //!   behavior (`zakura-network/src/{constants.rs,peer/connection.rs}`, MIT OR Apache-2.0).
 //! - Local composition boundaries: `src/p2p/legacy/driver.zig`, `src/node/service.zig`,
 //!   `src/p2p/legacy/peer.zig`,
-//!   `src/p2p/legacy/sync.zig`, `src/p2p/legacy/wire.zig`, `src/p2p/legacy/tx_relay.zig`,
+//!   `src/p2p/legacy/sync.zig`, `src/wire/legacy.zig`, `src/p2p/legacy/tx_relay.zig`,
 //!   `src/mempool/pool.zig`.
 const std = @import("std");
 const assert = std.debug.assert;
 const c = @import("../../common/root.zig").codec;
-const wire = @import("wire.zig");
+const wire = @import("../../wire/root.zig").legacy;
 const peer = @import("peer.zig");
 const discovery = @import("discovery.zig");
 const sync = @import("sync.zig");

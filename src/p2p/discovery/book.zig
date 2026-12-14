@@ -8,7 +8,7 @@
 //!
 //! Provenance: Zakura discovery v2 (`zakura-network/src/zakura/discovery/{protocol,wire,state}.rs`,
 //! MIT OR Apache-2.0): 600s epoch, `"ZkDiscWindowV1__"`, 32-record / 67,562-byte response caps,
-//! RFC 1918/3849/3879/4193/5737/6598/6890 address filters, and `src/p2p/discovery/record.zig`.
+//! RFC 1918/3849/3879/4193/5737/6598/6890 address filters, and `src/wire/discovery/record.zig`.
 //! Zero heap allocation, zero I/O, zero dialing, zero recursion, pointer-only state handling.
 
 const std = @import("std");
@@ -96,9 +96,9 @@ pub const SelectResult = struct {
     epoch: u64 = 0,
 };
 
-/// Production `Book(capacity)` bound directly to `src/p2p/discovery/record.zig`.
+/// Production `Book(capacity)` bound directly to `src/wire/discovery/record.zig`.
 pub fn Book(comptime capacity: u16) type {
-    return BookWith(@import("record.zig"), capacity);
+    return BookWith(@import("../../wire/root.zig").discovery.record, capacity);
 }
 
 /// Generic bounded discovery book parameterized over a `discovery_record`-compatible module.

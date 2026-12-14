@@ -24,7 +24,7 @@
 //! - Zakura Stream 5 v9 `Status` / `SubscribeHeaders` / `Headers` / `HeadersOutcome`
 //!   semantics and caps (`max_locator_hashes = 13`, `max_subscriptions = 1`): stock Zakura
 //!   (`zakura-network/src/zakura/header_sync/v9`, MIT / Apache-2.0) and local
-//!   `src/p2p/v2/root.zig`.
+//!   `src/wire/v2/root.zig`.
 //! - Reorg depth bound (`branch.depth_max = 100`), replacement ceiling
 //!   (`journal.replacement_max = 160`), and Zcash difficulty/PoW rules: Zcash Protocol
 //!   Specification (Electric Coin Company, CC-BY-SA-4.0 / Zcash ZIPs MIT) and local
@@ -42,7 +42,7 @@ const headers = @import("../../consensus/root.zig").headers;
 const journal = @import("../../storage/root.zig").journal;
 const pow = @import("../../consensus/root.zig").pow;
 const rules = @import("../../chain/root.zig").rules;
-const v2 = @import("root.zig");
+const v2 = @import("../../wire/root.zig").v2;
 const ctrl = @import("exchange/control.zig");
 
 pub const default_max_depth: u32 = branch.depth_max;

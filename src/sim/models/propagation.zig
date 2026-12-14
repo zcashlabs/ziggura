@@ -1,5 +1,5 @@
 //! Deterministic property model for authenticated Zakura BPv1 W2 block-body propagation
-//! through `src/p2p/propagation/body.zig` against an independent raw payload oracle.
+//! through `src/wire/propagation/body.zig` against an independent raw payload oracle.
 //!
 //! Exercises packet loss (systematic, parity, tail, and mixed drops), arbitrary reordering,
 //! valid duplication, payload/proof/index corruption, mid-collection state resets, empty
@@ -8,8 +8,8 @@
 //! Provenance & Licenses:
 //! - BPv1 W2 single-stripe geometry and part authentication rules derived from stock Zakura
 //!   (`zakura-network/src/zakura/bpv1/{profile.rs,tree.rs,codec.rs}`, `MIT OR Apache-2.0`)
-//!   and local `src/p2p/propagation/profile.zig`, `src/p2p/propagation/tree.zig`,
-//!   `src/p2p/propagation/rs.zig`, `src/p2p/propagation/body.zig`.
+//!   and local `src/wire/propagation/profile.zig`, `src/wire/propagation/tree.zig`,
+//!   `src/wire/propagation/rs.zig`, `src/wire/propagation/body.zig`.
 //! - PRNG: `seed.Random` (SplitMix64, Steele et al. 2014, public domain / CC0).
 //! - Standalone CLI `run` / `Report` / `Failure` harness conventions match
 //!   `src/sim/models/header.zig`
@@ -20,9 +20,9 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const c = @import("../../common/root.zig").codec;
-const body_mod = @import("../../p2p/root.zig").bp_body;
-const profile = @import("../../p2p/root.zig").bp_profile;
-const tree = @import("../../p2p/root.zig").bp_tree;
+const body_mod = @import("../../wire/root.zig").propagation.body;
+const profile = @import("../../wire/root.zig").propagation.profile;
+const tree = @import("../../wire/root.zig").propagation.tree;
 const Random = @import("../../common/root.zig").seed.Random;
 const Hasher = std.crypto.hash.blake2.Blake2b256;
 

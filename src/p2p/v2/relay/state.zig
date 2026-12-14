@@ -11,7 +11,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const txpool = @import("../../../mempool/root.zig").pool;
-const wire = @import("wire.zig");
+const wire = @import("../../../wire/root.zig").tx_relay;
 
 /// Stock Zakura request-window and deadline constants.
 pub const initial_window: u16 = 5;

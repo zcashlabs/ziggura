@@ -11,7 +11,7 @@
 //!   bpv1/wire.rs,handler/service_session.rs,handler/service_session/state.rs}`, MIT OR
 //!   Apache-2.0).
 //! - QUIC stream IDs, flow-control backpressure, and reset handling follow RFC 9000 §§2.1–4.6
-//!   (IETF Simplified BSD) via local `src/quic/streams.zig` and `src/p2p/propagation/wire.zig`.
+//!   (IETF Simplified BSD) via local `src/quic/streams.zig` and `src/wire/propagation/wire.zig`.
 //!
 //! Integration contract:
 //! - Activate only when `ControlHello`/`ControlAck` mutually negotiate `bp_wire.capability`
@@ -26,8 +26,8 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const codec = @import("../v2/codec.zig");
-const wire = @import("wire.zig");
+const codec = @import("../../wire/root.zig").v2.codec;
+const wire = @import("../../wire/root.zig").propagation.wire;
 const quic_streams = @import("../../quic/root.zig").streams;
 
 pub const Role = quic_streams.Role;

@@ -69,7 +69,7 @@ const testing = std.testing;
 
 test {
     // Pull in unit tests from all owned v2 submodules when running `tools/zig test
-    // src/p2p/v2/root.zig`.
+    // src/wire/v2/root.zig`.
     testing.refAllDecls(codec);
     testing.refAllDecls(handshake);
     testing.refAllDecls(block_sync);

@@ -12,7 +12,7 @@ const testing = std.testing;
 const disc = @import("discovery.zig");
 const peer_book = @import("../peers/book.zig");
 const seed_rng = @import("../../common/root.zig").seed;
-const wire = @import("wire.zig");
+const wire = @import("../../wire/root.zig").legacy;
 
 const now_base: u32 = 1_760_000_000;
 

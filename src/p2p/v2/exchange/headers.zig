@@ -14,7 +14,7 @@ const block = @import("../../../consensus/root.zig").block;
 const codec_chain = @import("../../../common/root.zig").codec;
 const headers = @import("../../../consensus/root.zig").headers;
 const rules = @import("../../../chain/root.zig").rules;
-const v2 = @import("../root.zig");
+const v2 = @import("../../../wire/root.zig").v2;
 const ctrl = @import("control.zig");
 const src = @import("source.zig");
 

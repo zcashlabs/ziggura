@@ -16,8 +16,8 @@
 //! Provenance:
 //! - Zakura BPv1 mesh coordination and wire framing: `src/p2p/propagation/mesh.zig`,
 //!   `src/p2p/propagation/block.zig`,
-//!   `src/p2p/propagation/wire.zig`, `src/p2p/propagation/seeds.zig`,
-//!   `src/p2p/propagation/commitment.zig` (MIT OR Apache-2.0).
+//!   `src/wire/propagation/wire.zig`, `src/p2p/propagation/seeds.zig`,
+//!   `src/wire/propagation/commitment.zig` (MIT OR Apache-2.0).
 //! - Clean-room Zig test suite for `zakura-zig`. Zero sockets, zero wall-clock reads.
 
 const std = @import("std");
@@ -26,10 +26,10 @@ const assert = std.debug.assert;
 const c = @import("../../common/root.zig").codec;
 const block = @import("../../consensus/root.zig").block;
 const bp = @import("block.zig");
-const body = @import("body.zig");
-const bp_commit = @import("commitment.zig");
+const body = @import("../../wire/root.zig").propagation.body;
+const bp_commit = @import("../../wire/root.zig").propagation.commitment;
 const mesh_mod = @import("mesh.zig");
-const wire = @import("wire.zig");
+const wire = @import("../../wire/root.zig").propagation.wire;
 const fix = @import("../../testing/root.zig").v7_admission_fixture;
 const index = @import("../../state/root.zig").index;
 const journal = @import("../../storage/root.zig").journal;
@@ -69,7 +69,7 @@ const Peer = struct {
         try self.owner.init(&self.host, &self.data, salt);
         const mesh = &self.mesh;
         mesh.init(@splat(tag));
-        self.owner.publisher = &mesh.publisher;
+        self.owner.template_source = mesh.publisher.template_source();
         assert(self.host.head.modern == modern);
         assert(mesh.claim == null);
     }
@@ -221,9 +221,9 @@ test "bp_mesh: positive parity recovery, proposer seed plan, and relay forwardin
     const rm = &receiver.mesh;
 
     // Advance both peers to height 100 so height 101 can spend block 1's mature coinbase.
-    proposer.owner.publisher = null;
+    proposer.owner.template_source = null;
     _ = try proposer.owner.generate(100, base_now);
-    proposer.owner.publisher = &pm.publisher;
+    proposer.owner.template_source = pm.publisher.template_source();
     try receiver.sync_from(proposer, 1);
 
     const txid = try proposer.submit_multipart_payment();
@@ -336,9 +336,9 @@ test "bp_mesh: competing chain, wrong parent, stale claim fallback, and guards" 
     const rm = &receiver.mesh;
 
     // Sync all three peers to height 100.
-    proposer.owner.publisher = null;
+    proposer.owner.template_source = null;
     _ = try proposer.owner.generate(100, base_now);
-    proposer.owner.publisher = &pm.publisher;
+    proposer.owner.template_source = pm.publisher.template_source();
     try rival.sync_from(proposer, 1);
     try receiver.sync_from(proposer, 1);
 
@@ -439,9 +439,9 @@ test "bp_mesh: deadline expiration, retired id deferral, and unchanged ledger st
     const pm = &proposer.mesh;
     const rm = &receiver.mesh;
 
-    proposer.owner.publisher = null;
+    proposer.owner.template_source = null;
     _ = try proposer.owner.generate(100, base_now);
-    proposer.owner.publisher = &pm.publisher;
+    proposer.owner.template_source = pm.publisher.template_source();
     try receiver.sync_from(proposer, 1);
 
     _ = try proposer.submit_multipart_payment();
@@ -510,9 +510,9 @@ test "bp_mesh: bad codeword and publish rejection fall back to ordinary sync" {
     const rm = &receiver.mesh;
     const publisher = &pm.publisher;
 
-    proposer.owner.publisher = null;
+    proposer.owner.template_source = null;
     _ = try proposer.owner.generate(100, base_now);
-    proposer.owner.publisher = publisher;
+    proposer.owner.template_source = publisher.template_source();
     try receiver.sync_from(proposer, 1);
 
     _ = try proposer.submit_multipart_payment();

@@ -19,7 +19,7 @@ const assert = std.debug.assert;
 const block = @import("../../../consensus/root.zig").block;
 const catalog = @import("../../../storage/root.zig").catalog;
 const rules = @import("../../../chain/root.zig").rules;
-const v2 = @import("../root.zig");
+const v2 = @import("../../../wire/root.zig").v2;
 
 pub const control = @import("control.zig");
 pub const header_sync = @import("headers.zig");

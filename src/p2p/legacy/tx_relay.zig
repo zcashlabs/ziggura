@@ -23,7 +23,7 @@
 //! - Per-peer request timeout (`20s`), consolidated trailing `notfound` after `tx` batches, empty
 //!   `inv` reply to empty `mempool`, and tx-inventory batch caps: stock Zakura / Zebra P2P
 //!   behavior (`zakura-network/src/{constants.rs,peer/connection.rs}`, MIT OR Apache-2.0).
-//! - Local wire, pool, and lookup integration: `src/p2p/legacy/wire.zig`,
+//! - Local wire, pool, and lookup integration: `src/wire/legacy.zig`,
 //!   `src/p2p/legacy/peer.zig`, `src/mempool/pool.zig`,
 //!   `src/storage/transactions/lookup.zig`, `src/storage/catalog.zig`,
 //!   `src/chain/transaction.zig`, `src/chain/digest.zig`,
@@ -33,7 +33,7 @@ const assert = std.debug.assert;
 const c = @import("../../common/root.zig").codec;
 const tx = @import("../../chain/root.zig").transaction;
 const digest = @import("../../chain/root.zig").digest;
-const wire = @import("wire.zig");
+const wire = @import("../../wire/root.zig").legacy;
 const peer = @import("peer.zig");
 const txpool = @import("../../mempool/root.zig").pool;
 const tx_lookup = @import("../../storage/root.zig").tx_query;

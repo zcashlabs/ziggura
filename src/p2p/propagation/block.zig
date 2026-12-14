@@ -5,10 +5,10 @@ const std = @import("std");
 const assert = std.debug.assert;
 const c = @import("../../common/root.zig").codec;
 const block = @import("../../consensus/root.zig").block;
-const body = @import("body.zig");
-const bp = @import("commitment.zig");
-const profile = @import("profile.zig");
-const wire = @import("wire.zig");
+const body = @import("../../wire/root.zig").propagation.body;
+const bp = @import("../../wire/root.zig").propagation.commitment;
+const profile = @import("../../wire/root.zig").propagation.profile;
+const wire = @import("../../wire/root.zig").propagation.wire;
 const headers = @import("../../consensus/root.zig").headers;
 const ledger = @import("../../state/root.zig").ledger;
 const rules = @import("../../chain/root.zig").rules;
@@ -16,14 +16,7 @@ const regtest = @import("../../node/root.zig").regtest;
 const txpool = @import("../../mempool/root.zig").pool;
 const BlockTx = @import("../../consensus/root.zig").block_transaction.BlockTx;
 
-pub const Error = body.Error || bp.Error || headers.Error || regtest.Error || error{
-    CandidateChanged,
-    WrongHistoryRoot,
-    WrongBlockId,
-    BadPathLength,
-    NoMetadata,
-    WrongBlockLength,
-};
+pub const Error = regtest.CandidateError;
 
 pub const Phase = enum { idle, receiving, assembled, failed };
 const Path = [bp.max_path_depth]c.Hash;
@@ -321,6 +314,22 @@ pub const Publisher = struct {
         const second = &slots[1];
         assert(first.phase == .idle);
         assert(second.phase == .idle);
+    }
+
+    /// Borrow this publisher for the lifetime of the service attachment.
+    pub fn template_source(self: *Publisher) regtest.TemplateSource {
+        return .{ .context = self, .build = build_template };
+    }
+
+    fn build_template(
+        context: *anyopaque,
+        parent: *const ledger.State,
+        params: regtest.Params,
+        pending: *const txpool.Pool,
+        work: *regtest.Workspace,
+    ) Error![]const u8 {
+        const self: *Publisher = @ptrCast(@alignCast(context));
+        return self.candidate(parent, params, pending, work);
     }
 
     pub fn candidate(

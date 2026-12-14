@@ -9,13 +9,13 @@
 //!   `decision-3`, `bpv1-31`) are derived from stock Zakura (`docs/specs/bpv1.md` §3/§5 and
 //!   `zakura-network/src/zakura/bpv1/{peer,close,wire}.rs`, MIT OR Apache-2.0).
 //! - Clean-room TigerStyle Zig: zero heap allocation, zero recursion, zero I/O, transport-agnostic
-//!   pure bounded state machines reusing `src/p2p/propagation/wire.zig` and
-//!   `src/p2p/propagation/profile.zig` directly.
+//!   pure bounded state machines reusing `src/wire/propagation/wire.zig` and
+//!   `src/wire/propagation/profile.zig` directly.
 
 const std = @import("std");
 const assert = std.debug.assert;
-const profile = @import("profile.zig");
-const wire = @import("wire.zig");
+const profile = @import("../../wire/root.zig").propagation.profile;
+const wire = @import("../../wire/root.zig").propagation.wire;
 
 /// Maximum live `Want` reservations held by a requester (`MAX_WANTS_INFLIGHT = 64`).
 pub const max_client_wants: u32 = wire.max_wants_inflight;

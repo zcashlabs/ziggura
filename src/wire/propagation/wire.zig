@@ -11,7 +11,7 @@
 //!   Zakura (`zakura-network/src/zakura/bpv1/{wire,profile}.rs`, MIT OR Apache-2.0).
 //! - Multi-stream `SessionPrelude` (`13`-byte `v2_codec.StreamPrelude` + `8`-byte LE `wire_id`)
 //!   follows stock Zakura `handler/service_session.rs` (MIT OR Apache-2.0) and
-//!   `src/p2p/v2/codec.zig`.
+//!   `src/wire/v2/codec.zig`.
 //! - Clean-room TigerStyle Zig: zero heap allocation, zero recursion, zero I/O, zero-copy views
 //!   over caller-provided frame buffers, and no cyclic dependency on `bp_commitment.zig`.
 

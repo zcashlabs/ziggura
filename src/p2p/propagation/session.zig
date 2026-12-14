@@ -3,9 +3,9 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const c = @import("../../common/root.zig").codec;
-const wire = @import("wire.zig");
+const wire = @import("../../wire/root.zig").propagation.wire;
 const bp = @import("block.zig");
-const body = @import("body.zig");
+const body = @import("../../wire/root.zig").propagation.body;
 const channels = @import("channels.zig");
 const peer = @import("peer.zig");
 const wants = @import("wants.zig");
@@ -263,7 +263,7 @@ pub const Session = struct {
         assert(v.received & bit == 0);
         if (b.phase == .assembled) {
             // Ordered push traffic can cross a BlockDone. Check late proofs as well.
-            try @import("tree.zig").verify_part(
+            try @import("../../wire/root.zig").propagation.tree.verify_part(
                 parts.coding,
                 parts.root,
                 p.index,

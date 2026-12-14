@@ -13,10 +13,10 @@ const testing = std.testing;
 const block_mod = @import("block.zig");
 const mesh = @import("mesh.zig");
 const peer = @import("peer.zig");
-const profile = @import("profile.zig");
+const profile = @import("../../wire/root.zig").propagation.profile;
 const seeds = @import("seeds.zig");
 const wants = @import("wants.zig");
-const wire = @import("wire.zig");
+const wire = @import("../../wire/root.zig").propagation.wire;
 
 const Block = block_mod.Block;
 const Mask = mesh.Mask;

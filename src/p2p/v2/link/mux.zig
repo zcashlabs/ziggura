@@ -12,7 +12,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const quic_streams = @import("../../../quic/root.zig").streams;
-const v2 = @import("../root.zig");
+const v2 = @import("../../../wire/root.zig").v2;
 const v2_exchange = @import("../exchange/root.zig");
 
 /// Maximum outbound frame byte length staged in `PendingTx` (covers Stream 5 and Stream 6).

@@ -13,7 +13,7 @@ const locator = @import("locator.zig");
 const pow = @import("../../consensus/root.zig").pow;
 const reference = @import("../../audit/root.zig").reference;
 const rules = @import("../../chain/root.zig").rules;
-const v2 = @import("root.zig");
+const v2 = @import("../../wire/root.zig").v2;
 const v2_hdr = @import("exchange/headers.zig");
 const v2_src = @import("exchange/source.zig");
 

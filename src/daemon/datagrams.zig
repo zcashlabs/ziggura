@@ -82,12 +82,12 @@ pub const Endpoint = struct {
         const owner = dial.owner;
         if (!owner.host.head.modern) return error.ModernRegtestOnly;
         assert(self.hub.count() == 0);
-        assert(owner.publisher == null);
+        assert(owner.template_source == null);
         const storage = &self.propagation;
         const identity = &self.identity;
         storage.init(identity.node_id);
         const shared = &storage.mesh;
-        owner.publisher = &shared.publisher;
+        owner.template_source = shared.publisher.template_source();
         self.hub.propagation = storage;
         self.dial.propagation = storage;
     }

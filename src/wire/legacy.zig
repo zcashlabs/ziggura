@@ -1038,16 +1038,16 @@ test "frame truncation, streaming multi-frame decode, checksum, and payload caps
 
 test "real mainnet blocks 0 through 9 frame round-trip" {
     const blocks = [_][]const u8{
-        @embedFile("../../testdata/mainnet/main-0.bin"),
-        @embedFile("../../testdata/mainnet/main-1.bin"),
-        @embedFile("../../testdata/mainnet/main-2.bin"),
-        @embedFile("../../testdata/mainnet/main-3.bin"),
-        @embedFile("../../testdata/mainnet/main-4.bin"),
-        @embedFile("../../testdata/mainnet/main-5.bin"),
-        @embedFile("../../testdata/mainnet/main-6.bin"),
-        @embedFile("../../testdata/mainnet/main-7.bin"),
-        @embedFile("../../testdata/mainnet/main-8.bin"),
-        @embedFile("../../testdata/mainnet/main-9.bin"),
+        @embedFile("../testdata/mainnet/main-0.bin"),
+        @embedFile("../testdata/mainnet/main-1.bin"),
+        @embedFile("../testdata/mainnet/main-2.bin"),
+        @embedFile("../testdata/mainnet/main-3.bin"),
+        @embedFile("../testdata/mainnet/main-4.bin"),
+        @embedFile("../testdata/mainnet/main-5.bin"),
+        @embedFile("../testdata/mainnet/main-6.bin"),
+        @embedFile("../testdata/mainnet/main-7.bin"),
+        @embedFile("../testdata/mainnet/main-8.bin"),
+        @embedFile("../testdata/mainnet/main-9.bin"),
     };
 
     var buffer: [4096]u8 = undefined;

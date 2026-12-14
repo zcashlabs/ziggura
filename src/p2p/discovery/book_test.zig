@@ -1,5 +1,5 @@
 //! Unit, integration, and property tests for `src/p2p/discovery/book.zig`.
-//! Exercises both `Book(capacity)` against the real `src/p2p/discovery/record.zig` (dual Ed25519 +
+//! Exercises both `Book(capacity)` against the real `src/wire/discovery/record.zig` (dual Ed25519 +
 //! FIPS 204 ML-DSA-65 signatures via `quic_tls_auth.ZakuraIdentity`) and `BookWith(MockRecordMod)`
 //! for high-count disclosure-budget, rotation, eviction, and seeded property tests.
 
@@ -8,7 +8,7 @@ const assert = std.debug.assert;
 const testing = std.testing;
 const Ed25519 = std.crypto.sign.Ed25519;
 const auth = @import("../../quic/root.zig").auth;
-const drec = @import("record.zig");
+const drec = @import("../../wire/root.zig").discovery.record;
 const db = @import("book.zig");
 
 const MockRecordMod = struct {

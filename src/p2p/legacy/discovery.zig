@@ -1,6 +1,6 @@
 //! Protocol-correct, bounded legacy Zcash TCP `getaddr` and `addr` peer discovery.
 //!
-//! Pure sans-I/O Zig implementation reusing `src/p2p/legacy/wire.zig` (legacy TCP framing and
+//! Pure sans-I/O Zig implementation reusing `src/wire/legacy.zig` (legacy TCP framing and
 //! CompactSize)
 //! and `src/p2p/peers/book.zig` (`Endpoint`, `IpAddr`, `Scope`, canonical address validation).
 //! Zero sockets, zero heap allocation, zero recursion, zero IP auto-dial, and strict separation
@@ -32,7 +32,7 @@ const assert = std.debug.assert;
 const peer = @import("peer.zig");
 const peer_book = @import("../peers/book.zig");
 const seed_rng = @import("../../common/root.zig").seed;
-const wire = @import("wire.zig");
+const wire = @import("../../wire/root.zig").legacy;
 
 pub const Endpoint = peer_book.Endpoint;
 pub const IpAddr = peer_book.IpAddr;

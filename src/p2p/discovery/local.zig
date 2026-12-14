@@ -12,7 +12,7 @@
 //!   and store-before-publish ordering derived from stock Zakura (`zakura-network` discovery
 //!   `protocol.rs`, `state.rs`, `sequence_file.rs`; MIT OR Apache-2.0).
 //! - Hardened file-I/O invariants patterned on local `src/daemon/identity_store.zig`; network/chain
-//!   context matches `src/p2p/v2/handshake.zig` / `src/p2p/v2/exchange/control.zig` /
+//!   context matches `src/wire/v2/handshake.zig` / `src/p2p/v2/exchange/control.zig` /
 //!   `src/p2p/v2/link/root.zig`.
 
 const std = @import("std");
@@ -20,12 +20,12 @@ const assert = std.debug.assert;
 const p = std.posix;
 const c = @import("../../common/root.zig").codec;
 const discovery_book = @import("book.zig");
-const record = @import("record.zig");
+const record = @import("../../wire/root.zig").discovery.record;
 const rules = @import("../../chain/root.zig").rules;
 const tls = @import("../../quic/root.zig").tls;
 const v2_control = @import("../v2/exchange/control.zig");
-const v2_handshake = @import("../v2/handshake.zig");
-const v2_relay_wire = @import("../v2/relay/wire.zig");
+const v2_handshake = @import("../../wire/root.zig").v2.handshake;
+const v2_relay_wire = @import("../../wire/root.zig").tx_relay;
 
 /// Default discovery book capacity owned by the daemon.
 pub const book_capacity: u16 = 64;

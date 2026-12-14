@@ -9,6 +9,7 @@ pub const state = @import("state/root.zig");
 pub const mempool = @import("mempool/root.zig");
 pub const node = @import("node/root.zig");
 pub const quic = @import("quic/root.zig");
+pub const wire = @import("wire/root.zig");
 pub const p2p = @import("p2p/root.zig");
 pub const rpc = @import("rpc/root.zig");
 pub const daemon = @import("daemon/root.zig");

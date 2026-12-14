@@ -3,11 +3,11 @@
 //! An authenticated announcement can enter the book. It never authorizes a dial.
 const std = @import("std");
 const assert = std.debug.assert;
-const v2 = @import("../root.zig");
+const v2 = @import("../../../wire/root.zig").v2;
 const exchange = @import("../exchange/root.zig");
 const mux = @import("../../../quic/root.zig").streams;
 const disc = @import("../../discovery/session.zig");
-const wire = @import("../../discovery/wire.zig");
+const wire = @import("../../../wire/root.zig").discovery.wire;
 const catalog = @import("../../../storage/root.zig").catalog;
 
 pub const capability = wire.capability;

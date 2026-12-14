@@ -13,7 +13,7 @@
 //!   validation ordering derived from Zakura (`zakura-network` discovery `protocol.rs`,
 //!   `record_signature.rs`, and `wire.rs`; MIT OR Apache-2.0).
 //! - Independent cross-implementation known-answer vector verified in
-//!   `src/p2p/discovery/record_test.zig` from Zakura's `record_kat.json` (MIT OR Apache-2.0;
+//!   `src/wire/discovery/record_test.zig` from Zakura's `record_kat.json` (MIT OR Apache-2.0;
 //!   generated with Python `cryptography` 41.0.7, `hashlib`, and RustCrypto `ml-dsa` 0.1.2).
 
 const std = @import("std");
