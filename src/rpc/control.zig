@@ -44,7 +44,7 @@ const tx_archive = @import("../storage/root.zig").tx_archive;
 const txpool = @import("../mempool/root.zig").pool;
 const modern_regtest = @import("../state/root.zig").modern_regtest;
 const block_tx = @import("../consensus/root.zig").block_transaction;
-const v7_pq = @import("../state/root.zig").v7_pq;
+const utxo = @import("../state/root.zig").utxo;
 const rpc = @import("wire/root.zig");
 const json = @import("wire/json.zig");
 const v7_profile = @import("query/v7.zig");
@@ -55,8 +55,8 @@ pub const client_subversion = "/zakura-zig:0.1.0/";
 pub const protocol_version: u32 = peer.local_version;
 
 /// Strict upper bounds preventing unbounded scans over untrusted parameters or oversized tables.
-pub const max_utxo_scan_cells: u32 = 1 << 20;
-pub const max_utxo_distinct_txids: u32 = 32_768;
+pub const max_utxo_scan_cells = utxo.max_utxo_scan_cells;
+pub const max_utxo_distinct_txids = utxo.max_utxo_distinct_txids;
 pub const max_txstats_window: u32 = rpc.max_txstats_window;
 pub const default_txstats_window: u32 = 4_096;
 pub const max_blockstats_txs: u32 = 4_096;
@@ -64,18 +64,14 @@ pub const max_blockstats_prevouts: u32 = 4_096;
 pub const max_blockstats_fields: u32 = rpc.max_blockstats_filter_items;
 pub const max_params_bytes: u32 = rpc.max_blockstats_params_bytes;
 
-const utxo_txid_buckets: u32 = 65_536;
-const utxo_txid_mask: u32 = utxo_txid_buckets - 1;
-const utxo_entry_personal = "ZcashUtxoEntry01";
-pub const bogo_utxo_overhead: u64 = 50;
+const utxo_txid_buckets = utxo.utxo_txid_buckets;
+pub const bogo_utxo_overhead = utxo.bogo_utxo_overhead;
+pub const hash_utxo_entry = utxo.hash_utxo_entry;
 
 comptime {
     assert(std.math.isPowerOfTwo(utxo_txid_buckets));
     assert(utxo_txid_buckets == 2 * max_utxo_distinct_txids);
     assert(default_txstats_window <= max_txstats_window);
-    assert(utxo_entry_personal.len == 16);
-    assert(v7_pq.pq_utxo_namespace == 9);
-    assert(v7_pq.pq_lock_bytes == 34);
     assert(std.meta.fields(StatField).len == 32);
     assert(@sizeOf(Workspace) == utxo_txid_buckets * @sizeOf(u32));
 }
@@ -124,19 +120,7 @@ pub const Workspace = struct {
     }
 };
 
-/// Verified active UTXO set aggregate (`gettxoutsetinfo`).
-pub const TxOutSetInfo = struct {
-    height: u32,
-    best_block: c.Hash,
-    transactions: u32,
-    txouts: u32,
-    legacy_txouts: u32,
-    pq_txouts: u32,
-    bogosize: u64,
-    script_bytes: u64,
-    total_amount_zat: i64,
-    utxo_commitment: c.Hash,
-};
+pub const TxOutSetInfo = utxo.TxOutSetInfo;
 
 /// Selectable `getblockstats` fields (shared single source of truth with `rpc_wire`).
 pub const StatField = rpc.BlockStatField;
@@ -270,7 +254,7 @@ pub fn to_http_status(err: Error) rpc.HttpStatus {
 
 /// Returns the expected difficulty at the tip timestamp for offline callers.
 pub fn difficulty_value(head: *const ledger.State) Error!f64 {
-    try check_head_state(head);
+    try head.check_context();
     const diff = try rpc_diff.next(&head.chain, null);
     assert(std.math.isFinite(diff));
     assert(diff > 0.0);
@@ -278,7 +262,7 @@ pub fn difficulty_value(head: *const ledger.State) Error!f64 {
 }
 
 pub fn difficulty_at(head: *const ledger.State, now: u32) Error!f64 {
-    try check_head_state(head);
+    try head.check_context();
     const diff = try rpc_diff.next(&head.chain, now);
     assert(std.math.isFinite(diff));
     assert(diff > 0.0);
@@ -300,134 +284,16 @@ pub fn encode_difficulty(head: *const ledger.State, dst: []u8) Error![]const u8 
 // 2. gettxoutsetinfo (Active Legacy + PQ UTXOs Only)
 // =============================================================================
 
-/// Aggregates only active (`.present`) legacy namespace-0 and ZIP 273 PQ namespace-9 UTXOs
-/// from `index`, strictly skipping `.empty` slots, `.erased` tombstones, nullifiers, and anchors.
+/// The service uses the cached projection when available. Bound the direct scan separately.
 pub fn compute_txoutset_info(
     work: *Workspace,
     head: *const ledger.State,
     index: *const idx.Index,
 ) Error!TxOutSetInfo {
-    try check_head_state(head);
-    if (index.state == .preparing) return error.NodeStopped;
-    if (!std.mem.eql(u8, &index.stamp.tip, &head.chain.tip)) return error.IndexOutOfSync;
-    if (index.table.len > max_utxo_scan_cells) return error.ScanLimitExceeded;
-
-    @memset(&work.storage.utxo_txid_slots, 0);
-    var info: TxOutSetInfo = .{
-        .height = head.chain.height,
-        .best_block = head.chain.tip,
-        .transactions = 0,
-        .txouts = 0,
-        .legacy_txouts = 0,
-        .pq_txouts = 0,
-        .bogosize = 0,
-        .script_bytes = 0,
-        .total_amount_zat = 0,
-        .utxo_commitment = c.zero,
-    };
-    var seen_present: u32 = 0;
-    var total_amount: i128 = 0;
-    var commit_acc: u256 = 0;
-
-    for (index.table, 0..) |*cell, slot_usize| {
-        if (cell.tag != .present) continue;
-        seen_present += 1;
-        const ns = cell.key[0];
-        if (ns != 0 and ns != v7_pq.pq_utxo_namespace) continue;
-
-        try accumulate_active_utxo(
-            work,
-            index,
-            @intCast(slot_usize),
-            cell,
-            &info,
-            &total_amount,
-            &commit_acc,
-        );
-    }
-    if (seen_present != index.live) return error.CorruptIndex;
-    if (total_amount < 0 or total_amount > c.max_money) return error.SupplyOverflow;
-
-    info.total_amount_zat = @intCast(total_amount);
-    std.mem.writeInt(u256, &info.utxo_commitment, commit_acc, .little);
-    assert(info.txouts == info.legacy_txouts + info.pq_txouts);
+    const info = try utxo.scan(&work.storage.utxo_txid_slots, head, index);
+    assert(info.height == head.chain.height);
     assert(info.transactions <= info.txouts);
     return info;
-}
-
-fn accumulate_active_utxo(
-    work: *Workspace,
-    index: *const idx.Index,
-    slot: u32,
-    cell: anytype,
-    info: *TxOutSetInfo,
-    total_amount: *i128,
-    commit_acc: *u256,
-) Error!void {
-    const val = cell.value;
-    if (val.amount < 0 or val.amount > c.max_money) return error.CorruptIndex;
-    if (val.start > index.used or val.size > index.used - val.start) return error.CorruptIndex;
-    if (cell.key[0] == v7_pq.pq_utxo_namespace and val.size != v7_pq.pq_lock_bytes) {
-        return error.CorruptIndex;
-    }
-
-    const script = index.scripts[val.start..][0..val.size];
-    if (try record_utxo_txid(work, index, slot, info.transactions)) {
-        info.transactions += 1;
-    }
-    info.txouts += 1;
-    if (cell.key[0] == 0) info.legacy_txouts += 1 else info.pq_txouts += 1;
-    info.script_bytes += val.size;
-    info.bogosize += bogo_utxo_overhead + val.size;
-    total_amount.* += val.amount;
-    if (total_amount.* > c.max_money) return error.SupplyOverflow;
-
-    const entry_hash = hash_utxo_entry(&cell.key, val.height, val.coinbase, val.amount, script);
-    commit_acc.* +%= std.mem.readInt(u256, &entry_hash, .little);
-    assert(info.txouts >= info.transactions);
-    assert(info.bogosize >= info.script_bytes);
-}
-
-fn record_utxo_txid(
-    work: *Workspace,
-    index: *const idx.Index,
-    slot: u32,
-    current_distinct: u32,
-) Error!bool {
-    assert(slot < index.table.len);
-    const txid = index.table[slot].key[1..33];
-    var bucket = hash_txid_32(txid) & utxo_txid_mask;
-    const slots = &work.storage.utxo_txid_slots;
-    for (0..utxo_txid_buckets) |_| {
-        const cur = slots[bucket];
-        if (cur == 0) {
-            if (current_distinct >= max_utxo_distinct_txids) return error.ScanLimitExceeded;
-            slots[bucket] = slot + 1;
-            return true;
-        }
-        const prev_slot = cur - 1;
-        assert(prev_slot < index.table.len);
-        if (std.mem.eql(u8, index.table[prev_slot].key[1..33], txid)) return false;
-        bucket = (bucket + 1) & utxo_txid_mask;
-    }
-    return error.ScanLimitExceeded;
-}
-
-pub fn hash_utxo_entry(
-    key: *const idx.Key,
-    height: u32,
-    coinbase: bool,
-    amount: i64,
-    script: []const u8,
-) c.Hash {
-    var meta: [13]u8 = undefined;
-    std.mem.writeInt(u32, meta[0..4], height, .little);
-    meta[4] = @intFromBool(coinbase);
-    std.mem.writeInt(i64, meta[5..13], amount, .little);
-    const h = c.digest(utxo_entry_personal, .{ key, &meta, script });
-    assert(h.len == 32);
-    assert(key[0] == 0 or key[0] == v7_pq.pq_utxo_namespace);
-    return h;
 }
 
 /// Encodes `gettxoutsetinfo` as a canonical server JSON object into `dst`.
@@ -1395,7 +1261,7 @@ pub fn compute_mempool_info(
     head: *const ledger.State,
     pending: *const txpool.Pool,
 ) Error!MempoolInfo {
-    try check_head_state(head);
+    try head.check_context();
     const stats = pending.stats();
     const slot_size: u64 = @sizeOf(@TypeOf(pending.slots[0]));
     const conflict_size: u64 = @sizeOf(@TypeOf(pending.conflict_nodes[0]));
@@ -1471,7 +1337,7 @@ pub fn compute_network_info(
     peers: []const rpc.PeerInfo,
     opts: NetworkOptions,
 ) Error!NetworkInfo {
-    try check_head_state(head);
+    try head.check_context();
     var in_count: u32 = 0;
     var out_count: u32 = 0;
     for (peers) |*p| {
@@ -1555,17 +1421,8 @@ fn write_network_info_json(w: *json.Writer, info: *const NetworkInfo) json.Error
 // Shared Validation & Arithmetic Helpers
 // =============================================================================
 
-fn check_head_state(head: *const ledger.State) Error!void {
-    if (head.modern and head.chain.network != .regtest) return error.InvalidProfile;
-    if (head.chain.count == 0 or head.chain.count > difficulty.need_history) {
-        return error.MissingChainState;
-    }
-    assert(!head.modern or head.chain.network == .regtest);
-    assert(head.chain.count >= 1);
-}
-
 fn check_head_and_catalog(head: *const ledger.State, cat: *const catalog.Catalog) Error!void {
-    try check_head_state(head);
+    try head.check_context();
     if (cat.network != head.chain.network) return error.InvalidProfile;
     if (cat.height != head.chain.height) return error.IndexOutOfSync;
     if (!std.mem.eql(u8, &cat.tip(), &head.chain.tip)) return error.IndexOutOfSync;
@@ -1952,15 +1809,6 @@ fn put_key_track(w: *json.Writer, key: []const u8, first: *bool) json.Error!void
     first.* = false;
     assert(!first.*);
     assert(w.pos <= w.bytes.len);
-}
-
-fn hash_txid_32(txid: []const u8) u32 {
-    assert(txid.len == 32);
-    const a = std.mem.readInt(u32, txid[0..4], .little);
-    const b = std.mem.readInt(u32, txid[16..20], .little);
-    const mixed = (a ^ b) *% 0x9e37_79b1;
-    assert(utxo_txid_mask == utxo_txid_buckets - 1);
-    return mixed;
 }
 
 fn map_json_error(err: json.Error) Error {

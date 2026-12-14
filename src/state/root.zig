@@ -9,6 +9,7 @@ pub const nu8_funding = @import("nu8_funding.zig");
 pub const pools = @import("pools.zig");
 pub const sprout_ledger = @import("sprout_ledger.zig");
 pub const subtree_index = @import("subtree_index.zig");
+pub const utxo = @import("utxo.zig");
 pub const utxo_stats = @import("utxo_stats.zig");
 pub const v7_bridge = @import("v7/bridge.zig");
 pub const v7_ledger = @import("v7/ledger.zig");

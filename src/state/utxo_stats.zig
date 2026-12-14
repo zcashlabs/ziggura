@@ -1,7 +1,7 @@
 //! Bounded, zero-allocation incremental cache for daemon `gettxoutsetinfo` RPC.
 //!
 //! Tracks active legacy (namespace `0`) and ZIP 273 PQ (namespace `9`) transparent UTXOs,
-//! matching `rpc_control.compute_txoutset_info` bit-for-bit beyond its 32,768-txid scan cap.
+//! matching `utxo.scan` bit-for-bit beyond its 32,768-txid scan cap.
 //! Caller reserves power-of-two `heads` (`<= 1 << 22`) and `cells` (`<= 1 << 26`) at startup;
 //! unused `cells[used_high..]` tails are never touched. Uses 1-based chained buckets keyed by
 //! `Wyhash`, LIFO free-list reuse, and `max_probes = 256`. Linear `.published` blocks apply
@@ -10,7 +10,7 @@
 //!
 //! Provenance & licenses:
 //! - `TxOutSetInfo`, `bogo_utxo_overhead` (`50`, Bitcoin Core / `zcashd`, MIT), and
-//!   `hash_utxo_entry`: reused from `src/rpc/control.zig`.
+//!   `hash_utxo_entry`: shared with the scan in `src/state/utxo.zig`.
 //! - Namespaces `0`/`9` (`34`-byte PQ lock): `src/state/index/root.zig`,
 //!   `src/state/v7/post_quantum.zig` (ZIP 273 MIT).
 //! - Keyed `Wyhash`: Zig standard library (`std.hash.Wyhash`, MIT).
@@ -18,10 +18,9 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const c = @import("../common/root.zig").codec;
-const difficulty = @import("../consensus/root.zig").difficulty;
 const idx = @import("index/root.zig");
 const ledger = @import("ledger.zig");
-const rpc_control = @import("../rpc/root.zig").control;
+const utxo = @import("utxo.zig");
 const v7_pq = @import("v7/post_quantum.zig");
 
 pub const max_entries: u32 = 1 << 26;
@@ -43,7 +42,7 @@ comptime {
     assert(max_probes == 256);
     assert(v7_pq.pq_utxo_namespace == 9);
     assert(v7_pq.pq_lock_bytes == 34);
-    assert(rpc_control.bogo_utxo_overhead == 50);
+    assert(utxo.bogo_utxo_overhead == 50);
 }
 
 /// Explicit fail-closed error set for cache configuration, synchronization, and reads.
@@ -151,7 +150,7 @@ pub const Stats = struct {
         self: *const Stats,
         head: *const ledger.State,
         index: *const idx.Index,
-    ) Error!rpc_control.TxOutSetInfo {
+    ) Error!utxo.TxOutSetInfo {
         assert(self.initialized);
         if (self.poisoned) return error.Poisoned;
         if (!self.synced) return error.NotSynced;
@@ -232,7 +231,7 @@ pub const Stats = struct {
         for (index.table) |*cell| {
             if (cell.tag != .present) continue;
             seen_present += 1;
-            if (!is_utxo_cell(cell)) continue;
+            if (!utxo.is_utxo_cell(cell)) continue;
             try self.add_utxo(index, cell);
         }
         if (seen_present != index.live) return error.CorruptIndex;
@@ -268,11 +267,11 @@ pub const Stats = struct {
         // Subtract ALL before-images first, then add ALL after-images (handles same-slot replace
         // and full-capacity swap without spuriously exceeding `cells.len` or `c.max_money`).
         for (writes) |*write| {
-            if (is_utxo_cell(&write.cell)) try self.remove_utxo(index, &write.cell);
+            if (utxo.is_utxo_cell(&write.cell)) try self.remove_utxo(index, &write.cell);
         }
         for (writes) |*write| {
             const after = &index.table[write.slot];
-            if (is_utxo_cell(after)) try self.add_utxo(index, after);
+            if (utxo.is_utxo_cell(after)) try self.add_utxo(index, after);
         }
 
         if (self.total_amount < 0 or self.total_amount > c.max_money) return error.SupplyOverflow;
@@ -281,23 +280,23 @@ pub const Stats = struct {
     }
 
     fn add_utxo(self: *Stats, index: *const idx.Index, cell: anytype) Error!void {
-        const script = try validate_utxo_script(index, cell, index.used);
+        const script = try utxo.validate_utxo_script(index, cell, index.used);
         const val = cell.value;
         try self.txid_add(cell.key[1..33]);
         if (self.txouts == std.math.maxInt(u32)) return error.CorruptIndex;
         self.txouts += 1;
         if (cell.key[0] == 0) self.legacy_txouts += 1 else self.pq_txouts += 1;
         self.script_bytes += val.size;
-        self.bogosize += rpc_control.bogo_utxo_overhead + val.size;
+        self.bogosize += utxo.bogo_utxo_overhead + val.size;
         self.total_amount += val.amount;
         if (self.total_amount > c.max_money) return error.SupplyOverflow;
-        self.commit_acc +%= entry_hash_u256(cell, script);
+        self.commit_acc +%= utxo.entry_hash_u256(cell, script);
         assert(self.txouts == self.legacy_txouts + self.pq_txouts);
         assert(self.distinct_txids <= self.txouts);
     }
 
     fn remove_utxo(self: *Stats, index: *const idx.Index, cell: anytype) Error!void {
-        const script = try validate_utxo_script(index, cell, index.prior_used);
+        const script = try utxo.validate_utxo_script(index, cell, index.prior_used);
         const val = cell.value;
         if (self.txouts == 0) return error.CorruptIndex;
         if (cell.key[0] == 0) {
@@ -305,7 +304,7 @@ pub const Stats = struct {
         } else if (self.pq_txouts == 0) {
             return error.CorruptIndex;
         }
-        const bogo_delta = rpc_control.bogo_utxo_overhead + val.size;
+        const bogo_delta = utxo.bogo_utxo_overhead + val.size;
         if (self.script_bytes < val.size or self.bogosize < bogo_delta) return error.CorruptIndex;
         if (self.total_amount < val.amount) return error.CorruptIndex;
         try self.txid_remove(cell.key[1..33]);
@@ -314,7 +313,7 @@ pub const Stats = struct {
         self.script_bytes -= val.size;
         self.bogosize -= bogo_delta;
         self.total_amount -= val.amount;
-        self.commit_acc -%= entry_hash_u256(cell, script);
+        self.commit_acc -%= utxo.entry_hash_u256(cell, script);
         assert(self.txouts == self.legacy_txouts + self.pq_txouts);
         assert(self.distinct_txids <= self.txouts);
     }
@@ -399,10 +398,7 @@ pub const Stats = struct {
 };
 
 fn validate_head_and_index(head: *const ledger.State, index: *const idx.Index) Error!void {
-    if (head.modern and head.chain.network != .regtest) return error.InvalidProfile;
-    if (head.chain.count == 0 or head.chain.count > difficulty.need_history) {
-        return error.MissingChainState;
-    }
+    try head.check_context();
     if (index.state == .preparing) return error.NodeStopped;
     if (!std.mem.eql(u8, &index.stamp.tip, &head.chain.tip)) return error.IndexOutOfSync;
     if (index.table.len < 4 or index.table.len > std.math.maxInt(u32) or
@@ -414,40 +410,6 @@ fn validate_head_and_index(head: *const ledger.State, index: *const idx.Index) E
     if (index.changed > index.writes.len) return error.CorruptIndex;
     assert(!head.modern or head.chain.network == .regtest);
     assert(index.live <= index.table.len);
-}
-
-fn is_utxo_cell(cell: anytype) bool {
-    comptime assert(v7_pq.pq_utxo_namespace == 9);
-    assert(@sizeOf(@TypeOf(cell.key)) == 37);
-    if (cell.tag != .present) return false;
-    const ns = cell.key[0];
-    return ns == 0 or ns == v7_pq.pq_utxo_namespace;
-}
-
-fn validate_utxo_script(
-    index: *const idx.Index,
-    cell: anytype,
-    script_limit: u32,
-) Error![]const u8 {
-    assert(is_utxo_cell(cell));
-    assert(script_limit <= index.scripts.len);
-    const val = cell.value;
-    if (val.amount < 0 or val.amount > c.max_money) return error.CorruptIndex;
-    if (val.start > script_limit or val.size > script_limit - val.start) {
-        return error.CorruptIndex;
-    }
-    if (cell.key[0] == v7_pq.pq_utxo_namespace and val.size != v7_pq.pq_lock_bytes) {
-        return error.CorruptIndex;
-    }
-    return index.scripts[val.start..][0..val.size];
-}
-
-fn entry_hash_u256(cell: anytype, script: []const u8) u256 {
-    assert(is_utxo_cell(cell));
-    const val = cell.value;
-    const h = rpc_control.hash_utxo_entry(&cell.key, val.height, val.coinbase, val.amount, script);
-    assert(h.len == 32);
-    return std.mem.readInt(u256, &h, .little);
 }
 
 fn slices_overlap(heads: []const u32, cells: []const Entry) bool {

@@ -46,6 +46,16 @@ pub const State = struct {
     modern: bool = false,
     fdldf: i64 = 0,
 
+    /// A recovered head must have a valid profile and a usable sample window.
+    pub fn check_context(head: *const State) error{ InvalidProfile, MissingChainState }!void {
+        if (head.modern and head.chain.network != .regtest) return error.InvalidProfile;
+        if (head.chain.count == 0 or head.chain.count > head.chain.samples.len) {
+            return error.MissingChainState;
+        }
+        assert(!head.modern or head.chain.network == .regtest);
+        assert(head.chain.count >= 1);
+    }
+
     pub fn init(network: rules.Network, index: *idx.Index) Error!State {
         const state = try init_profile(network, index, false);
         assert(state.chain.network == network);
