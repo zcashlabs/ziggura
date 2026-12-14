@@ -12,6 +12,7 @@ const block = @import("../consensus/root.zig").block;
 const checkpoints = @import("../consensus/root.zig").checkpoints;
 const journal = @import("../storage/root.zig").journal;
 const branch = @import("branch.zig");
+const checkpoint = @import("state_checkpoint.zig");
 const window = @import("undo_window.zig");
 const resize = @import("../state/root.zig").index_resize;
 const subtrees = @import("../state/root.zig").subtree_index;
@@ -110,6 +111,10 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
         fork_parent: idx.Stamp = undefined,
         fork_cache_hits: u64,
         fork_replays: u64,
+        checkpoint_dir: ?std.fs.Dir,
+        checkpoint_saved: bool,
+        checkpoint_restored: bool,
+        checkpoint_seq: u64,
 
         pub fn open(
             self: *Self,
@@ -194,6 +199,35 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             workers: ?*ledger.Workers,
             fast_sync: bool,
         ) Error!void {
+            try self.open_with_checkpoint(
+                memory,
+                store,
+                network,
+                id,
+                now,
+                modern,
+                mapping,
+                workers,
+                fast_sync,
+                null,
+            );
+            assert(self.checkpoint_dir == null);
+            assert(!self.stopped);
+        }
+
+        pub fn open_with_checkpoint(
+            self: *Self,
+            memory: *Memory,
+            store: Store,
+            network: rules.Network,
+            id: journal.JournalId,
+            now: u64,
+            modern: bool,
+            mapping: ?[]const u8,
+            workers: ?*ledger.Workers,
+            fast_sync: bool,
+            checkpoint_dir: ?std.fs.Dir,
+        ) Error!void {
             if (modern and network != .regtest) return error.NetworkMismatch;
             self.mapping = mapping;
             self.modern = modern;
@@ -207,6 +241,10 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             self.lease = 0;
             self.fork_cache_hits = 0;
             self.fork_replays = 0;
+            self.checkpoint_dir = checkpoint_dir;
+            self.checkpoint_saved = false;
+            self.checkpoint_restored = false;
+            self.checkpoint_seq = 0;
             memory.work.init();
             memory.work.workers = workers;
             memory.checkpoint_window.reset();
@@ -228,6 +266,54 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             assert(self.log.network() == net);
             try self.recover(now, 0);
             assert(!self.stopped);
+        }
+
+        fn checkpoint_binding(self: *const Self, tip: journal.Tip) checkpoint.Binding {
+            assert(tip.has_genesis);
+            assert(self.log.committed_tail() >= journal.records_start_offset);
+            return .{
+                .network = self.network,
+                .modern = self.modern,
+                .journal_id = self.log.journal_id(),
+                .tip_height = tip.height,
+                .tip_hash = tip.hash,
+                .tip_block_offset = tip.block_offset,
+                .committed_tail = self.log.committed_tail(),
+                .record_count = self.log.record_count(),
+                .journal_generation = self.log.generation(),
+            };
+        }
+
+        /// Atomically saves a verified durable checkpoint sidecar if `checkpoint_dir` is set.
+        pub fn save_checkpoint(self: *Self) checkpoint.Error!void {
+            if (self.stopped or self.log.is_poisoned()) return error.NotQuiescent;
+            const dir = self.checkpoint_dir orelse return;
+            if (self.checkpoint_saved) return;
+            const tip = self.log.tip();
+            assert(tip.has_genesis);
+            assert(tip.height == self.catalog.height);
+            const binding = self.checkpoint_binding(tip);
+            try checkpoint.save(
+                dir,
+                binding,
+                &self.head,
+                &self.memory.subtrees,
+                &self.index,
+                self.session,
+                self.checkpoint_seq,
+            );
+            self.checkpoint_seq +|= 1;
+            self.checkpoint_saved = true;
+        }
+
+        /// Marks the cached checkpoint dirty and unlinks any stale sidecar on disk.
+        pub fn invalidate_checkpoint(self: *Self) void {
+            assert(self.log.generation() >= 1);
+            self.checkpoint_saved = false;
+            if (self.checkpoint_dir) |dir| {
+                checkpoint.remove(dir, self.log.journal_id());
+            }
+            assert(!self.checkpoint_saved);
         }
 
         /// Authenticates a contiguous header window against pinned checkpoints.
@@ -286,8 +372,78 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             );
         }
 
+        fn rebuild_catalog(self: *Self, bank: *Bank, tip: journal.Tip) Error!void {
+            assert(self.stopped and !self.competing);
+            self.catalog = try self.start_catalog(bank);
+            const mem = self.memory;
+            if (self.mapping) |mapping| {
+                const hdr_len: usize = if (self.network == .regtest) 177 else 1487;
+                for (1..tip.height + 1) |i| {
+                    const height: u32 = @intCast(i);
+                    const body_offset = self.record_offset(height) + journal.record_header_bytes;
+                    const entry = &self.catalog.entries[height];
+                    const body_len = entry.len;
+                    const meta_hash = entry.hash;
+                    if (body_len <= hdr_len or body_len > c.max_block) return error.InconsistentLog;
+                    const end = body_offset + @as(u64, body_len);
+                    if (end > self.log.committed_tail() or end > mapping.len) {
+                        return error.InconsistentLog;
+                    }
+                    var reader = try c.Reader.init(mapping[@intCast(body_offset)..][0..hdr_len]);
+                    const hdr = try block.Header.read(&reader, self.network);
+                    if (!std.mem.eql(u8, &hdr.hash, &meta_hash)) return error.InconsistentLog;
+                    const parsed: block.Parsed = .{
+                        .header = hdr,
+                        .count = 1,
+                        .transactions = &.{},
+                    };
+                    try self.catalog.reserve_mapped(&parsed, body_len, body_offset);
+                    self.catalog.publish_mapped(&parsed, body_offset, body_len);
+                }
+            } else {
+                for (1..tip.height + 1) |i| {
+                    const height: u32 = @intCast(i);
+                    const rec = try self.log.read_at(self.record_offset(height), &mem.scratch);
+                    const parsed = try block.Parsed.parse(rec.body, self.network);
+                    if (!std.mem.eql(u8, &parsed.header.hash, &rec.meta.hash)) {
+                        return error.InconsistentLog;
+                    }
+                    try self.catalog.reserve(&parsed, rec.body.len);
+                    self.catalog.publish(&parsed, rec.body);
+                }
+            }
+            if (!std.mem.eql(u8, &self.catalog.tip(), &tip.hash)) return error.InconsistentLog;
+            assert(self.catalog.height == tip.height);
+        }
+
+        fn try_restore_checkpoint(
+            self: *Self,
+            bank: *Bank,
+            tip: journal.Tip,
+            generation: u64,
+        ) bool {
+            assert(self.stopped and !self.competing);
+            const dir = self.checkpoint_dir orelse return false;
+            const binding = self.checkpoint_binding(tip);
+            checkpoint.load(
+                dir,
+                binding,
+                &self.head,
+                &self.memory.subtrees,
+                &bank.index,
+                &self.index,
+                generation,
+            ) catch return false;
+            self.rebuild_catalog(bank, tip) catch return false;
+            bank.undo.reset();
+            assert(self.catalog.height == tip.height);
+            return true;
+        }
+
         fn recover(self: *Self, now: u64, generation: u64) Error!void {
             self.stopped = true;
+            self.checkpoint_restored = false;
+            self.checkpoint_saved = false;
             const mem = self.memory;
             self.side = 0;
             self.competing = false;
@@ -296,6 +452,7 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             const tip = self.log.tip();
             if (tip.height >= mem.offsets.len) return error.CatalogFull;
             var offset = tip.block_offset;
+            const entries = &bank.entries;
             // Chase only the selected parent links. A rollback must never cause us
             // to validate the discarded suffix again for each replayed record.
             for (0..tip.height + 1) |back| {
@@ -303,6 +460,8 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
                 const meta = try self.log.read_meta_at(offset);
                 if (meta.kind != .block or meta.height != height) return error.InconsistentLog;
                 mem.offsets[height] = offset;
+                entries[height].len = meta.body_bytes;
+                entries[height].hash = meta.hash;
                 offset = meta.parent_offset;
             }
             if (offset != 0) return error.InconsistentLog;
@@ -310,6 +469,15 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             if (!std.mem.eql(u8, first.body, block.genesis(self.network))) {
                 return error.WrongGenesis;
             }
+            if (self.try_restore_checkpoint(bank, tip, generation)) {
+                self.stopped = false;
+                self.checkpoint_restored = true;
+                self.checkpoint_saved = true;
+                self.check();
+                assert(self.catalog.height == tip.height);
+                return;
+            }
+            mem.subtrees.reset();
             self.catalog = try self.start_catalog(bank);
             if (!std.mem.eql(u8, &first.meta.hash, &self.catalog.tip())) return error.WrongGenesis;
             bank.undo.reset();
@@ -465,6 +633,7 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             // No fallible work after acknowledgement by the store.
             self.memory.offsets[height] = meta.offset;
             self.publish(&parsed, bytes);
+            self.checkpoint_saved = false;
             self.check();
             assert(self.head.chain.height == height);
             const work = &self.memory.work;
@@ -511,6 +680,7 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             self.head = draft.head;
             self.index = draft.coins;
             self.stopped = false;
+            self.checkpoint_saved = false;
             self.check();
             assert(self.catalog.height == draft.base + count);
             assert(self.index.stamp.generation == published.generation + count);
@@ -740,6 +910,7 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             self.index.stamp.generation = lease.parent.generation + 1;
             self.index.state = .idle;
             self.index.changed = 0;
+            self.checkpoint_saved = false;
             self.check();
             assert(removed >= 1);
             assert(!self.index.stamp.same(lease.parent));
@@ -758,6 +929,7 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
                 self.stopped = self.log.is_poisoned();
                 return err;
             };
+            self.invalidate_checkpoint();
             try self.recover(now, generation);
             assert(self.index.stamp.generation > generation);
             assert(self.catalog.height == height);

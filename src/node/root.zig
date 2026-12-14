@@ -8,6 +8,7 @@ pub const host = @import("host.zig");
 pub const invariants = @import("diagnostics/invariants.zig");
 pub const regtest = @import("regtest/root.zig");
 pub const service = @import("service.zig");
+pub const state_checkpoint = @import("state_checkpoint.zig");
 pub const storage = @import("storage.zig");
 
 test {
@@ -17,4 +18,5 @@ test {
     _ = @import("diagnostics/invariants_test.zig");
     _ = host;
     _ = @import("reorg.zig");
+    _ = state_checkpoint;
 }

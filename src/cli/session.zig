@@ -78,10 +78,12 @@ pub const OpenFiles = struct {
     dir: std.fs.Dir,
     file: std.fs.File,
     storage: @import("../node/root.zig").storage.Storage,
+    host: *node.Production,
 
     pub fn close(self: *OpenFiles) void {
         assert(self.dir.fd != self.file.handle);
         assert(self.storage.mapping.len != 0);
+        if (!self.host.stopped) self.host.save_checkpoint() catch {};
         self.storage.close();
         self.file.close();
         self.dir.close();
@@ -120,7 +122,7 @@ pub fn attach_configured(
     errdefer storage.close();
     var id: journal.JournalId = undefined;
     std.crypto.random.bytes(&id);
-    try host.open_configured(
+    try host.open_with_checkpoint(
         storage.memory,
         journal.FileStore.init(file),
         network,
@@ -130,8 +132,9 @@ pub fn attach_configured(
         storage.mapping,
         workers,
         fast_sync,
+        dir,
     );
     assert(!host.stopped);
     assert(host.network == network and host.modern == modern);
-    return .{ .dir = dir, .file = file, .storage = storage };
+    return .{ .dir = dir, .file = file, .storage = storage, .host = host };
 }
