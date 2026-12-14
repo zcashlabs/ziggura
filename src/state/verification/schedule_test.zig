@@ -547,3 +547,96 @@ test "verify_schedule: serial vs 2,3,4,8 workers across v7 NU8, v4 Canopy, and n
         }
     }
 }
+
+const GroupSource = struct {
+    sc: *const Scenario,
+    last: u32,
+    read: u32 = 0,
+    fail: bool = false,
+
+    pub fn next(
+        self: *GroupSource,
+        parent: *const ledger.State,
+        scratch: *[c.max_block]u8,
+    ) !?[]const u8 {
+        assert(parent.chain.height == 105 + self.read);
+        assert(self.read <= 2);
+        // Model a source that reuses its entire buffer, including on failure.
+        @memset(scratch, 0xab);
+        if (self.read == 2) {
+            if (self.fail) return error.InjectedSourceFailure;
+            return null;
+        }
+        const i = if (self.read == 0) 0 else self.last;
+        const dst = scratch[0..self.sc.lens[i]];
+        @memcpy(dst, self.sc.raws[i][0..dst.len]);
+        self.read += 1;
+        return dst;
+    }
+};
+
+fn check_group_recovery(h: *Harness, sc: *Scenario, pool: *batch.Pool) !void {
+    assert(sc.len == 8);
+    assert(sc.want_err[1] != null);
+    try h.reset(7, pool);
+    const host = &h.host;
+    const before = try h.fingerprint();
+    const writes = h.disk.write_calls;
+    const gen = host.log.generation();
+    const good = sc.len - 1;
+    for ([_]u32{ 1, good, 1 }) |last| {
+        var src = GroupSource{ .sc = sc, .last = last, .fail = true };
+        const want = if (last == good) error.InjectedSourceFailure else sc.want_err[last].?;
+        try testing.expectError(want, host.append_offline(&src, 3, now));
+        try testing.expectEqual(2, src.read);
+        try testing.expectEqual(before, try h.fingerprint());
+        try testing.expectEqual(writes, h.disk.write_calls);
+        try testing.expectEqual(gen, host.log.generation());
+        try testing.expect(!pool.active and !pool.grouping);
+        try testing.expectEqual(pool.queue.sent, pool.queue.joined);
+    }
+    var src = GroupSource{ .sc = sc, .last = good };
+    try testing.expectEqual(2, try host.append_offline(&src, 3, now));
+    try testing.expectEqual(sc.reopen_digest, try h.fingerprint());
+    try testing.expectEqual(gen + 1, host.log.generation());
+    const jobs = pool.submitted;
+    try testing.expect(jobs >= 3);
+    try h.open_current(8, pool, true);
+    try testing.expectEqual(sc.reopen_digest, try h.fingerprint());
+    try testing.expectEqual(jobs, pool.joined);
+    try testing.expect(!pool.active and !pool.grouping);
+
+    // Directly store the same prefix followed by an invalid authorization.
+    // The records have correct hashes and checksums, so recovery must recheck.
+    try h.reset(9, pool);
+    var tip = host.head.chain.tip;
+    for (0..2) |i| {
+        const raw = sc.raws[i][0..sc.lens[i]];
+        const parsed = try block.Parsed.parse(raw, .regtest);
+        _ = try host.log.append(@intCast(106 + i), parsed.header.hash, tip, raw);
+        tip = parsed.header.hash;
+    }
+    try testing.expectError(sc.want_err[1].?, h.open_current(10, pool, true));
+    try testing.expect(host.stopped);
+    try testing.expect(!pool.active and !pool.grouping);
+    try testing.expectEqual(pool.queue.sent, pool.queue.joined);
+    try testing.expectEqual(0, pool.used);
+}
+
+test "verify_schedule: grouped import and recovery drain v4 and v7 before publication" {
+    const h = try testing.allocator.create(Harness);
+    defer testing.allocator.destroy(h);
+    const sc = try testing.allocator.create(Scenario);
+    defer testing.allocator.destroy(sc);
+    var pool: batch.Pool = undefined;
+    try pool.init(testing.allocator, 4);
+    defer pool.deinit();
+    try h.bootstrap(false);
+    try build_v4_scenario(h, sc, 0x4004);
+    try eval_schedule(h, sc, null, true);
+    try check_group_recovery(h, sc, &pool);
+    try h.bootstrap(true);
+    try build_v7_scenario(h, sc, 0x1001);
+    try eval_schedule(h, sc, null, true);
+    try check_group_recovery(h, sc, &pool);
+}

@@ -23,13 +23,16 @@ test "verify_batch: reject invalid counts and join partial startup on allocation
     for ([_]u32{ 0, 1, batch.max_workers + 1 }) |count| {
         try testing.expectError(error.InvalidWorkerCount, pool.init(testing.allocator, count));
     }
-    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 1 });
-    try testing.expectError(error.OutOfMemory, pool.init(failing.allocator(), 3));
-    try testing.expectEqual(0, pool.count);
-    try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    // Include allocation failures after both the first and second thread start.
+    for (0..6) |i| {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = i });
+        try testing.expectError(error.OutOfMemory, pool.init(failing.allocator(), 3));
+        try testing.expectEqual(0, pool.count);
+        try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    }
 }
 
-fn legacy_payment(buf: *[128]u8) !tx.Tx {
+pub fn legacy_payment(buf: *[128]u8) !tx.Tx {
     var w = c.Writer{ .bytes = buf };
     try w.int(u32, 0x8000_0004);
     try w.int(u32, tx.groups[4]);

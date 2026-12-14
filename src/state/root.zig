@@ -24,5 +24,6 @@ test {
     _ = v7_bridge;
     _ = v7_ledger;
     _ = @import("verification/batch_test.zig");
+    _ = @import("verification/history_test.zig");
     _ = @import("verification/schedule_test.zig");
 }

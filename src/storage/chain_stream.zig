@@ -15,7 +15,7 @@
 //!     SHA-256 of the file bytes and agrees bit-for-bit between export and import.
 //!
 //! Provenance & licensing:
-//!   - Original clean-room Zig implementation for `zakura-zig`.
+//!   - Original clean-room Zig implementation for `ziggura`.
 //!   - `codec.max_block` (2,000,000 bytes) follows Zcash Protocol Specification §7.1
 //!     (Electric Coin Company, CC-BY-SA-4.0 / Zcash ZIPs MIT).
 //!   - SHA-256 follows FIPS 180-4 via Zig `std.crypto.hash.sha2.Sha256` (MIT).
@@ -226,6 +226,15 @@ pub const Decoder = struct {
         self.prefix_pos = 0;
         self.body_len = 0;
         self.body_pos = 0;
+    }
+
+    /// Retain the completed record while decoding the next one into a new region.
+    /// The caller can reuse earlier regions after all their consumers have finished.
+    pub fn release_into(self: *Decoder, scratch: *[max_block_bytes]u8) void {
+        assert(self.state == .body_ready);
+        self.release();
+        self.scratch = scratch;
+        assert(self.state == .reading_prefix);
     }
 
     /// Verifies clean EOF on an exact record boundary (no pending body, no partial prefix

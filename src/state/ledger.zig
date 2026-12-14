@@ -8,6 +8,7 @@ const tx = @import("../chain/root.zig").transaction;
 const rules = @import("../chain/root.zig").rules;
 const digest = @import("../chain/root.zig").digest;
 const block = @import("../consensus/root.zig").block;
+const checkpoints = @import("../consensus/root.zig").checkpoints;
 const headers = @import("../consensus/root.zig").headers;
 const history = @import("../consensus/root.zig").history;
 const idx = @import("index/root.zig");
@@ -22,11 +23,19 @@ const sprout_ledger = @import("sprout_ledger.zig");
 const modern_rules = @import("modern_regtest.zig");
 const typed = @import("v7/ledger.zig");
 pub const Workers = @import("verification/batch.zig").Pool;
+const pipeline = @import("verification/pipeline.zig");
+const preflight = @import("verification/preflight.zig");
+pub const ArchiveReplay = @import("verification/history.zig").Replay(
+    Workspace,
+    State,
+    Error,
+    Workspace.prepare_draft,
+);
 const bridge = @import("v7/bridge.zig");
 
 pub const Error = idx.Error || pools.Error || auth.Error || sprout_ledger.Error ||
     funding.Error || nu8_funding.Error || sigops.Error || headers.Error || modern_rules.Error ||
-    typed.Error || error{
+    typed.Error || checkpoints.Error || error{
     WrongProfile,
     ImmatureCoinbase,
     CoinbaseMustShield,
@@ -145,36 +154,87 @@ pub const Workspace = struct {
         parsed: *const block.Parsed,
         now: u64,
     ) Error!void {
+        assert(index.state != .preparing);
+        try self.prepare_draft(index, parent, parsed, now, null, null, null, false);
+        assert(index.state == .preparing);
+    }
+
+    /// Checkpoint fast sync entry point. Caller must only pass `skip_auth = true`
+    /// when `parsed.header.hash` is proven by a pinned checkpoint window.
+    pub fn prepare_authenticated(
+        self: *Workspace,
+        index: *idx.Index,
+        parent: *const State,
+        parsed: *const block.Parsed,
+        now: u64,
+        skip_auth: bool,
+    ) Error!void {
+        assert(index.state != .preparing);
+        try self.prepare_draft(index, parent, parsed, now, null, null, null, skip_auth);
+        assert(index.state == .preparing);
+    }
+
+    // A block may borrow bytes across calls only during an offline group
+    // with an exclusive draft or in an isolated historical replay.
+    fn prepare_draft(
+        self: *Workspace,
+        index: *idx.Index,
+        parent: *const State,
+        parsed: *const block.Parsed,
+        now: u64,
+        queue: ?*pipeline.Pool,
+        inspected: ?*const preflight.Inspected,
+        precomputed_notes: ?*const pools.Trees,
+        skip_auth: bool,
+    ) Error!void {
+        assert((queue == null) == (inspected == null));
+        assert(precomputed_notes == null or inspected != null);
+        assert(queue == null or self.workers == null);
         const stamp = index.stamp;
         if (!std.mem.eql(u8, &stamp.tip, &parent.chain.tip)) return error.StaleParent;
         assert(index.state != .preparing);
         self.next = parent.*;
         self.next.notes.completed = @import("subtree_index.zig").none;
         self.stats = .{};
-        try self.next.chain.advance(&parsed.header, now);
         const chain = &self.next.chain;
-        const context = block.Context{ .network = chain.network, .height = chain.height };
-        const active = parent.epoch(context.height);
-        const report = try parsed.inspect_active(context, active);
+        const report = if (inspected) |job| blk: {
+            assert(&job.parsed == parsed);
+            assert(!parent.modern and chain.network == .mainnet);
+            break :blk try job.advance(chain, now);
+        } else blk: {
+            try chain.advance(&parsed.header, now);
+            const context = block.Context{ .network = chain.network, .height = chain.height };
+            break :blk try parsed.inspect_active(context, parent.epoch(chain.height));
+        };
+        const active = parent.epoch(chain.height);
         try index.begin(stamp);
         errdefer index.discard();
         var sprout_session = sprout_ledger.Session.init(self.next.sprout_tree);
-        // Script slices remain valid until discard or publication. Always
-        // finish the batch before either action, even on a later state error.
-        if (self.workers) |workers| workers.begin();
-        const result = self.transactions(index, &sprout_session, parsed, active);
-        if (self.workers) |workers| try workers.finish();
+        const single = if (self.workers) |workers| blk: {
+            if (workers.grouping or skip_auth) {
+                if (workers.grouping) assert(workers.owns(parsed.transactions));
+                break :blk null;
+            }
+            workers.begin();
+            break :blk workers;
+        } else null;
+        const result = self.transactions(
+            index,
+            &sprout_session,
+            parsed,
+            active,
+            queue,
+            precomputed_notes != null,
+            skip_auth,
+        );
+        if (single) |workers| try workers.finish();
         try result;
         try sprout_session.finish(index, chain.height, &self.next.sprout_tree);
+        if (precomputed_notes) |notes| self.next.notes = notes.*;
         try self.next.notes.finish(index, chain.height);
-        try pools.commit(
-            &self.next.tree,
-            active,
-            chain.height,
-            &parsed.header,
-            &report,
-            self.next.notes.roots,
-        );
+        const h = chain.height;
+        const r = self.next.notes.roots;
+        try pools.commit(&self.next.tree, active, h, &parsed.header, &report, r);
         const coinbase_input: u32 = @intFromBool(self.stats.legacy_coinbase);
         assert(self.stats.spent + coinbase_input == report.inputs);
         assert(self.stats.created == report.outputs);
@@ -188,6 +248,9 @@ pub const Workspace = struct {
         sprout_session: *sprout_ledger.Session,
         parsed: *const block.Parsed,
         active: rules.Epoch,
+        queue: ?*pipeline.Pool,
+        skip_trees: bool,
+        skip_auth: bool,
     ) Error!void {
         if (parsed.count > self.ids.len) return error.TooManyTransactions;
         var reader = try c.Reader.init(parsed.transactions);
@@ -199,6 +262,9 @@ pub const Workspace = struct {
             .active = active,
             .time = parsed.header.time,
             .session = sprout_session,
+            .queue = queue,
+            .skip_trees = skip_trees,
+            .skip_auth = skip_auth,
         };
         try self.dispatch(index, &coinbase, context, &delta);
         for (1..parsed.count) |_| {
@@ -220,6 +286,9 @@ pub const Workspace = struct {
         active: rules.Epoch,
         time: u32,
         session: *sprout_ledger.Session,
+        queue: ?*pipeline.Pool,
+        skip_trees: bool,
+        skip_auth: bool,
     };
 
     fn dispatch(
@@ -233,8 +302,9 @@ pub const Workspace = struct {
         assert(first == transaction.is_coinbase());
         assert(index.state == .preparing);
         if (self.workers) |pool| {
-            assert(pool.active);
-            if (pool.first_error) |err| return err;
+            if (pool.active) {
+                if (pool.first_error) |err| return err;
+            }
         }
         if (transaction.* == .legacy) return self.apply_legacy(
             index,
@@ -243,6 +313,9 @@ pub const Workspace = struct {
             context.active,
             delta,
             self.workers,
+            context.queue,
+            context.skip_trees,
+            context.skip_auth,
         );
         if (!context.active.at_least(.nu8)) return error.Version;
         const work = &self.typed_mem;
@@ -258,6 +331,7 @@ pub const Workspace = struct {
                 .block_time = context.time,
                 .first = first,
                 .pq_storage = .index_namespace_9,
+                .skip_auth = context.skip_auth,
             },
             &transaction.v7,
             work,
@@ -372,7 +446,7 @@ pub const Workspace = struct {
         // Mempool admission is synchronous even when the node has block workers.
         assert(index.state == .preparing);
         assert(self.workers == null or !self.workers.?.active);
-        try self.apply_legacy(index, sprout_session, t, active, delta, null);
+        try self.apply_legacy(index, sprout_session, t, active, delta, null, null, false, false);
     }
 
     fn apply_legacy(
@@ -383,18 +457,22 @@ pub const Workspace = struct {
         active: rules.Epoch,
         delta: *pools.Delta,
         workers: ?*Workers,
+        queue: ?*pipeline.Pool,
+        skip_trees: bool,
+        skip_auth: bool,
     ) Error!void {
         const height = self.next.chain.height;
         assert(height > 0);
         assert(self.stats.transactions < self.ids.len);
         _ = try self.stats.sigops.charge_legacy(t);
         const input = if (t.is_coinbase()) 0 else try self.resolve(index, t, height);
-        const sprout_summary = try sprout_session.apply_tx(
+        const sprout_summary = try sprout_session.apply_tx_checked(
             index,
             &self.sprout_mem,
             t,
             active,
             height,
+            !skip_auth,
         );
         if (!t.is_coinbase()) {
             self.stats.fees += try fee_with_totals(input, t, .{
@@ -403,11 +481,22 @@ pub const Workspace = struct {
             });
             if (self.stats.fees > c.max_money) return error.Money;
         }
-        try self.next.notes.add(index, height, t);
-        if (workers != null and !t.is_coinbase()) {
-            workers.?.submit(t, active, &self.verification);
+        if (skip_trees) {
+            try pools.Trees.check_and_mark(index, height, t);
         } else {
-            try auth.verify(&self.verification, t, active);
+            try self.next.notes.add(index, height, t);
+        }
+        if (!skip_auth) {
+            if (queue != null and !t.is_coinbase()) {
+                try queue.?.submit(t, active, &self.verification, .{
+                    .height = height,
+                    .position = self.stats.transactions,
+                });
+            } else if (workers != null and !t.is_coinbase()) {
+                workers.?.submit(t, active, &self.verification);
+            } else {
+                try auth.verify(&self.verification, t, active);
+            }
         }
         delta.account(t, input);
         if (sprout_summary.count > 0) delta.account_sprout(sprout_summary.pool_delta);
