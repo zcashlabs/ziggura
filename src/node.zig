@@ -17,6 +17,8 @@ const resize = @import("index_resize.zig");
 pub const Error = branch.Error || error{
     InconsistentLog,
     RecoveryRequired,
+    ForkInProgress,
+    InvalidGroupSize,
 };
 
 pub const Limits = struct {
@@ -341,6 +343,97 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             return work.stats;
         }
 
+        /// Offline only. No live readers, concurrent calls, or outstanding references to
+        /// the selected bank. A source may use only the parent and scratch it receives.
+        /// Each group is one journal decision. On validation failure, reconstruct the
+        /// original bank from the confirmed log. A disk fault requires a fresh open.
+        pub fn append_offline(self: *Self, source: anytype, limit: u32, now: u64) !u32 {
+            if (self.stopped) return error.RecoveryRequired;
+            if (self.competing) return error.ForkInProgress;
+            if (limit == 0 or limit > journal.replacement_max) return error.InvalidGroupSize;
+            self.check();
+            const mem = self.memory;
+            const first = try source.next(&self.head, &mem.scratch) orelse return 0;
+            if (limit == 1) {
+                _ = try self.accept(first, now);
+                return 1;
+            }
+
+            // Borrow the active bank exclusively. This avoids copying the whole UTXO
+            // set and block catalog once per group. No uncommitted draft may escape.
+            const published = self.index.stamp;
+            const draft = &mem.candidate;
+            draft.base = self.catalog.height;
+            draft.catalog = self.catalog;
+            draft.head = self.head;
+            draft.coins = self.index;
+            const bank = &mem.banks[self.side];
+            if (self.mapping != null) try draft.catalog.begin_staging(&bank.bytes);
+            self.stopped = true;
+            const count = self.write_group(source, first, limit, now) catch |err| {
+                if (self.log.is_poisoned()) return err;
+                try self.recover(now, 0);
+                assert(std.mem.eql(u8, &self.index.stamp.tip, &published.tip));
+                self.index.stamp.generation = published.generation;
+                self.check();
+                return err;
+            };
+            self.catalog = draft.catalog;
+            self.head = draft.head;
+            self.index = draft.coins;
+            self.stopped = false;
+            self.check();
+            assert(self.catalog.height == draft.base + count);
+            assert(self.index.stamp.generation == published.generation + count);
+            return count;
+        }
+
+        fn write_group(
+            self: *Self,
+            source: anytype,
+            first: []const u8,
+            limit: u32,
+            now: u64,
+        ) !u32 {
+            assert(self.stopped and !self.competing);
+            assert(limit >= 2 and limit <= journal.replacement_max);
+            const mem = self.memory;
+            const draft = &mem.candidate;
+            const bank = &mem.banks[self.side];
+            for (0..limit) |i| {
+                const bytes = if (i == 0) first else try source.next(
+                    &draft.head,
+                    &mem.scratch,
+                ) orelse break;
+                try draft.extend_tip(&mem.work, bytes, now, self.buffers(bank));
+                assert(draft.catalog.height == draft.base + i + 1);
+            }
+            var records: [journal.replacement_max]journal.Replacement = undefined;
+            const blocks = try draft.replacement(self.head.chain.work, &records);
+            var offsets: [journal.replacement_max]u64 = undefined;
+            const bodies = try self.log.replacement_offsets(blocks, &offsets);
+            if (self.mapping != null) try draft.catalog.check_staging(bodies);
+            try self.log.append_group(blocks);
+            self.finish_records(draft, bodies);
+            return @intCast(blocks.len);
+        }
+
+        // All fallible catalog validation must precede the durable decision.
+        fn finish_records(
+            self: *Self,
+            next: *branch.Candidate,
+            bodies: []const u64,
+        ) void {
+            assert(bodies.len == next.catalog.height - next.base);
+            assert(bodies.len > 0 and bodies.len <= journal.replacement_max);
+            const last = &next.catalog.entries[next.catalog.height];
+            assert(bodies[bodies.len - 1] + last.len <= self.log.committed_tail());
+            for (bodies, next.base + 1..) |start, height| {
+                self.memory.offsets[height] = start - journal.record_header_bytes;
+            }
+            if (self.mapping != null) next.catalog.finish_staging(bodies);
+        }
+
         pub fn open_fork(self: *Self, height: u32, now: u64) Error!branch.Lease {
             if (self.stopped) return error.RecoveryRequired;
             self.check();
@@ -442,12 +535,7 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
                 self.stopped = self.log.is_poisoned();
                 return err;
             };
-            assert(bodies[bodies.len - 1] + blocks[blocks.len - 1].body.len <=
-                self.log.committed_tail());
-            for (bodies, fork.base + 1..) |start, height| {
-                self.memory.offsets[height] = start - journal.record_header_bytes;
-            }
-            if (self.mapping != null) fork.catalog.finish_staging(bodies);
+            self.finish_records(fork, bodies);
             self.side ^= 1;
             self.competing = false;
             self.catalog = fork.catalog;
@@ -930,4 +1018,117 @@ test "reserved index grows on ordinary append, branch replacement and full recov
         const last = @sizeOf(@TypeOf(host.index.table[0])) * limits.index.cells - 1;
         try testing.expectEqual(0x5a, bank[last]);
     }
+}
+
+const OfflineSample = struct {
+    records: []const []const u8,
+    read: u32 = 0,
+    base: u32 = 0,
+
+    pub fn next(
+        self: *OfflineSample,
+        parent: *const ledger.State,
+        scratch: *[c.max_block]u8,
+    ) !?[]const u8 {
+        assert(parent.chain.height == self.base + self.read);
+        assert(self.read <= self.records.len);
+        if (self.read == self.records.len) return null;
+        const raw = self.records[self.read];
+        self.read += 1;
+        if (raw.len == 0) return error.InjectedSourceFailure;
+        @memcpy(scratch[0..raw.len], raw);
+        return scratch[0..raw.len];
+    }
+};
+
+test "offline group never confirms a partial prefix on source or late consensus error" {
+    const mem = try testing.allocator.create(Trial.Memory);
+    defer testing.allocator.destroy(mem);
+    var volatile_bytes: [32768]u8 = undefined;
+    var stable: [32768]u8 = undefined;
+    var disk = journal.FaultStore.init(&volatile_bytes, &stable);
+    var node: Trial = undefined;
+    try node.open_mapped(mem, &disk, .regtest, known_id, never, false, &volatile_bytes);
+    const before = node.index.stamp;
+    const writes = disk.write_calls;
+    const generation = node.log.generation();
+    var slots: [small.index.cells]u32 = undefined;
+    const digest = @import("state_digest.zig");
+    const id = try digest.compute(&node, &slots);
+    var bad = reg3.*;
+    bad[69] ^= 0x40;
+    var sample = OfflineSample{ .records = &.{ reg1, reg2, &bad } };
+    try testing.expectError(error.InvalidGroupSize, node.append_offline(&sample, 0, never));
+    try testing.expectError(error.InvalidGroupSize, node.append_offline(&sample, 161, never));
+    try testing.expectEqual(0, sample.read);
+    try testing.expectError(error.WrongCommitment, node.append_offline(&sample, 3, never));
+    try testing.expectEqual(3, sample.read);
+    try testing.expectEqual(id, try digest.compute(&node, &slots));
+    try testing.expect(node.index.stamp.same(before));
+    sample = .{ .records = &.{ reg1, reg2, "" } };
+    try testing.expectError(error.InjectedSourceFailure, node.append_offline(&sample, 4, never));
+    try testing.expectEqual(id, try digest.compute(&node, &slots));
+    try testing.expectEqual(writes, disk.write_calls);
+    try testing.expectEqual(generation, node.log.generation());
+    try expect_mapped(&node, &disk);
+
+    sample = .{ .records = &.{ reg1, reg2, reg3 } };
+    try testing.expectEqual(3, try node.append_offline(&sample, 160, never));
+    try testing.expectEqual(0, try node.append_offline(&sample, 160, never));
+    try testing.expectEqual(generation + 1, node.log.generation());
+    try testing.expectEqual(5, node.log.record_count());
+    try expect_mapped(&node, &disk);
+    const ok = try digest.compute(&node, &slots);
+    const lease = try node.open_fork(1, never);
+    try testing.expectError(error.ForkInProgress, node.append_offline(&sample, 2, never));
+    try divergent(&node, lease, 37);
+    disk.crash_drop_unflushed();
+    try node.open_mapped(mem, &disk, .regtest, @splat(22), never, false, &volatile_bytes);
+    try testing.expectEqual(ok, try digest.compute(&node, &slots));
+    try expect_mapped(&node, &disk);
+}
+
+test "offline grouped mapping capacity, sync failures and rollback into a group" {
+    const mem = try testing.allocator.create(Trial.Memory);
+    defer testing.allocator.destroy(mem);
+    var volatile_bytes: [32768]u8 = undefined;
+    var stable: [32768]u8 = undefined;
+    var disk = journal.FaultStore.init(&volatile_bytes, &stable);
+    var node: Trial = undefined;
+    try node.open(mem, &disk, .regtest, known_id, never);
+    const stop = node.log.committed_tail() + 1024;
+    try node.open_mapped(mem, &disk, .regtest, known_id, never, false, volatile_bytes[0..stop]);
+    const calls = disk.write_calls;
+    var sample = OfflineSample{ .records = &.{ reg1, reg2, reg3 } };
+    try testing.expectError(error.BodyCapacity, node.append_offline(&sample, 3, never));
+    try testing.expectEqual(calls, disk.write_calls);
+    try testing.expectEqual(0, node.catalog.height);
+    for (0..3) |stage| {
+        try node.open_mapped(mem, &disk, .regtest, known_id, never, false, &volatile_bytes);
+        sample.read = 0;
+        disk.fail_sync_countdown = @intCast(stage);
+        try testing.expectError(error.IoError, node.append_offline(&sample, 3, never));
+        try testing.expect(node.stopped and node.log.is_poisoned());
+        try testing.expectError(error.RecoveryRequired, node.append_offline(&sample, 3, never));
+        disk.crash_drop_unflushed();
+        disk.clear_faults();
+        try node.open(mem, &disk, .regtest, known_id, never);
+        try testing.expectEqual(0, node.catalog.height);
+    }
+    sample.read = 0;
+    try testing.expectEqual(3, try node.append_offline(&sample, 3, never));
+    const hash = node.catalog.tip();
+    try node.rollback(1, never);
+    sample = .{ .records = &.{ reg2, reg3 }, .base = 1 };
+    try testing.expectEqual(2, try node.append_offline(&sample, 2, never));
+    try testing.expectEqual(hash, node.catalog.tip());
+    const lease = try node.open_fork(1, never);
+    for (1..4) |i| try divergent(&node, lease, 19 + i);
+    try testing.expectEqual(2, try node.select_fork(lease));
+    const chosen = node.catalog.tip();
+    disk.crash_drop_unflushed();
+    try node.open_mapped(mem, &disk, .regtest, @splat(2), never, false, &volatile_bytes);
+    try testing.expectEqual(4, node.catalog.height);
+    try testing.expectEqual(chosen, node.catalog.tip());
+    try expect_mapped(&node, &disk);
 }

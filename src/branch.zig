@@ -134,6 +134,21 @@ pub const Candidate = struct {
         assert(self.catalog.height - self.base <= journal.replacement_max);
     }
 
+    /// Offline extension shares the current tip. An ordinary fork must still select
+    /// a strictly older ancestor and supply a distinct first block.
+    pub fn extend_tip(
+        self: *Candidate,
+        work: *ledger.Workspace,
+        bytes: []const u8,
+        now: u64,
+        buffers: anytype,
+    ) Error!void {
+        assert(self.base <= self.catalog.height);
+        assert(self.catalog.height - self.base < journal.replacement_max);
+        try self.apply(work, bytes, now, null, buffers);
+        assert(self.head.chain.height == self.catalog.height);
+    }
+
     fn apply(
         self: *Candidate,
         work: *ledger.Workspace,

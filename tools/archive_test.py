@@ -84,8 +84,46 @@ def exercise(binary, root, profile, source, sockets):
     assert suffix.read_bytes() == original[ends[mid]:]
     print("PASS", profile, height, "resume, conflicts, truncation, duplicate load and export",
           digest, flush=True)
+    if profile == "modern":
+        exercise_groups(binary, root, source, expected)
     if sockets:
         sync_peers(binary, root, profile, chain, height, expected)
+
+
+def exercise_groups(binary, root, source, expected):
+    chain = root / "groups"
+    scratch = root / "cut-stream"
+    original = source.read_bytes()
+    ends = split(original)
+    call = lambda cmd, *args, **kw: invoke(binary, "modern", cmd, chain, *args, **kw)
+    call("init")
+    for size in (0, 161, 65536):
+        call("load", source, 1, size, error="InvalidGroupSize")
+        call("fill", 3, 5, size, error="InvalidGroupSize")
+    # Two groups of 10 commit. Five valid records and an incomplete sixth must roll back.
+    scratch.write_bytes(original[:ends[26] - 1])
+    failure = call("load", scratch, 1, 10, error="Truncated")
+    assert f"height 26, record offset {ends[25]}" in failure, failure
+    assert "height 20 " in call("verify")
+    committed = chain.read_bytes()
+    # Corrupt the parent of the last block before a group decision across NU8.
+    broken = bytearray(original)
+    broken[ends[32] + 8] ^= 0x40
+    scratch.write_bytes(broken)
+    call("load", scratch, 1, 13, error="WrongParent")
+    assert chain.read_bytes() == committed
+    info = call("load", source, 1, 160)
+    assert "reused 20 records 33 " in info and "height 33 " in info, info
+    assert "records 37 " in info, info
+    # Physical journal positions differ because each group adds an intent record.
+    assert call("fingerprint").split(" records ")[0] == expected.split(" records ")[0]
+    out = root / "groups-export"
+    call("dump", out)
+    assert out.read_bytes() == original
+    committed = chain.read_bytes()
+    assert "reused 33 " in call("load", source, 1, 128)
+    assert chain.read_bytes() == committed
+    print("PASS grouped imports, rollback of incomplete group, exact restart and export", flush=True)
 
 
 def sync_peers(binary, root, profile, chain, height, expected):

@@ -34,7 +34,7 @@ const help =
     \\  verify NETWORK LOG               check journal, catalog, coins, notes and balances
     \\  compare NETWORK LOG OTHER         locate the first divergent block and keys
     \\  fingerprint NETWORK LOG           hash logical state after complete recovery
-    \\  proptest SEED [CASES [MODEL]]    use core, headers, pool, v7, forks, bp, or all
+    \\  proptest SEED [CASES [MODEL]]    core, headers, pool, v7, forks, bp, groups, all
     \\  simulate SEED [CASES]            replay selected network and crash cases
     \\  powercut SEED [STEPS]            test reordered, short and failed disk operations
     \\  daemon NETWORK LOG PORT RPC_PORT [DURATION_MS [TCP_PEER [QUIC_ID@PEER ...]]]
@@ -42,16 +42,17 @@ const help =
     \\  init NETWORK LOG                 create a new chain at genesis
     \\  status NETWORK LOG               reopen and verify the selected chain
     \\  import NETWORK LOG BLOCK...      verify and commit from raw block files
-    \\  load NETWORK LOG STREAM [FIRST]  verify length-prefixed blocks starting at 1
+    \\  load NETWORK LOG STREAM [FIRST [GROUP]]  verify framed blocks starting at 1
     \\  dump NETWORK LOG STREAM [FIRST]  save a new archive starting at 1
     \\  sync NETWORK LOG PEER [HEIGHT]   follow an explicit TCP peer
     \\  quic NETWORK LOG PEER ID [HEIGHT]  follow a pinned QUIC peer
     \\  listen NETWORK LOG PORT [COUNT]  serve sequential authenticated QUIC peers
     \\  serve NETWORK LOG PORT           serve one loopback peer (0 selects a port)
-    \\  fill regtest LOG COUNT SEED      build a private scale test, up to 1,048,576
+    \\  fill regtest LOG COUNT SEED [GROUP]  build a private scale test, up to 1,048,576
     \\  mine regtest LOG COUNT SEED      append reproducible private blocks and print hex
     \\
     \\NETWORK is mainnet, testnet, regtest or modern (Regtest NU7 at 1, NU8 at 25).
+    \\GROUP commits 1..160 verified blocks together on disk. Default is 1.
     \\PEER is a loopback port, IPv4:port or [IPv6]:port. Listeners stay on loopback.
     \\This experimental build may reject valid blocks. Do not use for funds.
     \\
@@ -380,10 +381,11 @@ fn handle_archive(host: *node.Production, op: Operation, args: *std.process.ArgI
     const archive = @import("archive.zig");
     const path = args.next() orelse return error.MissingPath;
     const first = if (args.next()) |arg| try std.fmt.parseUnsigned(u32, arg, 10) else 1;
+    const limit = if (op == .load) try group_limit(args) else 1;
     if (args.next() != null) return error.InvalidArguments;
     assert(op == .load or op == .dump);
     const info = if (op == .load)
-        try archive.load(host, path, first, try transport.seconds())
+        try archive.load_grouped(host, path, first, try transport.seconds(), limit)
     else
         try archive.dump(host, path, first);
     const summary = &info.summary;
@@ -502,42 +504,75 @@ fn simulation(args: *std.process.ArgIterator) !void {
     );
 }
 
+fn group_limit(args: *std.process.ArgIterator) !u32 {
+    const raw = args.next() orelse return 1;
+    const n = std.fmt.parseUnsigned(u32, raw, 10) catch return error.InvalidGroupSize;
+    if (n == 0 or n > journal.replacement_max) return error.InvalidGroupSize;
+    assert(n >= 1);
+    assert(n <= journal.replacement_max);
+    return n;
+}
+
+const Generated = struct {
+    random: @import("seed.zig").Random,
+    assembly: *regtest.Workspace,
+    last_len: u32 = 0,
+
+    pub fn next(
+        self: *Generated,
+        parent: *const @import("ledger.zig").State,
+        scratch: *[c.max_block]u8,
+    ) !?[]const u8 {
+        const params = regtest.Params{ .tag = self.random.next(), .nonce = self.random.next() };
+        const out = scratch[0..512];
+        const raw = if (parent.modern)
+            try regtest.modern_candidate(parent, params, self.assembly, out)
+        else
+            try regtest.candidate(parent, params, out);
+        assert(raw.ptr == out.ptr);
+        assert(raw.len > 0 and raw.len <= out.len);
+        self.last_len = @intCast(raw.len);
+        return raw;
+    }
+};
+
 fn mine(host: *node.Production, args: *std.process.ArgIterator, quiet: bool) !void {
     if (host.network != .regtest) return error.PrivateNetworkOnly;
     const blocks = args.next() orelse return error.MissingCount;
     const start = args.next() orelse return error.MissingSeed;
+    const limit = if (quiet) try group_limit(args) else 1;
     if (args.next() != null) return error.InvalidArguments;
     const count = try std.fmt.parseUnsigned(u32, blocks, 10);
     const max: u32 = if (quiet) 1 << 20 else 4096;
     if (count < 1 or count > max) return error.BadStepCount;
     if (count >= host.catalog.entries.len - host.catalog.height) return error.CatalogFull;
     const seed = try std.fmt.parseUnsigned(u64, start, 0);
-    var random = @import("seed.zig").Random{ .state = seed };
     const before = host.catalog.height;
     const now = try transport.seconds();
     const allocation = std.heap.page_allocator;
     const assembly = try allocation.create(regtest.Workspace);
     defer allocation.destroy(assembly);
-    var buffer: [512]u8 = undefined;
+    var source = Generated{ .random = .{ .state = seed }, .assembly = assembly };
+    var done: u32 = 0;
     for (0..count) |_| {
-        const params = regtest.Params{ .tag = random.next(), .nonce = random.next() };
-        const bytes = if (host.head.modern)
-            try regtest.modern_candidate(&host.head, params, assembly, &buffer)
-        else
-            try regtest.candidate(&host.head, params, &buffer);
-        _ = try host.accept(bytes, now);
-        assert(bytes.len < buffer.len);
+        const n = @min(limit, count - done);
+        const accepted = try host.append_offline(&source, n, now);
+        assert(accepted == n);
+        done += accepted;
         if (quiet) {
-            if (host.catalog.height % 32768 == 0) {
+            if (host.catalog.height % 32768 < n) {
                 try print("height {d} occupied {d} slots {d}\n", .{
                     host.catalog.height, host.index.live, host.index.table.len,
                 });
             }
-            continue;
+        } else {
+            assert(n == 1);
+            const bytes = host.memory.scratch[0..source.last_len];
+            try print("mined {d} {s} {x}\n", .{
+                host.catalog.height, &c.display(host.catalog.tip()), bytes,
+            });
         }
-        try print("mined {d} {s} {x}\n", .{
-            host.catalog.height, &c.display(host.catalog.tip()), bytes,
-        });
+        if (done == count) break;
     }
     assert(host.catalog.height == before + count);
 }
@@ -727,6 +762,7 @@ fn proptest(args: *std.process.ArgIterator) !void {
         .{ "v7", @import("v7_model.zig") },
         .{ "forks", @import("fork_model.zig") },
         .{ "bp", @import("bp_model.zig") },
+        .{ "groups", @import("group_model.zig") },
     }) |entry| {
         if (all or std.mem.eql(u8, suite_name, entry[0])) {
             try check_model(entry[1], entry[0], seed, count);

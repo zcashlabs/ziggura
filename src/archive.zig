@@ -1,9 +1,11 @@
 //! A block archive contains u32 little-endian lengths and original wire bodies.
 //! The caller declares the first height. Repeated records must match the journal
-//! byte for byte. Commit one block at a time so an interrupted load can resume.
+//! byte for byte. An interrupted load can resume at the last committed group.
 const std = @import("std");
 const assert = std.debug.assert;
 const c = @import("codec.zig");
+const ledger = @import("ledger.zig");
+const journal = @import("journal.zig");
 const stream = @import("chain_stream.zig");
 const Host = @import("node.zig").Production;
 const File = std.fs.File;
@@ -17,56 +19,105 @@ pub const Result = struct {
 };
 
 pub fn load(host: *Host, path: []const u8, first: u32, now: u64) !Result {
+    assert(!host.stopped);
+    assert(host.catalog.height == host.head.chain.height);
+    return load_grouped(host, path, first, now, 1);
+}
+
+pub fn load_grouped(host: *Host, path: []const u8, first: u32, now: u64, limit: u32) !Result {
+    if (limit == 0 or limit > journal.replacement_max) return error.InvalidGroupSize;
     if (first > host.catalog.height + 1) return error.ArchiveGap;
     const input = try std.fs.cwd().openFile(path, .{});
     defer input.close();
     const meta = try input.stat();
     if (meta.kind != .file) return error.NotRegularFile;
     if (meta.size == 0) return error.EmptyArchive;
-    const available: u64 = host.catalog.entries.len - first;
-    if (meta.size > available * (c.max_block + stream.prefix_bytes)) return error.ArchiveSize;
-
-    var reader: stream.Decoder = undefined;
-    reader.init(&host.memory.scratch);
-    var chunk: [chunk_size]u8 = undefined;
-    var left = meta.size;
-    var height = first;
-    var reused: u32 = 0;
-    var offset: u64 = 0;
-    errdefer std.debug.print("archive stopped at height {d}, record offset {d}\n", .{
-        height, offset,
-    });
-    while (left != 0) {
-        const n = try input.read(chunk[0..@min(left, chunk.len)]);
-        if (n == 0) return error.Truncated;
-        var pos: usize = 0;
-        while (pos < n) {
-            const used = try reader.feed(chunk[pos..n]);
-            assert(used > 0 and used <= n - pos);
-            pos += used;
-            const raw = reader.body() orelse continue;
-            if (height <= host.catalog.height) {
-                const published = try host.catalog.at(height);
-                if (!std.mem.eql(u8, raw, published)) return error.ArchiveConflict;
-                reused += 1;
-            } else {
-                assert(height == host.catalog.height + 1);
-                _ = try host.accept(raw, now);
-            }
-            offset += stream.prefix_bytes + raw.len;
-            height += 1;
-            reader.release();
-        }
-        assert(pos == n and left >= n);
-        left -= n;
+    const available = host.catalog.entries.len - first;
+    if (meta.size > @as(u64, available) * (c.max_block + stream.prefix_bytes)) {
+        return error.ArchiveSize;
     }
-    try reader.finish();
+
+    var buffer: [chunk_size]u8 = undefined;
+    var source = Source{ .file = input, .left = meta.size, .height = first, .chunk = &buffer };
+    source.reader.init(&host.memory.scratch);
+    errdefer std.debug.print("archive stopped at height {d}, record offset {d}\n", .{
+        source.current, source.start,
+    });
+    var reused: u32 = 0;
+    for (first..host.catalog.height + 1) |height| {
+        const raw = try source.read_record() orelse break;
+        const published = try host.catalog.at(@intCast(height));
+        if (!std.mem.eql(u8, raw, published)) return error.ArchiveConflict;
+        reused += 1;
+    }
+    if (source.height > host.catalog.height) {
+        for (0..available + 1) |_| {
+            const count = try host.append_offline(&source, limit, now);
+            if (count < limit) break;
+        } else return error.ArchiveSize;
+    }
+    try source.reader.finish();
     if ((try input.stat()).size != meta.size) return error.ArchiveChanged;
-    const report = reader.report();
-    assert(report.records == height - first and report.bytes == meta.size);
-    assert(offset == meta.size and height > first);
-    return .{ .summary = report, .first = first, .last = height - 1, .reused = reused };
+    const report = source.reader.report();
+    assert(report.records == source.height - first and report.bytes == meta.size);
+    assert(source.height > first and source.left == 0);
+    return .{ .summary = report, .first = first, .last = source.height - 1, .reused = reused };
 }
+
+// Pull at most one record from a read-ahead buffer. The decoder owns the block
+// until the next call. Preexisting blocks never enter an uncommitted group.
+const Source = struct {
+    file: File,
+    left: u64,
+    height: u32,
+    current: u32 = 0,
+    start: u64 = 0,
+    end: u64 = 0,
+    chunk: *[chunk_size]u8,
+    pos: usize = 0,
+    used: usize = 0,
+    reader: stream.Decoder = undefined,
+
+    pub fn next(
+        self: *Source,
+        parent: *const ledger.State,
+        scratch: *[c.max_block]u8,
+    ) !?[]const u8 {
+        assert(self.reader.scratch == scratch);
+        assert(self.height == parent.chain.height + 1);
+        return self.read_record();
+    }
+
+    fn read_record(self: *Source) !?[]const u8 {
+        if (self.reader.body() != null) self.reader.release();
+        self.current = self.height;
+        self.start = self.end;
+        // A short read can supply just one byte. Every non-EOF turn must advance.
+        for (0..c.max_block + stream.prefix_bytes) |_| {
+            if (self.pos == self.used) {
+                if (self.left == 0) {
+                    try self.reader.finish();
+                    return null;
+                }
+                const n = try self.file.read(self.chunk[0..@min(self.left, chunk_size)]);
+                if (n == 0) return error.Truncated;
+                self.pos = 0;
+                self.used = n;
+                self.left -= n;
+            }
+            const n = try self.reader.feed(self.chunk[self.pos..self.used]);
+            assert(n != 0 and n <= self.used - self.pos);
+            self.pos += n;
+            self.end += n;
+            if (self.reader.body()) |raw| {
+                assert(self.end - self.start == raw.len + stream.prefix_bytes);
+                self.height += 1;
+                return raw;
+            }
+        }
+        unreachable;
+    }
+};
 
 pub fn dump(host: *const Host, path: []const u8, first: u32) !Result {
     const last = host.catalog.height;

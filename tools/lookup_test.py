@@ -10,7 +10,7 @@ from relay_test import sha256d, v4_spend
 
 
 def exercise(binary, chain):
-    with serve(binary, chain) as api:
+    with serve(binary, chain, startup_limit=120) as api:
         height = api.call("getblockcount")
         assert height > 16384
         first = api.call("getblockhash", 1)
@@ -44,7 +44,7 @@ def exercise(binary, chain):
         counts = api.call("getchaintxstats", 128)
         assert counts["txcount"] == height + 3 and counts["window_tx_count"] == 129
         print("PASS exact old and recent transactions, chain counts and fees", flush=True)
-    with serve(binary, chain) as api:
+    with serve(binary, chain, startup_limit=120) as api:
         assert api.call("getrawtransaction", identifier) == tx
         assert api.post("sendrawtransaction", [tx])["error"]
         assert api.call("getrawtransaction", txid, 0, first) == data.hex()

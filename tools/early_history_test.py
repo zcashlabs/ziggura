@@ -39,11 +39,11 @@ def check_state(output, stats):
     assert f"Checked {HEIGHT + 1} blocks," in output
 
 
-def offline(binary, root, workers, raw, stats):
+def offline(binary, root, workers, raw, stats, group):
     source = root / "source"
     run(binary, 1, "init", source)
     for n, (through, path) in enumerate(SEGMENTS.items()):
-        receipts = run(binary, workers, "load", source, path, 1 + n * 400)
+        receipts = run(binary, workers, "load", source, path, 1 + n * 400, group)
         assert f"height {through} hash {ANCHORS[through]} " in receipts
         assert f"reused 0 records 400 bytes {path.stat().st_size} " in receipts
         print("PASS", "Mainnet", through, ANCHORS[through], flush=True)
@@ -84,7 +84,9 @@ def sockets(binary, root, workers, source, expected, stats, per_block):
         info = run(binary, workers, proto, log, *peer, HEIGHT)
         assert ANCHORS[HEIGHT] in info, info
         actual = run(binary, workers, "verify", log)
-        assert actual == expected, (proto, expected, actual)
+        # A grouped source has extra physical intent records, with the same logical state.
+        check_state(actual, stats)
+        assert actual.split(" records ")[0] == expected.split(" records ")[0], (proto, actual)
         print("PASS", proto, STATE, flush=True)
 
     with serve(binary, source, network="mainnet", workers=workers, startup_limit=TIMEOUT) as api:
@@ -100,8 +102,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, default=Path("zig-out/bin/zakura-zig"))
     parser.add_argument("--workers", type=int, default=4, choices=range(2, 9))
+    parser.add_argument("--group", type=int, default=1, help="offline commit size in 1..160")
     parser.add_argument("--sockets", action="store_true")
     args = parser.parse_args()
+    if not 1 <= args.group <= 160:
+        parser.error("--group must be 1..160")
     binary = args.bin.resolve(strict=True)
     raw = recording(HEIGHT)
     per_block = []
@@ -110,7 +115,7 @@ def main():
     assert stats["txs"] == 6257 and stats["joinsplits"] == 1873
     with tempfile.TemporaryDirectory(prefix="zig-history-") as directory:
         root = Path(directory)
-        source, serial = offline(binary, root, args.workers, raw, stats)
+        source, serial = offline(binary, root, args.workers, raw, stats, args.group)
         if args.sockets:
             sockets(binary, root, args.workers, source, serial, stats, per_block)
 

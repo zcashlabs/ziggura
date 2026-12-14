@@ -42,6 +42,7 @@ SOCKET_SUITES = (
     ("daemon_test.py", ((), ("--modern",))),
     ("relay_test.py", ((), ("--quic",), ("--modern",), ("--modern", "--quic"))),
     ("reorg_test.py", ((), ("--quic",), ("--modern",), ("--modern", "--quic"))),
+    ("scale_reorg_test.py", ((), ("--quic",))),
     ("pin_test.py", ((), ("--modern",))),
     ("discovery_test.py", ((),)),
     ("signed_discovery_test.py", ((),)),
@@ -251,7 +252,8 @@ def main(argv=None):
                     for cmd in long_commands()]
             for job in jobs:
                 job.result()
-        replay = [sys.executable, "-B", ROOT / "tools/early_history_test.py", "--bin", rel_bin]
+        replay = [sys.executable, "-B", ROOT / "tools/early_history_test.py",
+                  "--bin", rel_bin, "--group", "128"]
         if args.sockets:
             replay.append("--sockets")
         run_checked(replay)
