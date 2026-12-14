@@ -365,6 +365,13 @@ pub const Reply = union(enum) {
     txoutset_info: []const u8,
     /// Server-produced canonical JSON object from `rpc_control.encode_network_info` ONLY.
     network_info: []const u8,
+    /// Server-produced canonical JSON object for `gettxout`, or `null` when absent/spent.
+    /// Non-null payloads are strictly validated as a single bounded RFC 8259 JSON object.
+    tx_out: ?[]const u8,
+    /// Server-produced canonical JSON object for `getbestblockheightandhash` ONLY.
+    height_and_hash: []const u8,
+    /// Server-produced canonical JSON object for `z_getsubtreesbyindex` ONLY.
+    subtrees: []const u8,
 };
 
 /// Validates that `raw` is a single bounded, canonical server-produced RFC 8259 JSON object
@@ -531,6 +538,13 @@ fn write_reply_value(w: *json.Writer, reply: Reply) Error!void {
             if (!std.math.isFinite(d) or d <= 0.0) return error.InvalidFloat;
             try w.put_f64(d);
         },
+        .tx_out => |maybe_obj| {
+            if (maybe_obj) |raw_obj| {
+                try write_validated_server_object(w, raw_obj);
+            } else {
+                try w.put_null();
+            }
+        },
         .block_template,
         .mining_info,
         .block_stats,
@@ -538,6 +552,8 @@ fn write_reply_value(w: *json.Writer, reply: Reply) Error!void {
         .mempool_info,
         .txoutset_info,
         .network_info,
+        .height_and_hash,
+        .subtrees,
         => |raw_obj| try write_validated_server_object(w, raw_obj),
     }
     assert(w.pos > before);

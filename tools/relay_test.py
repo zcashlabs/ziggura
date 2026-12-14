@@ -2,6 +2,7 @@
 """Check transaction relay and deployment of a parent and its child to a private chain."""
 import argparse
 import hashlib
+from decimal import Decimal
 from pathlib import Path
 import struct
 import tempfile
@@ -30,6 +31,28 @@ def wait_pool(api, expected):
             return
         time.sleep(0.05)
     raise AssertionError((expected, got, api.call("getpeerinfo")))
+
+
+def check_outputs(api, origin, parent, child, version, amount, confirmed):
+    tip = api.call("getbestblockhash")
+    assert api.call("gettxout", origin, 0) is None
+    original = api.call("gettxout", origin, 0, False)
+    if confirmed:
+        assert original is None
+    else:
+        assert original["confirmations"] == 100 and original["coinbase"]
+        assert original["version"] == (6 if version == 7 else 4)
+    for include in (True, False):
+        assert api.call("gettxout", parent, 0, include) is None
+        out = api.call("gettxout", child, 0, include)
+        if not (include or confirmed):
+            assert out is None
+            continue
+        assert out["confirmations"] == int(confirmed) and not out["coinbase"], out
+        assert out["bestblock"] == tip and out["version"] == version
+        assert out["scriptPubKey"]["hex"] == "51"
+        assert Decimal(str(out["value"])) * 100_000_000 == amount - 200_000
+        assert api.call("gettxout", child, 1, include) is None
 
 
 def check_template(writer, parent, child, pid, cid):
@@ -95,6 +118,7 @@ def legacy(binary, root, quic):
             assert peer.call("sendrawtransaction", child) == cid
             wait_pool(writer, [pid, cid])
             assert writer.call("getrawtransaction", cid) == child
+            check_outputs(writer, txid, pid, cid, 4, amount, False)
             check_template(writer, parent, child, pid, cid)
             print("PASS immature, orphan, duplicate and conflict rejected, two-way relay", flush=True)
             block = writer.call("generate", 1)[0]
@@ -102,6 +126,7 @@ def legacy(binary, root, quic):
             peer.wait_tip(block)
             for api in (writer, peer):
                 wait_pool(api, [])
+                check_outputs(api, txid, pid, cid, 4, amount, True)
                 assert api.call("getrawtransaction", pid) == parent
                 assert api.call("getrawtransaction", cid) == child
                 assert api.post("sendrawtransaction", [parent])["error"]
@@ -153,6 +178,7 @@ def modern(binary, root, local_only, quic):
                 cid = peer.call("sendrawtransaction", child)
             wait_pool(writer, [pid, cid])
             assert writer.call("getrawtransaction", cid) == child
+            check_outputs(writer, txid, pid, cid, 7, amount, False)
             check_template(writer, parent, child, pid, cid)
             print("PASS NU8 v7 admission, conflicts, maturity and pending outputs", flush=True)
             block = writer.call("generate", 1)[0]
@@ -160,6 +186,7 @@ def modern(binary, root, local_only, quic):
             peer.wait_tip(block)
             for api in (writer, peer):
                 wait_pool(api, [])
+                check_outputs(api, txid, pid, cid, 7, amount, True)
                 assert api.call("getrawtransaction", pid) == parent
                 assert api.call("getrawtransaction", cid) == child
                 assert api.post("sendrawtransaction", [parent])["error"]

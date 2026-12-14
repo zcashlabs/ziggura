@@ -108,6 +108,8 @@ pub fn check(host: anytype) Error!Report {
     try check_catalog_and_samples(&host.catalog, &host.head.chain);
     try check_history(&host.head);
     try check_note_trees(&host.head, &host.index);
+    host.memory.subtrees.check(host.head.notes.sizes(), host.head.chain.height) catch
+        return error.NoteTreeMismatch;
     try check_balances(&host.head);
     const stats = try check_index(&host.index, &host.head);
 

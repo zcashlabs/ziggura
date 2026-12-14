@@ -32,8 +32,12 @@ comptime {
     assert(max_template_request_bytes <= json.max_json_bytes);
     assert(max_blockstats_filter_items == 30);
     assert(std.meta.fields(BlockStatField).len == 32);
+    assert(std.meta.fields(SubtreePool).len == 3);
+    for (std.meta.fields(SubtreePool)) |pf| {
+        assert(pf.name.len >= 7 and pf.name.len <= 8);
+    }
     for (std.meta.fields(ControlMethod)) |cf| {
-        assert(cf.name.len >= 13 and cf.name.len <= 15);
+        assert(cf.name.len >= 8 and cf.name.len <= 25);
         assert(Method.parse(cf.name) == null);
     }
 }
@@ -187,17 +191,20 @@ pub const ControlMethod = enum(u8) {
     getmempoolinfo,
     gettxoutsetinfo,
     getnetworkinfo,
+    gettxout,
+    getbestblockheightandhash,
+    z_getsubtreesbyindex,
 
     pub fn name(self: ControlMethod) []const u8 {
-        comptime assert(std.meta.fields(ControlMethod).len == 6);
+        comptime assert(std.meta.fields(ControlMethod).len == 9);
         const result = @tagName(self);
-        assert(result.len >= 13);
+        assert(result.len >= 8);
         return result;
     }
 
     pub fn parse(text: []const u8) ?ControlMethod {
-        comptime assert(std.meta.fields(ControlMethod).len == 6);
-        if (text.len < 13 or text.len > 15) return null;
+        comptime assert(std.meta.fields(ControlMethod).len == 9);
+        if (text.len < 8 or text.len > 25) return null;
         inline for (std.meta.fields(ControlMethod)) |field| {
             if (std.mem.eql(u8, text, field.name)) {
                 const m: ControlMethod = @enumFromInt(field.value);
@@ -280,6 +287,52 @@ pub const GetChainTxStatsParams = struct {
     block_hash: ?c.Hash = null,
 };
 
+/// Parameters for `gettxout` (`[txid, n, include_mempool?]`).
+/// `txid` uses internal raw byte order (decoded from big-endian RPC display hex).
+/// Provenance: Zakura `gettxout` (`crates/zakura-rpc/src/methods.rs`, MIT OR Apache-2.0).
+pub const GetTxOutParams = struct {
+    txid: c.Hash,
+    n: u32,
+    include_mempool: bool = true,
+};
+
+/// Shielded note-commitment subtree pool identifier for `z_getsubtreesbyindex`.
+/// Provenance: Zakura `z_getsubtreesbyindex` (`crates/zakura-rpc/src/methods.rs`,
+/// MIT OR Apache-2.0): exact lowercase `"sapling"`, `"orchard"`, or `"ironwood"`.
+pub const SubtreePool = enum(u8) {
+    sapling,
+    orchard,
+    ironwood,
+
+    pub fn name(self: SubtreePool) []const u8 {
+        comptime assert(std.meta.fields(SubtreePool).len == 3);
+        const result = @tagName(self);
+        assert(result.len >= 7 and result.len <= 8);
+        return result;
+    }
+
+    pub fn parse(text: []const u8) ?SubtreePool {
+        comptime assert(std.meta.fields(SubtreePool).len == 3);
+        if (text.len < 7 or text.len > 8) return null;
+        inline for (std.meta.fields(SubtreePool)) |field| {
+            if (std.mem.eql(u8, text, field.name)) {
+                const p: SubtreePool = @enumFromInt(field.value);
+                assert(std.mem.eql(u8, p.name(), text));
+                return p;
+            }
+        }
+        return null;
+    }
+};
+
+/// Parameters for `z_getsubtreesbyindex` (`[pool, start_index, limit?]`).
+/// Indices match Zakura's `NoteCommitmentSubtreeIndex(pub u16)` (`zakura-chain/src/subtree.rs`).
+pub const GetSubtreesParams = struct {
+    pool: SubtreePool,
+    start_index: u16,
+    limit: ?u16 = null,
+};
+
 pub const ControlCall = union(ControlMethod) {
     getdifficulty: void,
     getblockstats: GetBlockStatsParams,
@@ -287,6 +340,9 @@ pub const ControlCall = union(ControlMethod) {
     getmempoolinfo: void,
     gettxoutsetinfo: void,
     getnetworkinfo: void,
+    gettxout: GetTxOutParams,
+    getbestblockheightandhash: void,
+    z_getsubtreesbyindex: GetSubtreesParams,
 };
 
 /// Unified endpoint call covering both core (`Call`) and local control (`ControlCall`) RPCs.
@@ -371,6 +427,14 @@ pub fn decode_control_call(
         },
         .getblockstats => .{ .getblockstats = try decode_getblockstats(&args) },
         .getchaintxstats => .{ .getchaintxstats = try decode_getchaintxstats(&args) },
+        .gettxout => .{ .gettxout = try decode_gettxout(&args) },
+        .getbestblockheightandhash => blk: {
+            if (args.count != 0) return error.InvalidParams;
+            break :blk .{ .getbestblockheightandhash = {} };
+        },
+        .z_getsubtreesbyindex => .{
+            .z_getsubtreesbyindex = try decode_z_getsubtreesbyindex(&args),
+        },
     };
 }
 
@@ -666,6 +730,61 @@ fn decode_getchaintxstats(args: *const ArgList) ParamError!GetChainTxStatsParams
     return out;
 }
 
+fn decode_gettxout(args: *const ArgList) ParamError!GetTxOutParams {
+    assert(args.count <= max_params);
+    if (args.count < 2 or args.count > 3) return error.InvalidParams;
+    const txid = try parse_hash_arg(args.items[0]);
+    const n = try parse_u32_arg(args.items[1]);
+    var include_mempool: bool = true;
+    if (args.count == 3 and args.items[2].kind != .null_val) {
+        if (args.items[2].kind != .bool_val) return error.InvalidParams;
+        include_mempool = json.parse_bool(args.items[2].raw) catch return error.InvalidParams;
+    }
+    assert(args.count == 2 or args.count == 3);
+    return .{ .txid = txid, .n = n, .include_mempool = include_mempool };
+}
+
+fn decode_z_getsubtreesbyindex(args: *const ArgList) ParamError!GetSubtreesParams {
+    assert(args.count <= max_params);
+    if (args.count < 2 or args.count > 3) return error.InvalidParams;
+    const pool = try parse_subtree_pool(args.items[0]);
+    const start_index = try parse_u16_arg(args.items[1]);
+    var limit: ?u16 = null;
+    if (args.count == 3 and args.items[2].kind != .null_val) {
+        limit = try parse_u16_arg(args.items[2]);
+    }
+    assert(args.count == 2 or args.count == 3);
+    return .{ .pool = pool, .start_index = start_index, .limit = limit };
+}
+
+fn parse_subtree_pool(span: json.Span) ParamError!SubtreePool {
+    if (span.kind != .string) return error.InvalidParams;
+    var buf: [16]u8 = undefined;
+    const text = json.unescape_string(span.raw, &buf) catch return error.InvalidParameter;
+    const pool = SubtreePool.parse(text) orelse return error.InvalidParameter;
+    assert(std.mem.eql(u8, pool.name(), text));
+    assert(text.len >= 7 and text.len <= 8);
+    return pool;
+}
+
+fn parse_u32_arg(span: json.Span) ParamError!u32 {
+    if (span.kind != .number) return error.InvalidParams;
+    if (span.raw.len == 0 or span.raw[0] == '-') return error.InvalidParams;
+    const val = json.parse_u32(span.raw) catch return error.InvalidParams;
+    assert(span.raw.len >= 1);
+    assert(span.raw[0] != '-');
+    return val;
+}
+
+fn parse_u16_arg(span: json.Span) ParamError!u16 {
+    const val = try parse_u32_arg(span);
+    if (val > std.math.maxInt(u16)) return error.InvalidParams;
+    const out: u16 = @intCast(val);
+    assert(out == val);
+    assert(span.raw[0] != '-');
+    return out;
+}
+
 fn parse_hash_arg(span: json.Span) ParamError!c.Hash {
     if (span.kind != .string) return error.InvalidParams;
     if (json.string_has_escape(span.raw)) return error.InvalidParams;
@@ -862,7 +981,12 @@ fn write_control_call_params(w: *json.Writer, call: ControlCall) json.Error!void
     const before = w.pos;
     try w.put_byte('[');
     switch (call) {
-        .getdifficulty, .getmempoolinfo, .gettxoutsetinfo, .getnetworkinfo => {},
+        .getdifficulty,
+        .getmempoolinfo,
+        .gettxoutsetinfo,
+        .getnetworkinfo,
+        .getbestblockheightandhash,
+        => {},
         .getblockstats => |p| {
             try write_block_ref(w, p.target);
             if (p.filter_mask != 0) {
@@ -882,6 +1006,22 @@ fn write_control_call_params(w: *json.Writer, call: ControlCall) json.Error!void
                 try w.put_null();
                 try w.put_byte(',');
                 try w.put_hash_display(bh);
+            }
+        },
+        .gettxout => |p| {
+            try w.put_hash_display(p.txid);
+            try w.put_byte(',');
+            try w.put_int(u32, p.n);
+            try w.put_byte(',');
+            try w.put_bool(p.include_mempool);
+        },
+        .z_getsubtreesbyindex => |p| {
+            try w.put_string(p.pool.name());
+            try w.put_byte(',');
+            try w.put_int(u16, p.start_index);
+            if (p.limit) |lim| {
+                try w.put_byte(',');
+                try w.put_int(u16, lim);
             }
         },
     }

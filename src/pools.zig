@@ -11,6 +11,7 @@ const funding = @import("funding.zig");
 const history = @import("history.zig");
 const sapling = @import("sapling_tree.zig");
 const orchard = @import("orchard_tree.zig");
+const subtrees = @import("subtree_index.zig");
 
 pub const Error = block.Error || idx.Error || sapling.Error || orchard.Error ||
     history.Error || error{ UnknownAnchor, BadPoolBalance, SupplyMismatch };
@@ -97,6 +98,15 @@ pub const Trees = struct {
     i: orchard.Tree,
     roots: Roots,
     dirty: [3]bool = @splat(false),
+    // Per-block receipt. Historical rows belong to the owning node.
+    completed: subtrees.Delta = subtrees.none,
+
+    pub fn sizes(self: *const Trees) [3]u64 {
+        const sizes_now = [3]u64{ self.s.size(), self.o.size(), self.i.size() };
+        assert(sizes_now[0] <= sapling.max_leaves);
+        assert(sizes_now[1] <= orchard.max_leaves and sizes_now[2] <= orchard.max_leaves);
+        return sizes_now;
+    }
 
     pub fn init() Trees {
         const s = sapling.Tree.init();
@@ -141,7 +151,9 @@ pub const Trees = struct {
         assert(bundle.outputs.len == output_size * bundle.output_count);
         for (0..bundle.output_count) |n| {
             const out = bundle.outputs[n * output_size ..];
-            try self.s.append(out[32..64].*);
+            if (try self.s.append_tracking(out[32..64].*)) |root| {
+                subtrees.complete(&self.completed, .sapling, self.s.size(), root);
+            }
             self.dirty[0] = true;
         }
         try self.actions(index, height, .orchard, &t.orchard);
@@ -163,7 +175,9 @@ pub const Trees = struct {
         for (0..bundle.count) |n| {
             const action = bundle.items[n * 820 ..];
             try index.mark(idx.nullifier(pool, action[32..64].*), height);
-            try tree.append(action[96..128].*);
+            if (try tree.append_tracking(action[96..128].*)) |root| {
+                subtrees.complete(&self.completed, pool, tree.size(), root);
+            }
         }
         self.dirty[@intFromEnum(pool)] = true;
     }
@@ -317,4 +331,57 @@ test "Sprout pool delta enforces ZIP 209 turnstile bounds and supply identity" {
     d3.account(&overdraw_tx, 0);
     d3.account_sprout(-301);
     try std.testing.expectError(error.BadPoolBalance, d3.apply(after_unshield, &empty_cb));
+}
+
+test "one block can complete three independent subtrees before its final output" {
+    const vectors = @import("subtree_vectors.zig");
+    const testing = std.testing;
+    const Memory = idx.Memory(.{ .cells = 64, .changes = 24, .scripts = 32, .added_scripts = 16 });
+    var mem: Memory = undefined;
+    var index = mem.init(c.zero);
+    var raw: [2][vectors.legacy_max_bytes]u8 = undefined;
+    var parents: [31]c.Hash = undefined;
+    for (0..15) |i| parents[i] = sapling.empty_root(@intCast(i + 1));
+    const s = vectors.encode_legacy_frontier(sapling.empty_root(0), null, 32767, &parents, &raw[0]);
+    for (0..15) |i| parents[i] = orchard.empty_roots[i + 1].to_bytes();
+    const leaf = orchard.empty_roots[0].to_bytes();
+    const o = vectors.encode_legacy_frontier(leaf, null, 32767, &parents, &raw[1]);
+    var trees = try Trees.from_legacy(.{ s, o, o });
+    try testing.expectEqual([_]u64{65535} ** 3, trees.sizes());
+    try index.begin(index.stamp);
+    try trees.finish(&index, 0);
+    index.publish(c.sha256d("parent"));
+
+    var outputs = [_]u8{0} ** (2 * 756);
+    var actions = [_]u8{0} ** (2 * 820);
+    for (0..2) |i| {
+        outputs[i * 756 + 32] = 1;
+        actions[i * 820 + 32] = @intCast(i + 1);
+        @memcpy(actions[i * 820 + 96 ..][0..32], &leaf);
+    }
+    const a = tx.Actions{ .items = &actions, .count = 2, .anchor = &trees.roots[1] };
+    const t = tx.Tx{
+        .version = 6,
+        .sapling = .{ .outputs = &outputs, .output_count = 2 },
+        .orchard = a,
+        .ironwood = a,
+    };
+    try index.begin(index.stamp);
+    try trees.add(&index, 1, &t);
+    try trees.finish(&index, 1);
+    try testing.expectEqual([_]u64{65537} ** 3, trees.sizes());
+    var result: subtrees.Store(8) = undefined;
+    result.reset();
+    result.publish(1, &trees.completed);
+    try result.check(trees.sizes(), 1);
+    for (trees.sizes(), 0..) |size, p| {
+        const rows = try result.range(@enumFromInt(p), size, 1, 0, null);
+        const expected = if (p == 0)
+            vectors.sapling_empty_subtree_root
+        else
+            vectors.orchard_empty_subtree_root;
+        try testing.expectEqual(@as(usize, 1), rows.len);
+        try testing.expectEqual(expected, rows[0].root);
+        try testing.expectEqual(@as(u32, 1), rows[0].end_height);
+    }
 }

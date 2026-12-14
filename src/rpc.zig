@@ -7,6 +7,8 @@ const c = @import("codec.zig");
 const rpc = @import("rpc_wire.zig");
 const query = @import("rpc_query.zig");
 const control = @import("rpc_control.zig");
+const coins = @import("rpc_coins.zig");
+const subtrees = @import("rpc_subtrees.zig");
 const inventory = @import("rpc_pool.zig");
 const mining = @import("rpc_template.zig");
 const block_tx = @import("v7_block_tx.zig");
@@ -219,6 +221,10 @@ pub const Workspace = struct {
         const full = if (owner.indexed) owner.lookup.full else null;
         const dst = &self.response_json;
         return switch (call.*) {
+            .gettxout,
+            .getbestblockheightandhash,
+            .z_getsubtreesbyindex,
+            => self.dispatch_state(owner, call),
             .getdifficulty => blk: {
                 const diff = control.difficulty_value(head) catch |err|
                     break :blk .{ .failure = control.to_rpc_error(err) };
@@ -267,6 +273,50 @@ pub const Workspace = struct {
                 ) catch |err| break :blk .{ .failure = control.to_rpc_error(err) };
                 break :blk .{ .value = .{ .network_info = out } };
             },
+        };
+    }
+
+    fn dispatch_state(self: *Workspace, owner: anytype, call: *const rpc.ControlCall) Response {
+        const host = owner.host;
+        const head = &host.head;
+        const height = head.chain.height;
+        const buf = &self.response_json;
+        assert(!host.stopped and height == host.catalog.height);
+        assert(std.mem.eql(u8, &head.chain.tip, &host.catalog.tip()));
+        return switch (call.*) {
+            .gettxout => |p| blk: {
+                const out = coins.encode(owner, p.txid, p.n, p.include_mempool, buf) catch |err|
+                    break :blk .{ .failure = coins.to_rpc_error(err) };
+                break :blk .{ .value = .{ .tx_out = out } };
+            },
+            .getbestblockheightandhash => blk: {
+                const out = subtrees.tip(height, head.chain.tip, buf) catch
+                    return reject(.internal_error, "Cannot encode chain tip");
+                break :blk .{ .value = .{ .height_and_hash = out } };
+            },
+            .z_getsubtreesbyindex => |p| blk: {
+                const pool: @import("index.zig").Pool = switch (p.pool) {
+                    .sapling => .sapling,
+                    .orchard => .orchard,
+                    .ironwood => .ironwood,
+                };
+                const sizes = head.notes.sizes();
+                const out = subtrees.subtrees(
+                    &host.memory.subtrees,
+                    pool,
+                    sizes[@intFromEnum(pool)],
+                    height,
+                    p.start_index,
+                    p.limit,
+                    buf,
+                ) catch |err| switch (err) {
+                    error.SubtreeMismatch => return reject(.database, "Subtree index mismatch"),
+                    error.NoSpace => return reject(.response_too_large, "Reduce subtree limit"),
+                    else => return reject(.internal_error, "Cannot encode subtrees"),
+                };
+                break :blk .{ .value = .{ .subtrees = out } };
+            },
+            else => unreachable,
         };
     }
 

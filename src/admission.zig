@@ -78,6 +78,7 @@ pub const Workspace = struct {
         defer confirmed.discard();
         try self.install(pending, confirmed, count, height);
         scratch.next = parent.*;
+        scratch.next.notes.completed = @import("subtree_index.zig").none;
         scratch.next.chain.height = height;
         scratch.stats = .{};
         var delta = pools.Delta{};

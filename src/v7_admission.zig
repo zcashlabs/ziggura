@@ -386,6 +386,7 @@ pub const Workspace = struct {
 
         try self.install_parents(pending, confirmed, options.pq_storage, count, next_height);
         var notes_copy = state.notes.*;
+        notes_copy.completed = @import("subtree_index.zig").none;
         var delta = pools.Delta{};
         var sig_budget = sigops.Budget{};
         var sh_budget = rules.Budget{};

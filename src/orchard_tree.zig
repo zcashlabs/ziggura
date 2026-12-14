@@ -13,6 +13,13 @@ const sinsemilla = @import("sinsemilla.zig");
 /// anchors, nullifiers, and bundle commitments for Orchard and Ironwood.
 pub const depth: u8 = 32;
 
+/// Depth of a tracked Orchard / Ironwood note commitment subtree (`z_getsubtreesbyindex`).
+/// Matches `zcashd` / Zebra / Zakura `TRACKED_SUBTREE_HEIGHT = 16` (MIT OR Apache-2.0).
+pub const subtree_depth: u8 = 16;
+
+/// Number of leaves in one completed depth-16 Orchard / Ironwood subtree (`2^16 = 65,536`).
+pub const subtree_leaves: u64 = @as(u64, 1) << subtree_depth;
+
 /// Maximum leaf capacity of the depth-32 note commitment tree (2^32).
 pub const max_leaves: u64 = @as(u64, 1) << depth;
 
@@ -383,18 +390,44 @@ pub const Tree = struct {
     /// Appends a canonical 32-byte little-endian note commitment x-coordinate (`cmx`).
     pub fn append(self: *Tree, commitment: [32]u8) Error!void {
         assert(self.is_valid());
+        const before = self.count;
+        _ = try self.append_tracking(commitment);
+        assert(self.count == before + 1);
+        assert(self.is_valid());
+    }
+
+    /// Appends a canonical 32-byte little-endian note commitment x-coordinate (`cmx`),
+    /// returning the canonical 32-byte little-endian depth-16 subtree root
+    /// (unreversed, matching `z_getsubtreesbyindex`) iff the new size is a
+    /// multiple of `subtree_leaves` (65,536).
+    pub fn append_tracking(self: *Tree, commitment: [32]u8) Error!?[32]u8 {
+        assert(self.is_valid());
         if (self.count >= max_leaves) {
             return error.TreeFull;
         }
         const before = self.count;
         const leaf = pallas.Fp.from_bytes(commitment) catch return error.NonCanonicalCommitment;
-        try self.append_fp(leaf);
+        const completed = try self.append_fp_tracking(leaf);
         assert(self.count == before + 1);
         assert(self.is_valid());
+        if (completed) |subtree_root| {
+            const out = subtree_root.to_bytes();
+            assert((out[31] & 0x80) == 0);
+            return out;
+        }
+        return null;
     }
 
     /// Appends a validated `pallas.Fp` leaf commitment.
     pub fn append_fp(self: *Tree, leaf: pallas.Fp) Error!void {
+        assert(self.is_valid());
+        const before = self.count;
+        _ = try self.append_fp_tracking(leaf);
+        assert(self.count == before + 1);
+        assert(self.is_valid());
+    }
+
+    fn append_fp_tracking(self: *Tree, leaf: pallas.Fp) Error!?pallas.Fp {
         assert(self.is_valid());
         if (self.count >= max_leaves) {
             return error.TreeFull;
@@ -402,15 +435,21 @@ pub const Tree = struct {
         const before = self.count;
         var carry = leaf;
         var level: u8 = 0;
+        var completed: ?pallas.Fp = null;
         while (level < depth and ((self.count >> @intCast(level)) & 1) == 1) : (level += 1) {
             carry = sinsemilla.merkle_crh(level, self.peaks[level], carry);
             self.peaks[level] = pallas.Fp.zero;
+            if (level == subtree_depth - 1) {
+                completed = carry;
+            }
         }
         assert(level <= depth);
         self.peaks[level] = carry;
         self.count += 1;
         assert(self.count == before + 1);
+        assert((completed != null) == ((self.count & (subtree_leaves - 1)) == 0));
         assert(self.is_valid());
+        return completed;
     }
 
     /// Computes the current Merkle root as a `pallas.Fp` field element.
@@ -498,7 +537,12 @@ pub const Tree = struct {
 
 comptime {
     assert(depth == 32);
+    assert(subtree_depth == 16);
+    assert(subtree_depth < depth);
+    assert(subtree_leaves == 65_536);
     assert(max_leaves == 4_294_967_296);
+    assert((max_leaves & (subtree_leaves - 1)) == 0);
+    assert(@sizeOf(Tree) == 1064);
     assert(empty_roots[0].eql(uncommitted_leaf));
     assert(legacy_max_bytes == 1090);
 }
@@ -890,4 +934,232 @@ test "mainnet fixtures/nu7.zref replay: Orchard and Ironwood trees after height 
     try testing.expectEqual(@as(u32, 804), ironwood_appends);
     try testing.expectEqual(@as(u64, 50_480_873 + 112), orchard.size());
     try testing.expectEqual(@as(u64, 1_050_414 + 804), ironwood.size());
+}
+
+const TestSubtreeSpec = struct {
+    pub const Tree = @import("orchard_tree.zig").Tree;
+
+    pub fn combine(level: u8, left: [32]u8, right: [32]u8) [32]u8 {
+        assert(level < depth);
+        const l = pallas.Fp.from_bytes(left) catch unreachable;
+        const r = pallas.Fp.from_bytes(right) catch unreachable;
+        const out = sinsemilla.merkle_crh(level, l, r).to_bytes();
+        assert((out[31] & 0x80) == 0);
+        return out;
+    }
+
+    pub fn empty_root(level: u8) [32]u8 {
+        assert(level <= depth);
+        const out = empty_roots[level].to_bytes();
+        assert((out[31] & 0x80) == 0);
+        return out;
+    }
+};
+
+fn test_collect_nu7_actions(
+    orchard_t: *Tree,
+    orchard_p: *Tree,
+    ironwood_t: *Tree,
+    ironwood_p: *Tree,
+    block_bytes: []const u8,
+    o_sample: *[32][32]u8,
+    o_n: *u32,
+    i_sample: *[32][32]u8,
+    i_n: *u32,
+) !void {
+    const block = @import("block.zig");
+    const tx = @import("transaction.zig");
+    const codec = @import("codec.zig");
+    const testing = std.testing;
+    assert(o_n.* <= o_sample.len and i_n.* <= i_sample.len);
+
+    const parsed = try block.Parsed.parse(block_bytes, .mainnet);
+    var tx_reader = try codec.Reader.init(parsed.transactions);
+    var tx_idx: u32 = 0;
+    while (tx_idx < parsed.count) : (tx_idx += 1) {
+        const parsed_tx = try tx.Tx.read(&tx_reader);
+        var oi: u32 = 0;
+        while (oi < parsed_tx.orchard.count) : (oi += 1) {
+            const cmx: [32]u8 = parsed_tx.orchard.items[oi * 820 + 96 ..][0..32].*;
+            try testing.expectEqual(@as(?[32]u8, null), try orchard_t.append_tracking(cmx));
+            try orchard_p.append(cmx);
+            try testing.expect(std.meta.eql(orchard_t.*, orchard_p.*));
+            if (o_n.* < o_sample.len) {
+                o_sample[o_n.*] = cmx;
+                o_n.* += 1;
+            }
+        }
+        var ii: u32 = 0;
+        while (ii < parsed_tx.ironwood.count) : (ii += 1) {
+            const cmx: [32]u8 = parsed_tx.ironwood.items[ii * 820 + 96 ..][0..32].*;
+            try testing.expectEqual(@as(?[32]u8, null), try ironwood_t.append_tracking(cmx));
+            try ironwood_p.append(cmx);
+            try testing.expect(std.meta.eql(ironwood_t.*, ironwood_p.*));
+            if (i_n.* < i_sample.len) {
+                i_sample[i_n.*] = cmx;
+                i_n.* += 1;
+            }
+        }
+    }
+    assert(tx_reader.left() == 0);
+}
+
+test "Orchard append_tracking: empty-subtree KATs and full boundary index matrix" {
+    const sv = @import("subtree_vectors.zig");
+
+    for ([_]u16{ 0, 1, 3, 16, 770, 0xffff }) |sub_idx| {
+        try sv.verify_empty_subtree_kat(TestSubtreeSpec, sub_idx, sv.orchard_empty_subtree_root);
+    }
+
+    var rng = sv.Rng.init(0x4f72_6368_6172_6401);
+    var tail: [sv.tail_leaves][32]u8 = undefined;
+    var lower: [sv.lower_ommer_count][32]u8 = undefined;
+    var upper: [sv.upper_ommer_count][32]u8 = undefined;
+    var post: [3][32]u8 = undefined;
+    for (sv.boundary_indices) |sub_idx| {
+        for (&tail) |*n| n.* = rng.next_node();
+        for (&lower) |*n| n.* = rng.next_node();
+        for (&upper) |*n| n.* = rng.next_node();
+        for (&post) |*n| n.* = rng.next_node();
+        _ = try sv.verify_boundary_case(TestSubtreeSpec, sub_idx, &tail, &lower, &upper, &post);
+    }
+}
+
+test "Orchard append_tracking: carry merge into peaks[18], two-step boundaries, and errors" {
+    const testing = std.testing;
+    const sv = @import("subtree_vectors.zig");
+    var rng = sv.Rng.init(0x4f72_6368_6172_6402);
+
+    // Chain 4 subtrees and verify eager carry leaves peaks[18] populated and peaks[0..18] zero.
+    const subs = try sv.verify_four_subtree_chain(TestSubtreeSpec, &rng);
+    const m17_0 = TestSubtreeSpec.combine(16, subs[0], subs[1]);
+    var parents = [_][32]u8{empty_roots[0].to_bytes()} ** (depth - 1);
+    for (0..subtree_depth - 1) |d| parents[d] = empty_roots[d + 1].to_bytes();
+    parents[15] = subs[2];
+    parents[16] = m17_0;
+    const mask3: u32 = (@as(u32, 3) << (subtree_depth - 1)) | 0x7fff;
+    var legacy_buf: [legacy_max_bytes]u8 = undefined;
+    const enc = sv.encode_legacy_frontier(
+        empty_roots[0].to_bytes(),
+        null,
+        mask3,
+        &parents,
+        &legacy_buf,
+    );
+    var t_carry = try Tree.from_legacy(enc);
+    const completed = (try t_carry.append_tracking(empty_roots[0].to_bytes())).?;
+    try testing.expectEqualSlices(u8, &sv.orchard_empty_subtree_root, &completed);
+    const expected_m18 = TestSubtreeSpec.combine(
+        17,
+        m17_0,
+        TestSubtreeSpec.combine(16, subs[2], completed),
+    );
+    try testing.expectEqualSlices(u8, &expected_m18, &t_carry.peaks[18].to_bytes());
+    var lv: u8 = 0;
+    while (lv < 18) : (lv += 1) {
+        try testing.expect(t_carry.peaks[lv].is_zero());
+    }
+
+    // Even-count (right != null) two-step boundaries including full capacity.
+    for ([_]u16{ 0, 1, 7, 0x7fff, 0xffff }) |sub_idx| {
+        try sv.verify_two_step_boundary(TestSubtreeSpec, sub_idx, &rng);
+    }
+
+    // Negative: non-canonical commitment at boundary does not mutate tree or emit subtree.
+    const enc0 = sv.encode_legacy_frontier(
+        empty_roots[0].to_bytes(),
+        null,
+        0x7fff,
+        &parents,
+        &legacy_buf,
+    );
+    var t_neg = try Tree.from_legacy(enc0);
+    const snap = t_neg;
+    try testing.expectError(error.NonCanonicalCommitment, t_neg.append_tracking([_]u8{0xff} ** 32));
+    try testing.expect(std.meta.eql(snap, t_neg));
+    const ok_sub = (try t_neg.append_tracking(empty_roots[0].to_bytes())).?;
+    try testing.expectEqualSlices(u8, &sv.orchard_empty_subtree_root, &ok_sub);
+
+    // Negative: full 2^32 tree returns TreeFull (preserving original precedence) without mutation.
+    const enc_full = sv.encode_legacy_frontier(
+        empty_roots[0].to_bytes(),
+        empty_roots[0].to_bytes(),
+        0x7fff_ffff,
+        &parents,
+        &legacy_buf,
+    );
+    var t_full = try Tree.from_legacy(enc_full);
+    const snap_full = t_full;
+    try testing.expectError(error.TreeFull, t_full.append_tracking(empty_roots[0].to_bytes()));
+    try testing.expectError(error.TreeFull, t_full.append_tracking([_]u8{0xff} ** 32));
+    try testing.expect(std.meta.eql(snap_full, t_full));
+}
+
+test "Orchard append_tracking: seeded sweep and fixtures/nu7.zref Orchard/Ironwood boundaries" {
+    const testing = std.testing;
+    const sv = @import("subtree_vectors.zig");
+    const reference = @import("reference.zig");
+
+    try sv.verify_seeded_property_sweep(TestSubtreeSpec, 0x4f52_4348_5355_4231, 12);
+
+    const filedata = try std.fs.cwd().readFileAlloc(
+        testing.allocator,
+        "fixtures/nu7.zref",
+        reference.file_size,
+    );
+    defer testing.allocator.free(filedata);
+
+    var reader = try reference.Reader.init(filedata);
+    var o_track = try Tree.from_legacy(reader.trees[1]);
+    var o_plain = try Tree.from_legacy(reader.trees[1]);
+    var i_track = try Tree.from_legacy(reader.trees[2]);
+    var i_plain = try Tree.from_legacy(reader.trees[2]);
+
+    const o_upper = try sv.extract_upper_frontier(reader.trees[1]);
+    const i_upper = try sv.extract_upper_frontier(reader.trees[2]);
+    try testing.expectEqual(@as(u16, 770), o_upper.sub_idx);
+    try testing.expectEqual(@as(u16, 16), i_upper.sub_idx);
+
+    var o_sample: [32][32]u8 = undefined;
+    var i_sample: [32][32]u8 = undefined;
+    var o_n: u32 = 0;
+    var i_n: u32 = 0;
+    var rec_idx: u32 = 0;
+    while (rec_idx < reference.count) : (rec_idx += 1) {
+        const record = try reader.next();
+        if (record.height <= reference.activation) continue;
+        try test_collect_nu7_actions(
+            &o_track,
+            &o_plain,
+            &i_track,
+            &i_plain,
+            record.bytes,
+            &o_sample,
+            &o_n,
+            &i_sample,
+            &i_n,
+        );
+        try testing.expectEqualSlices(u8, &record.roots[1], &o_track.root());
+        try testing.expectEqualSlices(u8, &record.roots[2], &i_track.root());
+    }
+    try testing.expectEqual(@as(u32, 32), o_n);
+    try testing.expectEqual(@as(u32, 32), i_n);
+
+    // Cross real next Mainnet Orchard (771 * 65_536) and Ironwood (17 * 65_536) boundaries.
+    _ = try sv.verify_boundary_case(
+        TestSubtreeSpec,
+        o_upper.sub_idx,
+        o_sample[0..sv.tail_leaves],
+        o_sample[16..28],
+        &o_upper.upper_ommers,
+        o_sample[28..32],
+    );
+    _ = try sv.verify_boundary_case(
+        TestSubtreeSpec,
+        i_upper.sub_idx,
+        i_sample[0..sv.tail_leaves],
+        i_sample[16..28],
+        &i_upper.upper_ommers,
+        i_sample[28..32],
+    );
 }

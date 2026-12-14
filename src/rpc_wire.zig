@@ -93,6 +93,9 @@ pub const ControlMethod = call_codec.ControlMethod;
 pub const BlockStatField = call_codec.BlockStatField;
 pub const GetBlockStatsParams = call_codec.GetBlockStatsParams;
 pub const GetChainTxStatsParams = call_codec.GetChainTxStatsParams;
+pub const GetTxOutParams = call_codec.GetTxOutParams;
+pub const SubtreePool = call_codec.SubtreePool;
+pub const GetSubtreesParams = call_codec.GetSubtreesParams;
 pub const ControlCall = call_codec.ControlCall;
 pub const EndpointCall = call_codec.EndpointCall;
 
@@ -1619,4 +1622,8 @@ test "control methods structured wire roundtrips, bounds, and negative rejection
             .block_stats = "{},\"injected\":1",
         }, false),
     );
+}
+
+test {
+    _ = @import("rpc_wire_extra_test.zig");
 }

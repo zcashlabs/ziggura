@@ -42,6 +42,30 @@ def confirm(miner, peers, height, txids, parent):
     return head
 
 
+def compare_queries(zig, ref, tip, height, payments=()):
+    for name, args in (
+        ("getbestblockheightandhash", ()),
+        ("z_getsubtreesbyindex", ("sapling", 0)),
+        ("z_getsubtreesbyindex", ("orchard", 0, 10)),
+        ("z_getsubtreesbyindex", ("ironwood", 0, 10)),
+    ):
+        expected = ref.call(name, *args)
+        assert zig.call(name, *args) == expected, (name, args, expected)
+    assert zig.call("getbestblockheightandhash") == {
+        "height": height, "hash": list(bytes.fromhex(tip)[::-1]),
+    }
+    coinbase = ref.call("getblock", tip, 1)["tx"][0]
+    present = 0
+    for txid in [coinbase, *(p[0] for p in payments), "00" * 32]:
+        expected = ref.call("gettxout", txid, 0, False)
+        actual = zig.call("gettxout", txid, 0, False)
+        assert actual == expected, (txid, actual, expected)
+        present += actual is not None
+    assert present > 0
+    print("PASS stock tip, 3 subtree responses and", present, "unspent outputs at", height,
+          flush=True)
+
+
 def bridge(binary, root, left, right, tip, payments, workers):
     chain = root / "bridge.db"
     run(binary, "init", chain, network="modern")
@@ -55,6 +79,7 @@ def bridge(binary, root, left, right, tip, payments, workers):
             for api in peers.values():
                 wait_for(api, "getrawmempool", set())
             print("PASS simultaneous TCP and authenticated QUIC sync to", tip, flush=True)
+            compare_queries(zig, right, tip, 1800)
             known = set()
             half = len(payments) // 2
             # The stock nodes have no configured peers and use disjoint transports.
@@ -72,6 +97,7 @@ def bridge(binary, root, left, right, tip, payments, workers):
             assert after["accepted"] == before["accepted"] + 1, (before, after)
             assert after["parts_received"] > before["parts_received"]
             print("PASS accepted stock BPv1 body and served it over TCP", flush=True)
+            compare_queries(zig, right, head, 1801, payments)
             head = confirm(left, peers, 1802, set(), head)
             head = confirm(zig, peers, 1803, set(), head)
             coins = zig.call("gettxoutsetinfo")

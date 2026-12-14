@@ -13,6 +13,7 @@ const journal = @import("journal.zig");
 const branch = @import("branch.zig");
 const window = @import("undo_window.zig");
 const resize = @import("index_resize.zig");
+const subtrees = @import("subtree_index.zig");
 
 pub const Error = branch.Error || error{
     InconsistentLog,
@@ -85,6 +86,7 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             candidate: branch.Candidate,
             compaction: Backing,
             offsets: [limits.blocks]u64,
+            subtrees: subtrees.Store(limits.blocks),
             scratch: [c.max_block]u8,
             work: ledger.Workspace,
         };
@@ -200,6 +202,7 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             const mem = self.memory;
             self.side = 0;
             self.competing = false;
+            mem.subtrees.reset();
             const bank = &mem.banks[self.side];
             const tip = self.log.tip();
             if (tip.height >= mem.offsets.len) return error.CatalogFull;
@@ -313,6 +316,7 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
                 self.catalog.publish(parsed, bytes);
             }
             self.index.publish(parsed.header.hash);
+            self.memory.subtrees.publish(work.next.chain.height, &work.next.notes.completed);
             const bank = &self.memory.banks[self.side];
             branch.after_publish(&self.head, &self.index, self.buffers(bank));
             self.head = work.next;
@@ -407,6 +411,7 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
                 ) orelse break;
                 try draft.extend_tip(&mem.work, bytes, now, self.buffers(bank));
                 assert(draft.catalog.height == draft.base + i + 1);
+                mem.subtrees.stage(@intCast(i + 1), &draft.head.notes.completed);
             }
             var records: [journal.replacement_max]journal.Replacement = undefined;
             const blocks = try draft.replacement(self.head.chain.work, &records);
@@ -432,6 +437,7 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
                 self.memory.offsets[height] = start - journal.record_header_bytes;
             }
             if (self.mapping != null) next.catalog.finish_staging(bodies);
+            self.memory.subtrees.select(next.base, @intCast(bodies.len));
         }
 
         pub fn open_fork(self: *Self, height: u32, now: u64) Error!branch.Lease {
@@ -515,6 +521,7 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
                 self.buffers(bank),
             );
             assert(fork.catalog.height == height + 1);
+            self.memory.subtrees.stage(fork.catalog.height - fork.base, &fork.head.notes.completed);
             assert(self.index.stamp.same(lease.parent));
         }
 

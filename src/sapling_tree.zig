@@ -30,6 +30,13 @@ const Point = jubjub.Point;
 /// Sapling note commitment Merkle tree depth (Zcash Protocol Spec §5.4.1.3).
 pub const depth: u8 = 32;
 
+/// Depth of a tracked Sapling note commitment subtree (`z_getsubtreesbyindex`).
+/// Matches `zcashd` / Zebra / Zakura `TRACKED_SUBTREE_HEIGHT = 16` (MIT OR Apache-2.0).
+pub const subtree_depth: u8 = 16;
+
+/// Number of leaves in one completed depth-16 Sapling subtree (`2^16 = 65,536`).
+pub const subtree_leaves: u64 = @as(u64, 1) << subtree_depth;
+
 /// Maximum number of note commitments supported by a depth-32 tree (2^32).
 pub const max_leaves: u64 = @as(u64, 1) << depth;
 
@@ -73,7 +80,12 @@ const edwards_d2: Fq = jubjub.edwards_d.double();
 
 comptime {
     assert(depth == 32);
+    assert(subtree_depth == 16);
+    assert(subtree_depth < depth);
+    assert(subtree_leaves == 65_536);
     assert(max_leaves == 4_294_967_296);
+    assert((max_leaves & (subtree_leaves - 1)) == 0);
+    assert(@sizeOf(Tree) == 1064);
     assert(legacy_max_bytes == 1090);
     assert(merkle_input_bits == 516);
     assert(total_pairs == 85);
@@ -174,6 +186,18 @@ pub const Tree = struct {
     /// Appends a canonical 32-byte Sapling extracted note commitment (`cmu`).
     pub fn append(self: *Tree, commitment: [32]u8) Error!void {
         assert(self.leaf_count <= max_leaves);
+        const before = self.leaf_count;
+        _ = try self.append_tracking(commitment);
+        assert(self.leaf_count == before + 1);
+        assert(self.invariants_hold());
+    }
+
+    /// Appends a canonical 32-byte Sapling extracted note commitment (`cmu`),
+    /// returning the canonical 32-byte little-endian depth-16 subtree root
+    /// (unreversed, matching `z_getsubtreesbyindex`) iff the new size is a
+    /// multiple of `subtree_leaves` (65,536).
+    pub fn append_tracking(self: *Tree, commitment: [32]u8) Error!?[32]u8 {
+        assert(self.leaf_count <= max_leaves);
         if (!is_canonical_node(commitment)) return error.NonCanonicalNode;
         if (self.leaf_count == max_leaves) return error.TreeFull;
 
@@ -181,7 +205,7 @@ pub const Tree = struct {
             self.left = commitment;
             self.leaf_count = 1;
             assert(self.invariants_hold());
-            return;
+            return null;
         }
 
         const prev_pos: u64 = self.leaf_count - 1;
@@ -189,7 +213,10 @@ pub const Tree = struct {
             self.right = commitment;
             self.leaf_count += 1;
             assert(self.invariants_hold());
-            return;
+            if ((self.leaf_count & (subtree_leaves - 1)) == 0) {
+                return self.completed_subtree_root();
+            }
+            return null;
         }
 
         precomputed_once.call();
@@ -212,7 +239,29 @@ pub const Tree = struct {
         self.right = uncommitted_leaf;
         self.leaf_count += 1;
         assert(self.leaf_count <= max_leaves);
+        assert((self.leaf_count & (subtree_leaves - 1)) != 0);
         assert(self.invariants_hold());
+        return null;
+    }
+
+    fn completed_subtree_root(self: *const Tree) [32]u8 {
+        assert(self.leaf_count > 0);
+        assert((self.leaf_count & (subtree_leaves - 1)) == 0);
+        const pos: u64 = self.leaf_count - 1;
+        const parents_mask: u32 = @intCast(pos >> 1);
+        const low_mask: u32 = (@as(u32, 1) << (subtree_depth - 1)) - 1;
+        assert((parents_mask & low_mask) == low_mask);
+
+        precomputed_once.call();
+        var cur = merkle_hash_canonical(0, self.left, self.right);
+        var d: u8 = 0;
+        while (d < subtree_depth - 1) : (d += 1) {
+            cur = merkle_hash_canonical(d + 1, self.parents[d], cur);
+        }
+        assert(d == subtree_depth - 1);
+        assert(is_canonical_node(cur));
+        assert((cur[31] & 0x80) == 0);
+        return cur;
     }
 
     /// Computes the canonical 32-byte little-endian Sapling commitment tree root.
@@ -1180,4 +1229,184 @@ test "seeded property test comparing incremental Tree against full-level oracle"
         try std.testing.expectEqual(tree.size(), decoded.size());
         try std.testing.expectEqualSlices(u8, &actual, &decoded.root());
     }
+}
+
+const TestSubtreeSpec = struct {
+    pub const Tree = @This().SaplingTree;
+    const SaplingTree = @import("sapling_tree.zig").Tree;
+
+    pub fn combine(level: u8, left: [32]u8, right: [32]u8) [32]u8 {
+        assert(level < depth);
+        assert(is_canonical_node(left) and is_canonical_node(right));
+        precomputed_once.call();
+        return merkle_hash_canonical(level, left, right);
+    }
+
+    pub fn empty_root(level: u8) [32]u8 {
+        assert(level <= depth);
+        const node = @import("sapling_tree.zig").empty_root(level);
+        assert(is_canonical_node(node));
+        return node;
+    }
+};
+
+test "Sapling append_tracking: empty-subtree KATs, zcashd vector, and boundary matrix" {
+    const sv = @import("subtree_vectors.zig");
+
+    // Empty-subtree KAT across first boundary, carry merges, and 2^32 capacity.
+    for ([_]u16{ 0, 1, 3, 0x0469, 0xffff }) |sub_idx| {
+        try sv.verify_empty_subtree_kat(TestSubtreeSpec, sub_idx, sv.sapling_empty_subtree_root);
+    }
+
+    // Ground level-16 extraction against published zcashd 16-leaf depth-4 root.
+    var empty_lower: [sv.lower_ommer_count][32]u8 = undefined;
+    for (0..sv.lower_ommer_count) |i| empty_lower[i] = empty_root(@intCast(4 + i));
+    const zero_upper = [_][32]u8{uncommitted_leaf} ** sv.upper_ommer_count;
+    const got_kat = try sv.verify_boundary_case(
+        TestSubtreeSpec,
+        0,
+        &TestVectors.commitments,
+        &empty_lower,
+        &zero_upper,
+        TestVectors.commitments[0..3],
+    );
+    var expected_kat = TestVectors.roots_depth4[15];
+    var lvl: u8 = 4;
+    while (lvl < subtree_depth) : (lvl += 1) {
+        expected_kat = try merkle_hash(lvl, empty_root(lvl), expected_kat);
+    }
+    try std.testing.expectEqualSlices(u8, &expected_kat, &got_kat);
+
+    // Exhaustive boundary index matrix including carry cascades and full capacity 2^32.
+    var rng = sv.Rng.init(0x5361_706c_696e_6701);
+    var tail: [sv.tail_leaves][32]u8 = undefined;
+    var lower: [sv.lower_ommer_count][32]u8 = undefined;
+    var upper: [sv.upper_ommer_count][32]u8 = undefined;
+    var post: [3][32]u8 = undefined;
+    for (sv.boundary_indices) |sub_idx| {
+        for (&tail) |*n| n.* = rng.next_node();
+        for (&lower) |*n| n.* = rng.next_node();
+        for (&upper) |*n| n.* = rng.next_node();
+        for (&post) |*n| n.* = rng.next_node();
+        _ = try sv.verify_boundary_case(TestSubtreeSpec, sub_idx, &tail, &lower, &upper, &post);
+    }
+}
+
+test "Sapling append_tracking: carry merge verification, two-step boundaries, and errors" {
+    const sv = @import("subtree_vectors.zig");
+    var rng = sv.Rng.init(0x5361_706c_696e_6702);
+
+    // Chain 4 consecutive completed subtrees and check internal level-18 parent after carry.
+    const subs = try sv.verify_four_subtree_chain(TestSubtreeSpec, &rng);
+    const m17_0 = try merkle_hash(16, subs[0], subs[1]);
+    const m17_1 = try merkle_hash(16, subs[2], subs[3]);
+    const m18 = try merkle_hash(17, m17_0, m17_1);
+
+    // Seed right at 4 * 65_536 - 1 with subs[3] completing, then append 1 more leaf to flush carry.
+    var parents = [_][32]u8{uncommitted_leaf} ** (depth - 1);
+    for (0..subtree_depth - 1) |d| parents[d] = empty_root(@intCast(d + 1));
+    parents[15] = subs[2];
+    parents[16] = m17_0;
+    const mask3: u32 = (@as(u32, 3) << (subtree_depth - 1)) | 0x7fff;
+    var legacy_buf: [legacy_max_bytes]u8 = undefined;
+    const enc = sv.encode_legacy_frontier(empty_root(0), null, mask3, &parents, &legacy_buf);
+    var t_flush = try Tree.from_legacy(enc);
+    const completed = (try t_flush.append_tracking(empty_root(0))).?;
+    try std.testing.expectEqualSlices(u8, &sv.sapling_empty_subtree_root, &completed);
+    try std.testing.expectEqual(@as(?[32]u8, null), try t_flush.append_tracking(rng.next_node()));
+    const expected_m18 = try merkle_hash(17, m17_0, try merkle_hash(16, subs[2], completed));
+    try std.testing.expectEqualSlices(u8, &expected_m18, &t_flush.parents[17]);
+    try std.testing.expect(!std.mem.eql(u8, &m18, &expected_m18));
+
+    // Even-count (right != null) two-step boundaries including full capacity.
+    for ([_]u16{ 0, 1, 7, 0x7fff, 0xffff }) |sub_idx| {
+        try sv.verify_two_step_boundary(TestSubtreeSpec, sub_idx, &rng);
+    }
+
+    // Negative: non-canonical commitment at boundary does not mutate tree or emit subtree.
+    const mask0: u32 = 0x7fff;
+    const enc0 = sv.encode_legacy_frontier(empty_root(0), null, mask0, &parents, &legacy_buf);
+    var t_neg = try Tree.from_legacy(enc0);
+    const snap = t_neg;
+    try std.testing.expectError(error.NonCanonicalNode, t_neg.append_tracking([_]u8{0xff} ** 32));
+    try std.testing.expect(std.meta.eql(snap, t_neg));
+    const ok_sub = (try t_neg.append_tracking(empty_root(0))).?;
+    try std.testing.expectEqualSlices(u8, &sv.sapling_empty_subtree_root, &ok_sub);
+
+    // Negative: full 2^32 tree preserves NonCanonicalNode before TreeFull without mutation.
+    const mask_full: u32 = 0x7fff_ffff;
+    const enc_full = sv.encode_legacy_frontier(
+        empty_root(0),
+        empty_root(0),
+        mask_full,
+        &parents,
+        &legacy_buf,
+    );
+    var t_full = try Tree.from_legacy(enc_full);
+    const snap_full = t_full;
+    try std.testing.expectError(error.TreeFull, t_full.append_tracking(empty_root(0)));
+    try std.testing.expectError(error.NonCanonicalNode, t_full.append_tracking([_]u8{0xff} ** 32));
+    try std.testing.expect(std.meta.eql(snap_full, t_full));
+}
+
+test "Sapling append_tracking: seeded property sweep and fixtures/nu7.zref mainnet boundary" {
+    const sv = @import("subtree_vectors.zig");
+    const ref = @import("reference.zig");
+    const blk = @import("block.zig");
+    const codec = @import("codec.zig");
+    const tx_mod = @import("transaction.zig");
+
+    try sv.verify_seeded_property_sweep(TestSubtreeSpec, 0x5355_4254_5245_4531, 12);
+
+    const filedata = try std.fs.cwd().readFileAlloc(
+        std.testing.allocator,
+        "fixtures/nu7.zref",
+        ref.file_size,
+    );
+    defer std.testing.allocator.free(filedata);
+
+    var reader = try ref.Reader.init(filedata);
+    var t_track = try Tree.from_legacy(reader.trees[0]);
+    var t_plain = try Tree.from_legacy(reader.trees[0]);
+    const upper = try sv.extract_upper_frontier(reader.trees[0]);
+    try std.testing.expectEqual(@as(u64, 73_994_530), upper.leaf_count);
+    try std.testing.expectEqual(@as(u16, 1129), upper.sub_idx);
+
+    var real_cmus: [32][32]u8 = undefined;
+    var cmu_count: u32 = 0;
+    var rec_idx: u32 = 0;
+    while (rec_idx < ref.count) : (rec_idx += 1) {
+        const record = try reader.next();
+        if (record.height <= ref.activation) continue;
+        const parsed = try blk.Parsed.parse(record.bytes, .mainnet);
+        var tx_reader = try codec.Reader.init(parsed.transactions);
+        var tx_idx: u32 = 0;
+        while (tx_idx < parsed.count) : (tx_idx += 1) {
+            const tx = try tx_mod.Tx.read(&tx_reader);
+            var out_idx: u32 = 0;
+            while (out_idx < tx.sapling.output_count) : (out_idx += 1) {
+                const cmu: [32]u8 = tx.sapling.outputs[out_idx * 756 + 32 ..][0..32].*;
+                try std.testing.expectEqual(@as(?[32]u8, null), try t_track.append_tracking(cmu));
+                try t_plain.append(cmu);
+                try std.testing.expect(std.meta.eql(t_track, t_plain));
+                if (cmu_count < real_cmus.len) real_cmus[cmu_count] = cmu;
+                cmu_count += 1;
+            }
+        }
+        try std.testing.expectEqualSlices(u8, &record.roots[0], &t_track.root());
+    }
+    try std.testing.expectEqual(@as(u32, 32), cmu_count);
+
+    // Cross the real next Mainnet Sapling subtree boundary (1130 * 65_536) using
+    // real upper ommers from reader.trees[0] and real Mainnet cmu commitments.
+    const tail: *const [sv.tail_leaves][32]u8 = real_cmus[0..sv.tail_leaves];
+    const lower: *const [sv.lower_ommer_count][32]u8 = real_cmus[16..28];
+    _ = try sv.verify_boundary_case(
+        TestSubtreeSpec,
+        upper.sub_idx,
+        tail,
+        lower,
+        &upper.upper_ommers,
+        real_cmus[28..32],
+    );
 }

@@ -123,12 +123,26 @@ def query_tip(api, height, tip):
     assert api.call("getblockcount") == height
     assert api.call("getblockhash", height) == tip
     assert api.call("getbestblockhash") == tip
+    assert api.call("getbestblockheightandhash") == {
+        "height": height, "hash": list(bytes.fromhex(tip)[::-1]),
+    }
+    for pool in ("sapling", "orchard", "ironwood"):
+        for start in (0, 65535):
+            rows = api.call("z_getsubtreesbyindex", pool, start, 32)
+            assert rows == {"pool": pool, "start_index": start, "subtrees": []}, rows
     assert api.call("getinfo")["blocks"] == height
     assert api.call("z_gettreestate", tip)["height"] == height
     block = api.call("getblock", tip, 1)
     assert block["height"] == height and block["hash"] == tip
     coinbase = block["tx"][0]
     raw = api.call("getrawtransaction", coinbase)
+    if height > 0:
+        output = api.call("gettxout", coinbase, 0)
+        assert output == api.call("gettxout", coinbase, 0, False)
+        assert output["coinbase"] and output["bestblock"] == tip, output
+        assert output["confirmations"] == 1
+        assert output["version"] == int.from_bytes(bytes.fromhex(raw[:8]), "little") & 0x7fffffff
+        assert api.call("gettxout", coinbase, 0xffffffff) is None
     assert api.call("getblock", tip, 0).endswith(raw)
     assert api.call("getrawtransaction", coinbase, 1)["txid"] == coinbase
     assert api.call("getblock", tip, 2)["tx"][0]["txid"] == coinbase

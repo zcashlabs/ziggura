@@ -139,6 +139,7 @@ pub const Workspace = struct {
         if (!std.mem.eql(u8, &stamp.tip, &parent.chain.tip)) return error.StaleParent;
         assert(index.state != .preparing);
         self.next = parent.*;
+        self.next.notes.completed = @import("subtree_index.zig").none;
         self.stats = .{};
         try self.next.chain.advance(&parsed.header, now);
         const chain = &self.next.chain;
