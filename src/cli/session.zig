@@ -7,6 +7,49 @@ const batch = @import("../state/root.zig").verify_batch;
 const journal = @import("../storage/root.zig").journal;
 const transport = @import("../daemon/root.zig").tcp;
 
+/// Worker pools draw a unique seed per thread before processing any blocks.
+pub const entropy = std.crypto.random;
+
+/// Monotonic time for CLI reports. Consensus time is supplied separately.
+pub const Elapsed = struct {
+    timer: std.time.Timer,
+
+    pub fn start() !Elapsed {
+        comptime assert(std.time.ns_per_s == 1_000_000_000);
+        comptime assert(std.time.ns_per_ms == 1_000_000);
+        return .{ .timer = try std.time.Timer.start() };
+    }
+
+    pub fn ms(self: *Elapsed) u64 {
+        const elapsed = self.timer.read();
+        const result = elapsed / std.time.ns_per_ms;
+        assert(result <= elapsed);
+        assert(result * std.time.ns_per_ms <= elapsed);
+        return result;
+    }
+};
+
+/// The producer checks chain context and updates the index on its own thread.
+pub fn default_workers() u32 {
+    const cpus = std.Thread.getCpuCount() catch return 1;
+    const count = if (cpus > 2) cpus - 1 else @max(1, cpus);
+    assert(count > 0);
+    assert(count <= @max(1, cpus));
+    return @intCast(@min(count, batch.max_workers));
+}
+
+pub fn start_workers(
+    pool: *batch.Pool,
+    allocator: std.mem.Allocator,
+    count: u32,
+) !?*batch.Pool {
+    if (count == 1) return null;
+    try pool.init_with_entropy(allocator, count, entropy);
+    assert(pool.count == count);
+    assert(!pool.active);
+    return pool;
+}
+
 fn open_log(create: bool, dir: std.fs.Dir, base: []const u8) !std.fs.File {
     const file = if (create)
         try dir.createFile(base, .{
@@ -53,6 +96,21 @@ pub fn attach(
     modern: bool,
     workers: ?*batch.Pool,
 ) !OpenFiles {
+    assert(path.len > 0);
+    const result = try attach_configured(host, path, create, network, modern, workers, false);
+    assert(!host.fast_sync);
+    return result;
+}
+
+pub fn attach_configured(
+    host: *node.Production,
+    path: []const u8,
+    create: bool,
+    network: rules.Network,
+    modern: bool,
+    workers: ?*batch.Pool,
+    fast_sync: bool,
+) !OpenFiles {
     var dir = try std.fs.cwd().openDir(std.fs.path.dirname(path) orelse ".", .{ .iterate = true });
     errdefer dir.close();
     const base = std.fs.path.basename(path);
@@ -62,7 +120,7 @@ pub fn attach(
     errdefer storage.close();
     var id: journal.JournalId = undefined;
     std.crypto.random.bytes(&id);
-    try host.open_with_workers(
+    try host.open_configured(
         storage.memory,
         journal.FileStore.init(file),
         network,
@@ -71,6 +129,7 @@ pub fn attach(
         modern,
         storage.mapping,
         workers,
+        fast_sync,
     );
     assert(!host.stopped);
     assert(host.network == network and host.modern == modern);

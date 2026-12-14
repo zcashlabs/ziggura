@@ -74,7 +74,8 @@ pub fn run(
     allocator: std.mem.Allocator,
     op: Operation,
     args: *std.process.ArgIterator,
-    workers: ?*batch.Pool,
+    requested: ?u32,
+    fast_sync: bool,
 ) !void {
     const name = args.next() orelse return error.MissingNetwork;
     const modern = std.mem.eql(u8, name, "modern");
@@ -84,8 +85,21 @@ pub fn run(
         std.meta.stringToEnum(rules.Network, name) orelse return error.Network;
     const path = args.next() orelse return error.MissingPath;
     const params = try options(op, args);
+    const auto = network != .regtest and op != .init;
+    const count = requested orelse if (auto) session.default_workers() else 1;
+    var pool: batch.Pool = undefined;
+    const workers = try session.start_workers(&pool, allocator, count);
+    defer if (workers) |p| p.deinit();
     var host: node.Production = undefined;
-    var files = try session.attach(&host, path, op == .init, network, modern, workers);
+    var files = try session.attach_configured(
+        &host,
+        path,
+        op == .init,
+        network,
+        modern,
+        workers,
+        fast_sync,
+    );
     defer files.close();
     const dir = files.dir;
     switch (op) {

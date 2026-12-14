@@ -1,6 +1,14 @@
-zakura-zig 0.1.0-dev    local research node
+ziggura 0.1.0-dev    local research node
 
-  --workers N COMMAND ...          verify blocks with 1..8 workers (node or audit)
+  --workers N COMMAND ...          1..32 verification workers
+    Mainnet and Testnet journal replay and history choose workers from CPU availability.
+    Use --workers 1 for serial authorization. Regtest and audit default to 1.
+  --fast-sync COMMAND ...          skip proofs/scripts below pinned Mainnet checkpoints
+    Verifies header chaining, Merkle roots, UTXOs, balances and commitment trees.
+    Blocks above or outside an authenticated checkpoint window use full verification.
+  history HEIGHT HASH STREAM...    verify Mainnet from genesis to the exact tip
+    STREAM files start at height 1 and use the same framing as dump.
+    Supply consecutive files in order. This command does not create a journal.
   replay [fixtures/nu7.zref]       check the fixed 401-block recording
   audit [fixtures/nu7.zref]        execute 286 blocks from a partial recorded parent
   inspect NETWORK HEIGHT PATH      inspect a raw block and proof of work
@@ -30,6 +38,6 @@ zakura-zig 0.1.0-dev    local research node
   mine regtest LOG COUNT SEED      append reproducible private blocks and print hex
 
 NETWORK is mainnet, testnet, regtest or modern (Regtest NU7 at 1, NU8 at 25).
-GROUP commits 1..160 verified blocks together on disk. Default is 1.
+GROUP commits 1..160 verified blocks together on disk. Default is 1. Use 160 for bulk load.
 PEER is a loopback port, IPv4:port or [IPv6]:port. Listeners stay on loopback.
 This experimental build may reject valid blocks. Do not use for funds.
