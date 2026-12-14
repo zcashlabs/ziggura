@@ -11,7 +11,7 @@
 //! Provenance & Licenses:
 //! - PRNG: `seed.Random` (SplitMix64, Steele et al. 2014, public domain / CC0).
 //! - QUIC stream multiplexing, loss retransmission, and PTO probe semantics: RFC 9000 / RFC 9002
-//!   (IETF Trust Legal Provisions / Simplified BSD) via local `src/quic/streams.zig`.
+//!   (IETF Trust Legal Provisions / Simplified BSD) via local `src/quic/streams/root.zig`.
 //! - Zakura P2P v2 (`p2p-v2/5`), tx relay, Stream 4 discovery, and BPv1 propagation protocols:
 //!   stock Zakura (`zakura-network/src/zakura`, MIT OR Apache-2.0) via local `src/v2_link*.zig`.
 //! - NU8 v7 transaction encoding & Variant 0 sighash: draft ZIP 248 / ZIP 280 (MIT) via local

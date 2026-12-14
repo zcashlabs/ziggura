@@ -18,7 +18,7 @@
 //!   multi-stream layout, and close taxonomy: stock Zakura
 //!   (`zakura-network/src/zakura/{handler,tx_relay}`, dual-licensed MIT / Apache-2.0).
 //! - QUIC stream read semantics (`read_stream` bounded slice): RFC 9000 (IETF Simplified BSD)
-//!   and local `src/quic/streams.zig`, `src/p2p/v2/relay/link.zig`.
+//!   and local `src/quic/streams/root.zig`, `src/p2p/v2/relay/link.zig`.
 
 const std = @import("std");
 const assert = std.debug.assert;

@@ -6,7 +6,7 @@ pub const frame = @import("wire/frame.zig");
 pub const listener = @import("listener.zig");
 pub const packets = @import("packets.zig");
 pub const reconnect = @import("reconnect.zig");
-pub const streams = @import("streams.zig");
+pub const streams = @import("streams/root.zig");
 pub const tls = @import("tls/root.zig");
 pub const transport = @import("transport.zig");
 

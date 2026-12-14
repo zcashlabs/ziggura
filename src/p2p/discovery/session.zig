@@ -9,7 +9,7 @@
 //!   (`zakura-network/src/zakura/{discovery/{service,peer,peer/state,pipe,requester,serving,wire,
 //!   protocol},handler/service_session/state}.rs`, MIT OR Apache-2.0).
 //! - QUIC stream IDs, flow-control backpressure, and reset handling follow RFC 9000 §§2.1–4.6
-//!   (IETF Simplified BSD) via local `src/quic/streams.zig`.
+//!   (IETF Simplified BSD) via local `src/quic/streams/root.zig`.
 //!
 //! Integration contract:
 //! - Activate only when `ControlHello`/`ControlAck` mutually negotiate capability `1 << 9`.

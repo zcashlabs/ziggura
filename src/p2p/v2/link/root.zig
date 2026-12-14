@@ -8,7 +8,7 @@
 //!
 //! Provenance: Control handshake framing, close codes, stream opener/collision tiebreak, and
 //! Stream 5 v9 / Stream 6 v3 sync semantics match stock Zakura (`zakura-network/src/zakura`,
-//! MIT / Apache-2.0) over RFC 9000 QUIC streams (`src/quic/streams.zig`, IETF Simplified BSD).
+//! MIT / Apache-2.0) over RFC 9000 QUIC streams (`src/quic/streams/root.zig`, IETF Simplified BSD).
 
 const std = @import("std");
 const test_pages = @import("../../../testing/root.zig").pages.allocator;
