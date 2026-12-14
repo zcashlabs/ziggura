@@ -85,13 +85,29 @@ pub const Fp2 = struct {
     pub fn mul(self: *const Fp2, other: *const Fp2) Fp2 {
         assert(self.is_canonical());
         assert(other.is_canonical());
-        const t0 = self.c0.mul(&other.c0);
-        const t1 = self.c1.mul(&other.c1);
-        const sum_a = self.c0.add(&self.c1);
-        const sum_b = other.c0.add(&other.c1);
+        return dot(1, .{self}, .{other});
+    }
+
+    /// Since u^2 = -1, a sum of n products in Fp2 is two sums of 2n
+    /// products in Fp. Reuse the left-hand coordinates for both sums.
+    pub fn dot(comptime n: u32, a: [n]*const Fp2, b: [n]*const Fp2) Fp2 {
+        comptime assert(n > 0 and n <= 3);
+        var left: [2 * n]*const Fp = undefined;
+        var real: [2 * n]*const Fp = undefined;
+        var imag: [2 * n]*const Fp = undefined;
+        var negatives: [n]Fp = undefined;
+        inline for (0..n) |i| {
+            negatives[i] = b[i].c1.neg();
+            left[2 * i] = &a[i].c0;
+            left[2 * i + 1] = &a[i].c1;
+            real[2 * i] = &b[i].c0;
+            real[2 * i + 1] = &negatives[i];
+            imag[2 * i] = &b[i].c1;
+            imag[2 * i + 1] = &b[i].c0;
+        }
         const res: Fp2 = .{
-            .c0 = t0.sub(&t1),
-            .c1 = sum_a.mul(&sum_b).sub(&t0).sub(&t1),
+            .c0 = Fp.dot(2 * n, left, real),
+            .c1 = Fp.dot(2 * n, left, imag),
         };
         assert(res.is_canonical());
         return res;
@@ -165,7 +181,7 @@ pub const Fp2 = struct {
         return res;
     }
 
-    /// Exact square root in Fp2 using two Fp.sqrt calls and one Fp.invert.
+    /// Square root in Fp2 using two Fp exponentiations and no inversion.
     pub fn sqrt(self: *const Fp2) ?Fp2 {
         assert(self.is_canonical());
         if (self.c1.is_zero()) {
@@ -182,15 +198,18 @@ pub const Fp2 = struct {
         }
         const delta = self.c0.square().add(&self.c1.square());
         const s = delta.sqrt() orelse return null;
-        var t = self.c0.add(&s).mul(&Fp.inv_two);
-        const x0 = t.sqrt() orelse blk: {
-            t = self.c0.sub(&s).mul(&Fp.inv_two);
-            break :blk t.sqrt() orelse unreachable;
-        };
-        assert(!x0.is_zero());
-        const two_x0_inv = x0.double().invert() orelse unreachable;
-        const x1 = self.c1.mul(&two_x0_inv);
-        const res: Fp2 = .{ .c0 = x0, .c1 = x1 };
+        // For b != 0, t = (a+s)/2 is nonzero and t*(a-s)/2 = -b^2/4.
+        // Set w = t^((p-3)/4). When t*w^2 = +1 the root is (t*w, b*w/2).
+        // Otherwise t*w^2 = -1 and rotating the pair gives the root.
+        const t = self.c0.add(&s).mul(&Fp.inv_two);
+        assert(!t.is_zero());
+        const w = t.inverse_sqrt_factor();
+        const x = t.mul(&w);
+        const y = self.c1.mul(&Fp.inv_two).mul(&w);
+        const res = if (x.square().eql(&t))
+            Fp2{ .c0 = x, .c1 = y }
+        else
+            Fp2{ .c0 = y.neg(), .c1 = x };
         assert(res.is_canonical());
         assert(res.square().eql(self));
         return res;
@@ -307,4 +326,31 @@ test "Fp2 seeded algebraic property tests" {
         if (a.sqrt() == null) non_squares += 1;
     }
     try std.testing.expect(non_squares > 10);
+}
+
+test "Fp2 roots agree with the norm and both quadratic character branches" {
+    const testing = std.testing;
+    var seen = [_]bool{ false, false };
+    var rejected: u8 = 0;
+    for (1..25) |i| {
+        const a = Fp.from_u64(i);
+        const b = Fp.from_u64(2 * i + 1);
+        const z = Fp2{ .c0 = a, .c1 = b };
+        const delta = a.square().add(&b.square());
+        if (delta.sqrt()) |s| {
+            const t = a.add(&s).mul(&Fp.inv_two);
+            const first_square = t.sqrt() != null;
+            seen[@intFromBool(first_square)] = true;
+            const x = t.sqrt() orelse a.sub(&s).mul(&Fp.inv_two).sqrt().?;
+            const y = b.mul(&x.double().invert().?);
+            const reference = Fp2{ .c0 = x, .c1 = y };
+            const got = z.sqrt().?;
+            try testing.expect(got.eql(&reference) or got.eql(&reference.neg()));
+            try testing.expectEqual(z, got.square());
+        } else {
+            try testing.expect(z.sqrt() == null);
+            rejected += 1;
+        }
+    }
+    try testing.expect(seen[0] and seen[1] and rejected > 0);
 }

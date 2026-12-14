@@ -2,6 +2,7 @@
 //! Every Fp value maintains the invariant 0 <= value < modulus in little-endian u64 limbs.
 const std = @import("std");
 const assert = std.debug.assert;
+const Arithmetic = @import("../montgomery.zig").Field(modulus, inv);
 
 pub const Error = error{
     InvalidLength,
@@ -147,19 +148,16 @@ pub const Fp = struct {
 
     pub fn from_raw_unchecked(raw: [6]u64) Fp {
         assert(limbs_lt(&raw, &modulus));
-        const prod = mul_wide(&raw, &r2);
-        const res = mont_reduce(prod);
+        const res = Fp{ .limbs = Arithmetic.mul(raw, r2) };
         assert(res.is_canonical());
         return res;
     }
 
     pub fn to_raw(self: *const Fp) [6]u64 {
         assert(self.is_canonical());
-        var wide = [_]u64{0} ** 12;
-        @memcpy(wide[0..6], &self.limbs);
-        const reduced = mont_reduce(wide);
-        assert(limbs_lt(&reduced.limbs, &modulus));
-        return reduced.limbs;
+        const reduced = Arithmetic.mul(self.limbs, .{1} ++ [_]u64{0} ** 5);
+        assert(limbs_lt(&reduced, &modulus));
+        return reduced;
     }
 
     pub fn from_bytes_be(bytes: []const u8) Error!Fp {
@@ -200,17 +198,7 @@ pub const Fp = struct {
     pub fn add(self: *const Fp, other: *const Fp) Fp {
         assert(self.is_canonical());
         assert(other.is_canonical());
-        var sum: [6]u64 = undefined;
-        var carry: u1 = 0;
-        inline for (0..6) |i| {
-            const r1 = @addWithOverflow(self.limbs[i], other.limbs[i]);
-            const r2_add = @addWithOverflow(r1[0], carry);
-            sum[i] = r2_add[0];
-            carry = r1[1] | r2_add[1];
-        }
-        // Because p < 2^381, 2*p < 2^382 < 2^384 so carry is always zero.
-        assert(carry == 0);
-        const res = reduce_once(sum);
+        const res = Fp{ .limbs = Arithmetic.add(self.limbs, other.limbs) };
         assert(res.is_canonical());
         return res;
     }
@@ -225,25 +213,7 @@ pub const Fp = struct {
     pub fn sub(self: *const Fp, other: *const Fp) Fp {
         assert(self.is_canonical());
         assert(other.is_canonical());
-        var diff: [6]u64 = undefined;
-        var borrow: u1 = 0;
-        inline for (0..6) |i| {
-            const r1 = @subWithOverflow(self.limbs[i], other.limbs[i]);
-            const r2_sub = @subWithOverflow(r1[0], borrow);
-            diff[i] = r2_sub[0];
-            borrow = r1[1] | r2_sub[1];
-        }
-        if (borrow != 0) {
-            var carry: u1 = 0;
-            inline for (0..6) |i| {
-                const a1 = @addWithOverflow(diff[i], modulus[i]);
-                const a2 = @addWithOverflow(a1[0], carry);
-                diff[i] = a2[0];
-                carry = a1[1] | a2[1];
-            }
-            assert(carry == 1);
-        }
-        const res: Fp = .{ .limbs = diff };
+        const res = Fp{ .limbs = Arithmetic.sub(self.limbs, other.limbs) };
         assert(res.is_canonical());
         return res;
     }
@@ -260,41 +230,67 @@ pub const Fp = struct {
     pub fn mul(self: *const Fp, other: *const Fp) Fp {
         assert(self.is_canonical());
         assert(other.is_canonical());
-        const wide = mul_wide(&self.limbs, &other.limbs);
-        const res = mont_reduce(wide);
+        const res = Fp{ .limbs = Arithmetic.mul(self.limbs, other.limbs) };
+        assert(res.is_canonical());
+        return res;
+    }
+
+    pub fn dot(comptime n: u32, a: [n]*const Fp, b: [n]*const Fp) Fp {
+        comptime assert(n == 2 or n == 4 or n == 6);
+        var left: [n]*const [6]u64 = undefined;
+        var right: [n]*const [6]u64 = undefined;
+        inline for (0..n) |i| {
+            left[i] = &a[i].limbs;
+            right[i] = &b[i].limbs;
+        }
+        const res = Fp{ .limbs = Arithmetic.dot(n, left, right) };
         assert(res.is_canonical());
         return res;
     }
 
     pub fn square(self: *const Fp) Fp {
         assert(self.is_canonical());
-        const wide = square_wide(&self.limbs);
-        const res = mont_reduce(wide);
+        const res = Fp{ .limbs = Arithmetic.mul(self.limbs, self.limbs) };
         assert(res.is_canonical());
         return res;
     }
 
+    /// Four-bit windows over public exponents. The table contains every
+    /// power from zero through fifteen, including zero to the power zero.
     pub fn pow(self: *const Fp, exp: *const [6]u64) Fp {
         assert(self.is_canonical());
+        var powers: [16]Fp = undefined;
+        powers[0] = one;
+        powers[1] = self.*;
+        for (2..16) |i| powers[i] = powers[i - 1].mul(self);
         var res = one;
         var started = false;
-        var limb_index: u32 = 6;
-        while (limb_index > 0) {
-            limb_index -= 1;
-            const word = exp[limb_index];
-            var bit_index: u32 = 64;
-            while (bit_index > 0) {
-                bit_index -= 1;
-                if (started) res = res.square();
-                const bit: u64 = (word >> @intCast(bit_index)) & 1;
-                if (bit == 1) {
-                    res = if (started) res.mul(self) else self.*;
-                    started = true;
-                }
+        for (0..96) |i| {
+            const n = 95 - i;
+            const digit: u4 = @truncate(exp[n / 16] >> @intCast(4 * (n % 16)));
+            if (!started) {
+                if (digit == 0) continue;
+                res = powers[digit];
+                started = true;
+                continue;
             }
+            inline for (0..4) |_| res = res.square();
+            if (digit != 0) res = res.mul(&powers[digit]);
         }
         assert(res.is_canonical());
         return res;
+    }
+
+    /// w = a^((p-3)/4), so a*w^2 is the quadratic character of a.
+    pub fn inverse_sqrt_factor(self: *const Fp) Fp {
+        assert(self.is_canonical());
+        const exponent = comptime blk: {
+            var words = p_plus_1_div_4;
+            assert(words[0] != 0);
+            words[0] -= 1;
+            break :blk words;
+        };
+        return self.pow(&exponent);
     }
 
     pub fn invert(self: *const Fp) ?Fp {
@@ -315,12 +311,6 @@ pub const Fp = struct {
     }
 };
 
-inline fn mac(a: u64, b: u64, c: u64, carry_in: u64, carry_out: *u64) u64 {
-    const prod: u128 = @as(u128, a) + (@as(u128, b) * @as(u128, c)) + @as(u128, carry_in);
-    carry_out.* = @intCast(prod >> 64);
-    return @truncate(prod);
-}
-
 fn limbs_lt(a: *const [6]u64, b: *const [6]u64) bool {
     var i: u32 = 6;
     while (i > 0) {
@@ -328,87 +318,6 @@ fn limbs_lt(a: *const [6]u64, b: *const [6]u64) bool {
         if (a[i] != b[i]) return a[i] < b[i];
     }
     return false;
-}
-
-fn reduce_once(value: [6]u64) Fp {
-    var diff: [6]u64 = undefined;
-    var borrow: u1 = 0;
-    inline for (0..6) |i| {
-        const r1 = @subWithOverflow(value[i], modulus[i]);
-        const r2_sub = @subWithOverflow(r1[0], borrow);
-        diff[i] = r2_sub[0];
-        borrow = r1[1] | r2_sub[1];
-    }
-    const res: Fp = .{ .limbs = if (borrow == 0) diff else value };
-    assert(res.is_canonical());
-    return res;
-}
-
-fn mul_wide(a: *const [6]u64, b: *const [6]u64) [12]u64 {
-    assert(limbs_lt(a, &modulus));
-    assert(limbs_lt(b, &modulus));
-    var out = [_]u64{0} ** 12;
-    inline for (0..6) |i| {
-        var carry: u64 = 0;
-        inline for (0..6) |j| {
-            out[i + j] = mac(out[i + j], a[i], b[j], carry, &carry);
-        }
-        out[i + 6] = carry;
-    }
-    return out;
-}
-
-fn square_wide(a: *const [6]u64) [12]u64 {
-    assert(limbs_lt(a, &modulus));
-    var out = [_]u64{0} ** 12;
-    // Upper triangle cross-products (i < j), then double them before adding diagonal terms.
-    inline for (0..6) |i| {
-        var carry: u64 = 0;
-        inline for (i + 1..6) |j| {
-            out[i + j] = mac(out[i + j], a[i], a[j], carry, &carry);
-        }
-        out[i + 6] = carry;
-    }
-    // Shift left by 1 bit to double cross-products; top limb of a < 2^61 so no overflow.
-    assert((out[11] >> 63) == 0);
-    var shift_carry: u64 = 0;
-    inline for (1..12) |k| {
-        const next_carry = out[k] >> 63;
-        out[k] = (out[k] << 1) | shift_carry;
-        shift_carry = next_carry;
-    }
-    assert(shift_carry == 0);
-    // Add diagonal squares a[i]^2.
-    var diag_carry: u64 = 0;
-    inline for (0..6) |i| {
-        out[2 * i] = mac(out[2 * i], a[i], a[i], diag_carry, &diag_carry);
-        const sum: u128 = @as(u128, out[2 * i + 1]) + @as(u128, diag_carry);
-        out[2 * i + 1] = @truncate(sum);
-        diag_carry = @intCast(sum >> 64);
-    }
-    assert(diag_carry == 0);
-    return out;
-}
-
-fn mont_reduce(input: [12]u64) Fp {
-    var t = input;
-    var carry2: u64 = 0;
-    inline for (0..6) |i| {
-        const k = t[i] *% inv;
-        var carry: u64 = 0;
-        const low = mac(t[i], k, modulus[0], 0, &carry);
-        assert(low == 0);
-        inline for (1..6) |j| {
-            t[i + j] = mac(t[i + j], k, modulus[j], carry, &carry);
-        }
-        const sum: u128 = @as(u128, t[i + 6]) + @as(u128, carry) + @as(u128, carry2);
-        t[i + 6] = @truncate(sum);
-        carry2 = @intCast(sum >> 64);
-    }
-    assert(carry2 == 0);
-    const res = reduce_once(t[6..12].*);
-    assert(res.is_canonical());
-    return res;
 }
 
 comptime {
@@ -555,5 +464,54 @@ test "Fp seeded algebraic property tests" {
         const sq = a.square();
         const root = sq.sqrt().?;
         try std.testing.expect(root.eql(&a) or root.eql(&a.neg()));
+    }
+}
+
+test "Fp exponent windows equal bit-by-bit multiplication at word boundaries" {
+    const testing = std.testing;
+    var prng = std.Random.DefaultPrng.init(0x64ca_0003_9023_1110);
+    const rng = prng.random();
+    for (0..12) |n| {
+        const base = if (n < 2) Fp.zero else random_fp(rng);
+        var exp: [6]u64 = @splat(0);
+        if (n == 1 or n == 2) exp = @splat(std.math.maxInt(u64));
+        if (n >= 3 and n < 9) exp[n - 3] = 0x8000_0000_0000_0001;
+        if (n >= 9) rng.bytes(std.mem.asBytes(&exp));
+        var power = base;
+        var expected = Fp.one;
+        for (exp) |word| {
+            for (0..64) |j| {
+                if (word >> @intCast(j) & 1 == 1) expected = expected.mul(&power);
+                power = power.square();
+            }
+        }
+        try testing.expectEqual(expected, base.pow(&exp));
+    }
+}
+
+test "fused Montgomery dot products match separate reductions, including maximal carries" {
+    var top = Fp{ .limbs = modulus };
+    top.limbs[0] -= 1;
+    const edge = [_]Fp{ Fp.zero, Fp.one, Fp.one.neg(), top };
+    var prng = std.Random.DefaultPrng.init(0xd074_a2b5_4d63_13fe);
+    const rng = prng.random();
+    inline for (.{ 2, 4, 6 }) |n| {
+        var a: [n]Fp = undefined;
+        var b: [n]Fp = undefined;
+        var left: [n]*const Fp = undefined;
+        var right: [n]*const Fp = undefined;
+        for (0..256) |case| {
+            var expected = Fp.zero;
+            for (0..n) |i| {
+                a[i] = if (case < 16) edge[case / 4] else random_fp(rng);
+                b[i] = if (case < 16) edge[case % 4] else random_fp(rng);
+                left[i] = &a[i];
+                right[i] = &b[i];
+                expected = expected.add(&a[i].mul(&b[i]));
+            }
+            const result = Fp.dot(n, left, right);
+            try std.testing.expect(result.is_canonical());
+            try std.testing.expect(result.eql(&expected));
+        }
     }
 }

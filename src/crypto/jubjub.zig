@@ -309,6 +309,7 @@ fn PrimeField(comptime modulus_val: u256, comptime enable_sqrt: bool) type {
     const r2_limbs = u256_to_limbs(r2_val);
     const r3_limbs = u256_to_limbs(r3_val);
     const mont_inv = comptime_mont_inv(p_limbs[0]);
+    const Arithmetic = @import("montgomery.zig").Field(p_limbs, mont_inv);
 
     comptime {
         assert(mont_inv *% p_limbs[0] == std.math.maxInt(u64));
@@ -341,16 +342,11 @@ fn PrimeField(comptime modulus_val: u256, comptime enable_sqrt: bool) type {
         } else Self.one;
 
         /// Returns true iff `limbs` represents a canonical integer strictly less than `modulus`.
-        pub fn is_canonical_limbs(limbs: [4]u64) bool {
-            assert(p_limbs[3] < (@as(u64, 1) << 63));
-            const sub_res = sub_limbs(limbs, p_limbs);
-            assert((sub_res.borrow == 1) == (limbs_to_u256(limbs) < modulus_val));
-            return sub_res.borrow == 1;
-        }
+        pub const is_canonical_limbs = Arithmetic.canonical;
 
         /// Constructs a field element from a 64-bit unsigned integer.
         pub fn from_u64(value: u64) Self {
-            const out = mont_mul_unreduced(.{ value, 0, 0, 0 }, r2_limbs);
+            const out = Arithmetic.mul(.{ value, 0, 0, 0 }, r2_limbs);
             assert(is_canonical_limbs(out));
             assert((value == 0) == (out[0] == 0 and out[1] == 0 and out[2] == 0 and out[3] == 0));
             return .{ .limbs = out };
@@ -361,7 +357,7 @@ fn PrimeField(comptime modulus_val: u256, comptime enable_sqrt: bool) type {
             if (value >= modulus_val) return error.NonCanonical;
             const raw = u256_to_limbs(value);
             assert(is_canonical_limbs(raw));
-            const out = mont_mul_unreduced(raw, r2_limbs);
+            const out = Arithmetic.mul(raw, r2_limbs);
             assert(is_canonical_limbs(out));
             return .{ .limbs = out };
         }
@@ -370,7 +366,7 @@ fn PrimeField(comptime modulus_val: u256, comptime enable_sqrt: bool) type {
         pub fn from_bytes(bytes: [32]u8) FieldError!Self {
             const raw = bytes_to_limbs(bytes);
             if (!is_canonical_limbs(raw)) return error.NonCanonical;
-            const out = mont_mul_unreduced(raw, r2_limbs);
+            const out = Arithmetic.mul(raw, r2_limbs);
             assert(is_canonical_limbs(out));
             const elem = Self{ .limbs = out };
             assert(std.mem.eql(u8, &elem.to_bytes(), &bytes));
@@ -382,8 +378,8 @@ fn PrimeField(comptime modulus_val: u256, comptime enable_sqrt: bool) type {
             const lo_raw = bytes_to_limbs(bytes[0..32].*);
             const hi_raw = bytes_to_limbs(bytes[32..64].*);
             // (lo + hi * R) * R = (lo * R^2 * R^-1) + (hi * R^3 * R^-1) mod modulus.
-            const lo = Self{ .limbs = mont_mul_unreduced(lo_raw, r2_limbs) };
-            const hi = Self{ .limbs = mont_mul_unreduced(hi_raw, r3_limbs) };
+            const lo = Self{ .limbs = Arithmetic.mul(lo_raw, r2_limbs) };
+            const hi = Self{ .limbs = Arithmetic.mul(hi_raw, r3_limbs) };
             const out = lo.add(hi);
             assert(is_canonical_limbs(out.limbs));
             assert(is_canonical_limbs(lo.limbs));
@@ -393,7 +389,7 @@ fn PrimeField(comptime modulus_val: u256, comptime enable_sqrt: bool) type {
         /// Serializes this field element to canonical 32-byte little-endian form.
         pub fn to_bytes(self: Self) [32]u8 {
             assert(is_canonical_limbs(self.limbs));
-            const raw = mont_mul_unreduced(self.limbs, .{ 1, 0, 0, 0 });
+            const raw = Arithmetic.mul(self.limbs, .{ 1, 0, 0, 0 });
             assert(is_canonical_limbs(raw));
             return limbs_to_bytes(raw);
         }
@@ -401,7 +397,7 @@ fn PrimeField(comptime modulus_val: u256, comptime enable_sqrt: bool) type {
         /// Converts this field element to its canonical `u256` integer (< modulus).
         pub fn to_u256(self: Self) u256 {
             assert(is_canonical_limbs(self.limbs));
-            const raw = mont_mul_unreduced(self.limbs, .{ 1, 0, 0, 0 });
+            const raw = Arithmetic.mul(self.limbs, .{ 1, 0, 0, 0 });
             const val = limbs_to_u256(raw);
             assert(val < modulus_val);
             return val;
@@ -418,7 +414,7 @@ fn PrimeField(comptime modulus_val: u256, comptime enable_sqrt: bool) type {
         /// Returns true iff the canonical integer value in [0, modulus - 1] is odd.
         pub fn is_odd(self: Self) bool {
             assert(is_canonical_limbs(self.limbs));
-            const raw = mont_mul_unreduced(self.limbs, .{ 1, 0, 0, 0 });
+            const raw = Arithmetic.mul(self.limbs, .{ 1, 0, 0, 0 });
             assert(is_canonical_limbs(raw));
             return (raw[0] & 1) == 1;
         }
@@ -439,10 +435,7 @@ fn PrimeField(comptime modulus_val: u256, comptime enable_sqrt: bool) type {
         pub fn add(self: Self, other: Self) Self {
             assert(is_canonical_limbs(self.limbs));
             assert(is_canonical_limbs(other.limbs));
-            // Since modulus < 2^255, self + other < 2^256 and never carries out of limb 3.
-            const sum = add_limbs(self.limbs, other.limbs);
-            assert(sum.carry == 0);
-            const out = reduce_once(sum.limbs);
+            const out = Arithmetic.add(self.limbs, other.limbs);
             assert(is_canonical_limbs(out));
             return .{ .limbs = out };
         }
@@ -459,17 +452,9 @@ fn PrimeField(comptime modulus_val: u256, comptime enable_sqrt: bool) type {
         pub fn sub(self: Self, other: Self) Self {
             assert(is_canonical_limbs(self.limbs));
             assert(is_canonical_limbs(other.limbs));
-            const diff = sub_limbs(self.limbs, other.limbs);
-            const mask: u64 = 0 -% @as(u64, diff.borrow);
-            const masked_p = [4]u64{
-                p_limbs[0] & mask,
-                p_limbs[1] & mask,
-                p_limbs[2] & mask,
-                p_limbs[3] & mask,
-            };
-            const out = add_limbs(diff.limbs, masked_p);
-            assert(is_canonical_limbs(out.limbs));
-            return .{ .limbs = out.limbs };
+            const out = Arithmetic.sub(self.limbs, other.limbs);
+            assert(is_canonical_limbs(out));
+            return .{ .limbs = out };
         }
 
         /// Field negation (-self) mod modulus.
@@ -484,7 +469,7 @@ fn PrimeField(comptime modulus_val: u256, comptime enable_sqrt: bool) type {
         pub fn mul(self: Self, other: Self) Self {
             assert(is_canonical_limbs(self.limbs));
             assert(is_canonical_limbs(other.limbs));
-            const out = mont_mul_unreduced(self.limbs, other.limbs);
+            const out = Arithmetic.mul(self.limbs, other.limbs);
             assert(is_canonical_limbs(out));
             return .{ .limbs = out };
         }
@@ -492,7 +477,7 @@ fn PrimeField(comptime modulus_val: u256, comptime enable_sqrt: bool) type {
         /// Field squaring (self * self) mod modulus.
         pub fn square(self: Self) Self {
             assert(is_canonical_limbs(self.limbs));
-            const out = mont_mul_unreduced(self.limbs, self.limbs);
+            const out = Arithmetic.mul(self.limbs, self.limbs);
             assert(is_canonical_limbs(out));
             return .{ .limbs = out };
         }
@@ -578,68 +563,6 @@ fn PrimeField(comptime modulus_val: u256, comptime enable_sqrt: bool) type {
                 b2k = b2k.square();
             }
             return k;
-        }
-
-        /// CIOS Montgomery multiplication: a * b * R^-1 mod modulus.
-        /// Accepts any 256-bit `a` and canonical `b < modulus` (valid because modulus < 2^255).
-        fn mont_mul_unreduced(a: [4]u64, b: [4]u64) [4]u64 {
-            assert(is_canonical_limbs(b));
-            var t = [5]u64{ 0, 0, 0, 0, 0 };
-
-            var i: u32 = 0;
-            while (i < 4) : (i += 1) {
-                assert(t[4] == 0);
-                // Multiply-accumulate t += a[i] * b.
-                var carry: u64 = 0;
-                var j: u32 = 0;
-                while (j < 4) : (j += 1) {
-                    const wide =
-                        @as(u128, t[j]) +
-                        @as(u128, a[i]) * @as(u128, b[j]) +
-                        @as(u128, carry);
-                    t[j] = @truncate(wide);
-                    carry = @truncate(wide >> 64);
-                }
-                t[4] = carry;
-
-                // Montgomery reduction step: add m * p and shift right by 64 bits.
-                const m: u64 = t[0] *% mont_inv;
-                const low = @as(u128, t[0]) + @as(u128, m) * @as(u128, p_limbs[0]);
-                assert(@as(u64, @truncate(low)) == 0);
-                carry = @truncate(low >> 64);
-
-                j = 1;
-                while (j < 4) : (j += 1) {
-                    const wide =
-                        @as(u128, t[j]) +
-                        @as(u128, m) * @as(u128, p_limbs[j]) +
-                        @as(u128, carry);
-                    t[j - 1] = @truncate(wide);
-                    carry = @truncate(wide >> 64);
-                }
-                const hi = @addWithOverflow(t[4], carry);
-                assert(hi[1] == 0);
-                t[3] = hi[0];
-                t[4] = 0;
-            }
-
-            const out = reduce_once(t[0..4].*);
-            assert(is_canonical_limbs(out));
-            return out;
-        }
-
-        fn reduce_once(limbs: [4]u64) [4]u64 {
-            assert(limbs_to_u256(limbs) < modulus_val * 2);
-            const sub_res = sub_limbs(limbs, p_limbs);
-            const mask: u64 = 0 -% @as(u64, sub_res.borrow);
-            const out = [4]u64{
-                (limbs[0] & mask) | (sub_res.limbs[0] & ~mask),
-                (limbs[1] & mask) | (sub_res.limbs[1] & ~mask),
-                (limbs[2] & mask) | (sub_res.limbs[2] & ~mask),
-                (limbs[3] & mask) | (sub_res.limbs[3] & ~mask),
-            };
-            assert(is_canonical_limbs(out));
-            return out;
         }
     };
 }
@@ -1082,46 +1005,6 @@ pub const Point = struct {
 // -----------------------------------------------------------------------------
 // Low-level 256-bit limb helpers (explicitly sized, fixed bounds).
 // -----------------------------------------------------------------------------
-
-const AddLimbsResult = struct {
-    limbs: [4]u64,
-    carry: u1,
-};
-
-const SubLimbsResult = struct {
-    limbs: [4]u64,
-    borrow: u1,
-};
-
-fn add_limbs(a: [4]u64, b: [4]u64) AddLimbsResult {
-    var out: [4]u64 = undefined;
-    var carry: u1 = 0;
-    var i: u32 = 0;
-    while (i < 4) : (i += 1) {
-        const s1 = @addWithOverflow(a[i], b[i]);
-        const s2 = @addWithOverflow(s1[0], @as(u64, carry));
-        out[i] = s2[0];
-        carry = s1[1] | s2[1];
-    }
-    assert(out[0] == a[0] +% b[0]);
-    assert((carry == 0) == (limbs_to_u256(out) >= limbs_to_u256(a)));
-    return .{ .limbs = out, .carry = carry };
-}
-
-fn sub_limbs(a: [4]u64, b: [4]u64) SubLimbsResult {
-    var out: [4]u64 = undefined;
-    var borrow: u1 = 0;
-    var i: u32 = 0;
-    while (i < 4) : (i += 1) {
-        const d1 = @subWithOverflow(a[i], b[i]);
-        const d2 = @subWithOverflow(d1[0], @as(u64, borrow));
-        out[i] = d2[0];
-        borrow = d1[1] | d2[1];
-    }
-    assert(out[0] == a[0] -% b[0]);
-    assert((borrow == 1) == (limbs_to_u256(a) < limbs_to_u256(b)));
-    return .{ .limbs = out, .borrow = borrow };
-}
 
 fn u256_to_limbs(value: u256) [4]u64 {
     const out = [4]u64{

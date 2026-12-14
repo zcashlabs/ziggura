@@ -3,6 +3,7 @@
 //! Every Fp value maintains the invariant 0 <= value < modulus in little-endian u64 limbs.
 const std = @import("std");
 const assert = std.debug.assert;
+const Arithmetic = @import("../montgomery.zig").Field(modulus, inv);
 
 pub const Error = error{
     InvalidLength,
@@ -121,19 +122,16 @@ pub const Fp = struct {
 
     pub fn from_raw_unchecked(raw: [4]u64) Fp {
         assert(limbs_lt(&raw, &modulus));
-        const wide = mul_wide(&raw, &r2);
-        const res = mont_reduce(wide);
+        const res = Fp{ .limbs = Arithmetic.mul(raw, r2) };
         assert(res.is_canonical());
         return res;
     }
 
     pub fn to_raw(self: *const Fp) [4]u64 {
         assert(self.is_canonical());
-        var wide = [_]u64{0} ** 8;
-        @memcpy(wide[0..4], &self.limbs);
-        const reduced = mont_reduce(wide);
-        assert(limbs_lt(&reduced.limbs, &modulus));
-        return reduced.limbs;
+        const reduced = Arithmetic.mul(self.limbs, .{1} ++ [_]u64{0} ** 3);
+        assert(limbs_lt(&reduced, &modulus));
+        return reduced;
     }
 
     pub fn from_u256(value: u256) Error!Fp {
@@ -219,16 +217,7 @@ pub const Fp = struct {
     pub fn add(self: *const Fp, other: *const Fp) Fp {
         assert(self.is_canonical());
         assert(other.is_canonical());
-        var sum: [4]u64 = undefined;
-        var carry: u1 = 0;
-        inline for (0..4) |i| {
-            const r1 = @addWithOverflow(self.limbs[i], other.limbs[i]);
-            const r2_add = @addWithOverflow(r1[0], carry);
-            sum[i] = r2_add[0];
-            carry = r1[1] | r2_add[1];
-        }
-        assert(carry == 0);
-        const res = reduce_once(sum);
+        const res = Fp{ .limbs = Arithmetic.add(self.limbs, other.limbs) };
         assert(res.is_canonical());
         return res;
     }
@@ -243,25 +232,7 @@ pub const Fp = struct {
     pub fn sub(self: *const Fp, other: *const Fp) Fp {
         assert(self.is_canonical());
         assert(other.is_canonical());
-        var diff: [4]u64 = undefined;
-        var borrow: u1 = 0;
-        inline for (0..4) |i| {
-            const r1 = @subWithOverflow(self.limbs[i], other.limbs[i]);
-            const r2_sub = @subWithOverflow(r1[0], borrow);
-            diff[i] = r2_sub[0];
-            borrow = r1[1] | r2_sub[1];
-        }
-        if (borrow != 0) {
-            var carry: u1 = 0;
-            inline for (0..4) |i| {
-                const a1 = @addWithOverflow(diff[i], modulus[i]);
-                const a2 = @addWithOverflow(a1[0], carry);
-                diff[i] = a2[0];
-                carry = a1[1] | a2[1];
-            }
-            assert(carry == 1);
-        }
-        const res: Fp = .{ .limbs = diff };
+        const res = Fp{ .limbs = Arithmetic.sub(self.limbs, other.limbs) };
         assert(res.is_canonical());
         return res;
     }
@@ -278,16 +249,14 @@ pub const Fp = struct {
     pub fn mul(self: *const Fp, other: *const Fp) Fp {
         assert(self.is_canonical());
         assert(other.is_canonical());
-        const wide = mul_wide(&self.limbs, &other.limbs);
-        const res = mont_reduce(wide);
+        const res = Fp{ .limbs = Arithmetic.mul(self.limbs, other.limbs) };
         assert(res.is_canonical());
         return res;
     }
 
     pub fn square(self: *const Fp) Fp {
         assert(self.is_canonical());
-        const wide = square_wide(&self.limbs);
-        const res = mont_reduce(wide);
+        const res = Fp{ .limbs = Arithmetic.mul(self.limbs, self.limbs) };
         assert(res.is_canonical());
         return res;
     }
@@ -332,12 +301,6 @@ pub const Fp = struct {
     }
 };
 
-inline fn mac(a: u64, b: u64, c: u64, carry_in: u64, carry_out: *u64) u64 {
-    const prod: u128 = @as(u128, a) + (@as(u128, b) * @as(u128, c)) + @as(u128, carry_in);
-    carry_out.* = @intCast(prod >> 64);
-    return @truncate(prod);
-}
-
 fn limbs_lt(a: *const [4]u64, b: *const [4]u64) bool {
     var i: u32 = 4;
     while (i > 0) {
@@ -345,84 +308,6 @@ fn limbs_lt(a: *const [4]u64, b: *const [4]u64) bool {
         if (a[i] != b[i]) return a[i] < b[i];
     }
     return false;
-}
-
-fn reduce_once(value: [4]u64) Fp {
-    var diff: [4]u64 = undefined;
-    var borrow: u1 = 0;
-    inline for (0..4) |i| {
-        const r1 = @subWithOverflow(value[i], modulus[i]);
-        const r2_sub = @subWithOverflow(r1[0], borrow);
-        diff[i] = r2_sub[0];
-        borrow = r1[1] | r2_sub[1];
-    }
-    const res: Fp = .{ .limbs = if (borrow == 0) diff else value };
-    assert(res.is_canonical());
-    return res;
-}
-
-fn mul_wide(a: *const [4]u64, b: *const [4]u64) [8]u64 {
-    assert(limbs_lt(a, &modulus));
-    assert(limbs_lt(b, &modulus));
-    var out = [_]u64{0} ** 8;
-    inline for (0..4) |i| {
-        var carry: u64 = 0;
-        inline for (0..4) |j| {
-            out[i + j] = mac(out[i + j], a[i], b[j], carry, &carry);
-        }
-        out[i + 4] = carry;
-    }
-    return out;
-}
-
-fn square_wide(a: *const [4]u64) [8]u64 {
-    assert(limbs_lt(a, &modulus));
-    var out = [_]u64{0} ** 8;
-    inline for (0..4) |i| {
-        var carry: u64 = 0;
-        inline for (i + 1..4) |j| {
-            out[i + j] = mac(out[i + j], a[i], a[j], carry, &carry);
-        }
-        out[i + 4] = carry;
-    }
-    assert((out[7] >> 63) == 0);
-    var shift_carry: u64 = 0;
-    inline for (1..8) |k| {
-        const next_carry = out[k] >> 63;
-        out[k] = (out[k] << 1) | shift_carry;
-        shift_carry = next_carry;
-    }
-    assert(shift_carry == 0);
-    var diag_carry: u64 = 0;
-    inline for (0..4) |i| {
-        out[2 * i] = mac(out[2 * i], a[i], a[i], diag_carry, &diag_carry);
-        const sum: u128 = @as(u128, out[2 * i + 1]) + @as(u128, diag_carry);
-        out[2 * i + 1] = @truncate(sum);
-        diag_carry = @intCast(sum >> 64);
-    }
-    assert(diag_carry == 0);
-    return out;
-}
-
-fn mont_reduce(input: [8]u64) Fp {
-    var t = input;
-    var carry2: u64 = 0;
-    inline for (0..4) |i| {
-        const k = t[i] *% inv;
-        var carry: u64 = 0;
-        const low = mac(t[i], k, modulus[0], 0, &carry);
-        assert(low == 0);
-        inline for (1..4) |j| {
-            t[i + j] = mac(t[i + j], k, modulus[j], carry, &carry);
-        }
-        const sum: u128 = @as(u128, t[i + 4]) + @as(u128, carry) + @as(u128, carry2);
-        t[i + 4] = @truncate(sum);
-        carry2 = @intCast(sum >> 64);
-    }
-    assert(carry2 == 0);
-    const res = reduce_once(t[4..8].*);
-    assert(res.is_canonical());
-    return res;
 }
 
 comptime {

@@ -28,7 +28,7 @@ const h1_cofactor: u128 = 0x396c8c005555e1568c00aaab0000aaab;
 pub const line_coeff_count: u32 = 68;
 
 /// Stack chunk bound for multi_miller_loop without heap allocation.
-const miller_chunk_max: u32 = 16;
+const miller_chunk_max: u32 = 64;
 
 pub const LineCoeffs = struct {
     c0: Fp2,
@@ -564,9 +564,9 @@ test "Pairing bilinearity, negation, and multi-pairing chunk boundaries" {
         .{ .p = &g1_91, .q = &G2Affine.generator },
     }));
 
-    // Chunk boundary test: 18 pairs (> miller_chunk_max = 16) cancelling pairwise.
-    var many_pairs: [18]Pair = undefined;
-    for (0..9) |i| {
+    // Chunk boundary test: 66 pairs (> miller_chunk_max = 64) cancelling pairwise.
+    var many_pairs: [miller_chunk_max + 2]Pair = undefined;
+    for (0..(miller_chunk_max + 2) / 2) |i| {
         many_pairs[2 * i] = .{ .p = &G1Affine.generator, .q = &G2Affine.generator };
         many_pairs[2 * i + 1] = .{ .p = &neg_g1, .q = &G2Affine.generator };
     }

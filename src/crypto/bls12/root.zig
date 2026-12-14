@@ -11,6 +11,7 @@ pub const fp12 = @import("fp12.zig");
 pub const g1 = @import("g1.zig");
 pub const g2 = @import("g2.zig");
 pub const pairing_mod = @import("pairing.zig");
+pub const weighted = @import("weighted.zig");
 
 pub const Fp = fp.Fp;
 pub const Fr = fr.Fr;
@@ -190,6 +191,7 @@ test {
     _ = fp6;
     _ = fp12;
     _ = g1;
+    _ = weighted;
     _ = g2;
     _ = pairing_mod;
 }

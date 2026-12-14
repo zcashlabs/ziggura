@@ -18,6 +18,7 @@ test {
     _ = bls12;
     _ = bonsai;
     _ = jubjub;
+    _ = @import("montgomery.zig");
     _ = mldsa;
     _ = mlkem;
     _ = pallas;

@@ -119,28 +119,16 @@ pub const Fp6 = struct {
     pub fn mul(self: *const Fp6, other: *const Fp6) Fp6 {
         assert(self.is_canonical());
         assert(other.is_canonical());
-        const t0 = self.c0.mul(&other.c0);
-        const t1 = self.c1.mul(&other.c1);
-        const t2 = self.c2.mul(&other.c2);
-
-        const c0 = self.c1.add(&self.c2)
-            .mul(&other.c1.add(&other.c2))
-            .sub(&t1)
-            .sub(&t2)
-            .mul_by_nonresidue()
-            .add(&t0);
-        const c1 = self.c0.add(&self.c1)
-            .mul(&other.c0.add(&other.c1))
-            .sub(&t0)
-            .sub(&t1)
-            .add(&t2.mul_by_nonresidue());
-        const c2 = self.c0.add(&self.c2)
-            .mul(&other.c0.add(&other.c2))
-            .sub(&t0)
-            .sub(&t2)
-            .add(&t1);
-
-        const res: Fp6 = .{ .c0 = c0, .c1 = c1, .c2 = c2 };
+        // Fold v^3 = 1+u into the right operand before taking each dot
+        // product. The coefficients of degrees 3 and 4 wrap to 0 and 1.
+        const b1 = other.c1.mul_by_nonresidue();
+        const b2 = other.c2.mul_by_nonresidue();
+        const a = [3]*const Fp2{ &self.c0, &self.c1, &self.c2 };
+        const res = Fp6{
+            .c0 = Fp2.dot(3, a, .{ &other.c0, &b2, &b1 }),
+            .c1 = Fp2.dot(3, a, .{ &other.c1, &other.c0, &b2 }),
+            .c2 = Fp2.dot(3, a, .{ &other.c2, &other.c1, &other.c0 }),
+        };
         assert(res.is_canonical());
         return res;
     }
@@ -191,12 +179,12 @@ pub const Fp6 = struct {
         assert(self.is_canonical());
         assert(b0.is_canonical());
         assert(b1.is_canonical());
-        const aa = self.c0.mul(b0);
-        const bb = self.c1.mul(b1);
-        const t1 = self.c1.add(&self.c2).mul(b1).sub(&bb).mul_by_nonresidue().add(&aa);
-        const t2 = b0.add(b1).mul(&self.c0.add(&self.c1)).sub(&aa).sub(&bb);
-        const t3 = self.c0.add(&self.c2).mul(b0).sub(&aa).add(&bb);
-        const res: Fp6 = .{ .c0 = t1, .c1 = t2, .c2 = t3 };
+        const xi_b1 = b1.mul_by_nonresidue();
+        const res = Fp6{
+            .c0 = Fp2.dot(2, .{ &self.c0, &self.c2 }, .{ b0, &xi_b1 }),
+            .c1 = Fp2.dot(2, .{ &self.c0, &self.c1 }, .{ b1, b0 }),
+            .c2 = Fp2.dot(2, .{ &self.c1, &self.c2 }, .{ b1, b0 }),
+        };
         assert(res.is_canonical());
         return res;
     }
@@ -320,5 +308,35 @@ test "Fp6 seeded algebraic property tests" {
             const inv_a = a.invert().?;
             try std.testing.expect(a.mul(&inv_a).is_one());
         }
+    }
+}
+
+test "Fp6 dense and sparse products match unreduced polynomial convolution" {
+    var prng = std.Random.DefaultPrng.init(0x82c4_14da_d72b_5084);
+    const rng = prng.random();
+    for (0..128) |i| {
+        const a = random_fp6(rng);
+        var b = random_fp6(rng);
+        if (i % 2 == 0) b.c2 = Fp2.zero;
+        const left = [_]Fp2{ a.c0, a.c1, a.c2 };
+        const right = [_]Fp2{ b.c0, b.c1, b.c2 };
+        var poly: [5]Fp2 = @splat(Fp2.zero);
+        for (&left, 0..) |*x, j| {
+            for (&right, 0..) |*y, k| {
+                const xy = Fp2{
+                    .c0 = x.c0.mul(&y.c0).sub(&x.c1.mul(&y.c1)),
+                    .c1 = x.c0.mul(&y.c1).add(&x.c1.mul(&y.c0)),
+                };
+                try std.testing.expect(x.mul(y).eql(&xy));
+                poly[j + k] = poly[j + k].add(&xy);
+            }
+        }
+        const expected = Fp6{
+            .c0 = poly[0].add(&poly[3].mul_by_nonresidue()),
+            .c1 = poly[1].add(&poly[4].mul_by_nonresidue()),
+            .c2 = poly[2],
+        };
+        try std.testing.expect(a.mul(&b).eql(&expected));
+        if (b.c2.is_zero()) try std.testing.expect(a.mul_by_01(&b.c0, &b.c1).eql(&expected));
     }
 }
