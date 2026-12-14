@@ -25,7 +25,12 @@ pub const Error = packet.Error || loss.Error || streams.Error || crypto.Error ||
     RetryNotSupported,
 };
 
-pub const max_streams = 12;
+// The client opens Control, HeaderSync, Discovery and both relay streams. The
+// lower NodeId also opens BlockSync and the two BPv1 streams, in either role.
+// Reserve room for all eight on the client and one spare on the server.
+const client_streams = 5 + 3;
+const server_streams = 3 + 1;
+pub const max_streams = client_streams + server_streams;
 const stream_bytes = 2 * 1024 * 1024;
 const ranges = 256;
 const in_flight = max_sent * 2;
@@ -60,7 +65,7 @@ pub const Memory = struct {
 
     fn storage(self: *Memory) streams.Storage {
         comptime assert(stream_bytes > @import("codec.zig").max_block);
-        comptime assert(max_streams >= 8);
+        comptime assert(client_streams == 8 and server_streams >= 3);
         return .{
             .streams = &self.slots,
             .recv_bytes = &self.recv,
@@ -74,7 +79,9 @@ pub const Memory = struct {
 
 pub fn local_params(path: *const packet.Path) Error!params.TransportParameters {
     const original = if (path.role == .server) path.original.slice() else null;
-    var p = try params.zakura_default(path.role, &path.source, original, max_streams / 2);
+    // The local transport parameter grants credit to the peer.
+    const remote_streams: u32 = if (path.role == .server) client_streams else server_streams;
+    var p = try params.zakura_default(path.role, &path.source, original, remote_streams);
     p.max_idle_timeout_ms = idle_timeout_us / std.time.us_per_ms;
     // Flow-control credit may never exceed the space reserved for the peer.
     p.initial_max_stream_data_bidi_local = stream_bytes;
@@ -568,6 +575,29 @@ fn arrange(
     try testing.expect(client.confirmed and server.confirmed);
     assert(client.online);
     assert(server.online);
+}
+
+test "all optional v2 streams fit when the QUIC client wins every opening" {
+    const alloc = testing.allocator;
+    const client = try alloc.create(Transport);
+    defer alloc.destroy(client);
+    const server = try alloc.create(Transport);
+    defer alloc.destroy(server);
+    const ca = try alloc.create(Memory);
+    defer alloc.destroy(ca);
+    const sa = try alloc.create(Memory);
+    defer alloc.destroy(sa);
+    try arrange(client, server, ca, sa);
+    defer client.clear();
+    defer server.clear();
+    for (0..8) |i| {
+        try testing.expectEqual(@as(u64, i * 4), try client.mux.open_stream(.bidi));
+    }
+    for (0..4) |i| {
+        try testing.expectEqual(@as(u64, i * 4 + 1), try server.mux.open_stream(.bidi));
+    }
+    try testing.expectError(error.StreamLimit, client.mux.open_stream(.bidi));
+    try testing.expectError(error.StreamLimit, server.mux.open_stream(.bidi));
 }
 
 fn transfer(from: *Transport, to: *Transport, now: u64, lose_packet: bool) !bool {

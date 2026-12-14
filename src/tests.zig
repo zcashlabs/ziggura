@@ -80,6 +80,7 @@ test {
     _ = @import("sigops.zig");
     _ = @import("pallas.zig");
     _ = @import("bp_body.zig");
+    _ = @import("bp_peer_test.zig");
     _ = @import("bp_rs_test.zig");
     _ = @import("bp_block.zig");
     _ = @import("bp_commitment.zig");
