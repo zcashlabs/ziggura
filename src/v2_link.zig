@@ -1190,7 +1190,9 @@ pub fn Link(comptime Host: type) type {
             const session = self.propagation.session() orelse return false;
             assert(supports_relay);
             assert(session.stats.negotiated);
-            return session.shared.claim != null;
+            // After a stall, ordinary sync may race the coded delivery. Both
+            // paths publish through the single owner and observe tip changes.
+            return session.shared.claim != null and session.shared.route.round == 0;
         }
 
         fn pump_propagation(

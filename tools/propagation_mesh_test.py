@@ -119,7 +119,14 @@ def check_payment_hops(hops, before):
                 f"{label} WANT receipt",
             ))
         recv_req = up_now["requests_received"] - up_prev["requests_received"]
-        assert (recv_req > 0) == (sent_req > 0), (label, sent_req, recv_req, up_now, down_now)
+        # A single source suffices. A and B push, C advertises to D. Repeated
+        # pump turns must not request the parity copy while that pull is pending.
+        if index == 2:
+            assert sent_req == recv_req == 1, (label, sent_req, recv_req, up_now, down_now)
+            assert up_now["parts_sent"] == up_prev["parts_sent"] + 1
+            assert down_now["parts_received"] == down_prev["parts_received"] + 1
+        else:
+            assert (recv_req > 0) == (sent_req > 0), (label, sent_req, recv_req, up_now, down_now)
         after[label] = (up_now, down_now)
         summary.append(
             f"{label}(parts={up_now['parts_sent'] - up_prev['parts_sent']}/"

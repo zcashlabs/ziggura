@@ -66,6 +66,7 @@ pub const Session = struct {
     fn reset(self: *Session) void {
         const pipe = &self.pipe;
         self.generation = pipe.generation;
+        if (self.shared.claim != null) self.shared.route.release(self.slot);
         self.views.clear();
         self.client.init();
         self.server.init();
@@ -90,9 +91,9 @@ pub const Session = struct {
         var next = self.pipe.next_wake_ms(now_ms);
         if (self.next_work_ms) |target| earlier(&next, target);
         if (self.client.next_deadline_ms()) |d| earlier(&next, d);
-        if (self.grace) |g| earlier(&next, g.until);
+        if (self.grace) |g| if (g.until > now_ms) earlier(&next, g.until);
         if (self.shared.claim) |claim| {
-            if (claim.repair_ms > now_ms) earlier(&next, claim.repair_ms);
+            earlier(&next, self.shared.route.next_wake());
             earlier(&next, claim.deadline_ms);
         }
         assert(self.client.pending() <= wire.max_wants_inflight);
@@ -230,15 +231,29 @@ pub const Session = struct {
                     return v.drop(have.count, 0);
                 };
                 if (v.dropped) return v.drop(have.count, 0);
+                const previous = v.pushes;
                 try v.have(have, b, mesh.same(b.proposer, self.remote));
+                const pushes = v.pushes & ~previous;
+                if (pushes != 0) {
+                    try shared.pushed(self.slot, b, pushes, have.flags.is_relay(), now_ms);
+                }
             },
-            .part => |*part| try self.receive(owner, part, now),
-            .want_end => |end| try self.client.finish(end),
+            .part => |*part| try self.receive(owner, part, now_ms, now),
+            .want_end => |end| {
+                try self.client.finish(end);
+                if (shared.claim != null) shared.route.finish(self.slot, end.want_id);
+            },
         }
         assert(self.stats.negotiated);
     }
 
-    fn receive(self: *Session, owner: anytype, p: *const wire.PartView, now: u32) Error!void {
+    fn receive(
+        self: *Session,
+        owner: anytype,
+        p: *const wire.PartView,
+        now_ms: u64,
+        now: u32,
+    ) Error!void {
         const v = self.views.find(p.block_id) orelse return error.UnknownBlock;
         const b = self.shared.find(&owner.host.head, p.block_id) orelse return v.drop(0, 1);
         const parts = &b.parts;
@@ -257,8 +272,7 @@ pub const Session = struct {
             );
             self.stats.parts_received +|= 1;
         } else {
-            const relay = (v.relays & bit) != 0;
-            const result = try self.shared.receive(owner, p, relay, now, &self.stats);
+            const result = try self.shared.receive(owner, p, now_ms, now, &self.stats);
             if (result == .fallback) v.dropped = true;
         }
         v.received |= bit;
@@ -306,22 +320,23 @@ pub const Session = struct {
             return false;
         }
         const coding = parts.coding;
-        const repair = now >= claim.repair_ms and (v.block_done or v.stripe_done);
+        const route = &self.shared.route;
+        const repair = route.round != 0 and (v.block_done or v.stripe_done);
+        if (!repair and mesh.same(b.proposer, self.remote)) return false;
         const available = if (repair) mesh.all(coding.n) else v.announces & ~v.pushes;
-        var missing = available & ~(claim.received | v.requested);
-        if (missing == 0) return false;
+        const flags = route.select(self.slot, coding.k, claim.received, available & ~v.requested);
+        if (flags == 0) return false;
         var request = wire.WantBitmap.empty;
-        var count: u32 = 0;
-        while (missing != 0 and count < coding.k - parts.count) : (count += 1) {
-            const next: u32 = @ctz(missing);
-            missing &= missing - 1;
-            const marked = request.set(next);
+        var rest = flags;
+        while (rest != 0) : (rest &= rest - 1) {
+            const marked = request.set(@ctz(rest));
             assert(marked);
-            v.requested |= mesh.mask(next);
         }
-        assert(count > 0 and count <= coding.k);
+        assert(request.count() <= coding.k - parts.count);
         const want = try self.client.reserve(b.id, coding, 0, request, now);
         try self.pipe.send_want(want);
+        route.reserve(self.slot, want.want_id, flags, now);
+        v.requested |= flags;
         self.stats.requests_sent +|= 1;
         return true;
     }
@@ -379,8 +394,7 @@ pub const Session = struct {
                 return true;
             }
         }
-        const publisher = &self.shared.publisher;
-        if (mesh.same(b.proposer, publisher.node_id)) return false;
+        if (self.shared.originated(b)) return false;
         try self.advertise(b, v, fresh, .plain);
         return true;
     }

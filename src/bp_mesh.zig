@@ -9,14 +9,18 @@ const wire = @import("bp_wire.zig");
 const seeds = @import("bp_seeds.zig");
 const ledger = @import("ledger.zig");
 
-pub const max_peers = 5;
-pub const max_parts = seeds.max_parts;
-pub const Mask = u128;
+const route = @import("bp_route.zig");
+pub const max_peers = route.max_peers;
+pub const max_parts = route.max_parts;
+pub const Mask = route.Mask;
+pub const mask = route.mask;
+pub const all = route.all;
 pub const Error = bp.Error || seeds.Error || error{
     NoClaim,
     RecoveryRequired,
     DuplicatePeer,
     WrongNetwork,
+    InvalidRelayClaim,
 };
 
 pub const Stats = struct {
@@ -32,20 +36,6 @@ pub const Stats = struct {
     requests_sent: u64 = 0,
     requests_received: u64 = 0,
 };
-
-pub fn mask(index: u32) Mask {
-    assert(index < max_parts);
-    const result = @as(Mask, 1) << @intCast(index);
-    assert(@popCount(result) == 1);
-    return result;
-}
-
-pub fn all(n: u32) Mask {
-    assert(n <= max_parts);
-    const result = (@as(Mask, 1) << @intCast(n)) - 1;
-    assert(@popCount(result) == n);
-    return result;
-}
 
 pub fn same(a: c.Hash, b: c.Hash) bool {
     assert(a.len == 32);
@@ -63,7 +53,6 @@ const Claim = struct {
     side: u1,
     parent: c.Hash,
     deadline_ms: u64,
-    repair_ms: u64,
     received: Mask = 0,
     relay: Mask = 0,
 };
@@ -74,6 +63,7 @@ pub const Mesh = struct {
     blocks: [2]bp.Block,
     peers: [max_peers]?Connection,
     claim: ?Claim,
+    route: route.Route,
     held: ?u1,
     held_relay: Mask,
     planned: ?c.Hash,
@@ -109,6 +99,7 @@ pub const Mesh = struct {
 
     pub fn detach(self: *Mesh, slot: u32) void {
         assert(slot < max_peers);
+        if (self.claim != null) self.route.release(slot);
         self.peers[slot] = null;
         assert(self.peers[slot] == null);
     }
@@ -136,6 +127,16 @@ pub const Mesh = struct {
         assert(self.plan.peer_count == count);
     }
 
+    /// The coinbase names a proposer. Only our own published slots own a seed plan.
+    pub fn originated(self: *const Mesh, b: *const bp.Block) bool {
+        const publisher = &self.publisher;
+        const slots = &publisher.slots;
+        const local = b == &slots[0] or b == &slots[1];
+        assert(b.phase == .assembled);
+        assert(!local or same(b.proposer, publisher.node_id));
+        return local;
+    }
+
     pub fn actions(
         self: *Mesh,
         slot: u32,
@@ -147,8 +148,7 @@ pub const Mesh = struct {
         assert(block.phase == .assembled);
         const peer = self.peers[slot] orelse return 0;
         if (!peer.ready) return 0;
-        const publisher = &self.publisher;
-        if (!same(publisher.node_id, block.proposer)) {
+        if (!self.originated(block)) {
             if (kind != .cover or same(peer.remote, block.proposer)) return 0;
             const held = self.held orelse return 0;
             const blocks = &self.blocks;
@@ -209,6 +209,7 @@ pub const Mesh = struct {
 
     pub fn expire(self: *Mesh, state: *const ledger.State, now_ms: u64, stats: *Stats) void {
         const claim = self.claim orelse return;
+        self.route.advance(now_ms);
         assert(self.held != claim.side);
         if (now_ms >= claim.deadline_ms or !same(claim.parent, state.chain.tip)) {
             self.fallback(stats);
@@ -251,17 +252,49 @@ pub const Mesh = struct {
             .side = side,
             .parent = state.chain.tip,
             .deadline_ms = now_ms +| 2_000 +| (meta.coding.body_bytes / 100),
-            .repair_ms = now_ms +| 100,
         };
+        self.route.init(meta.coding.part_bytes, now_ms);
         if (b.phase == .assembled) return self.publish(owner, now, stats);
         return .admitted;
+    }
+
+    /// A relay flag belongs to the index. The verified bytes can come from
+    /// another holder, or from the successful re-encode of this stripe.
+    pub fn pushed(
+        self: *Mesh,
+        slot: u32,
+        b: *const bp.Block,
+        indices: Mask,
+        relay: bool,
+        now_ms: u64,
+    ) Error!void {
+        const parts = &b.parts;
+        const coding = parts.coding;
+        assert(indices != 0 and indices & ~all(coding.n) == 0);
+        const remote = (self.peers[slot] orelse return error.InvalidRelayClaim).remote;
+        const pending_block = self.pending() == b;
+        const relays = if (pending_block) &self.claim.?.relay else blk: {
+            const side = self.held orelse return;
+            const blocks = &self.blocks;
+            if (&blocks[side] != b) return;
+            break :blk &self.held_relay;
+        };
+        if (relay) {
+            if (!same(remote, b.proposer)) return error.InvalidRelayClaim;
+            if (@popCount(relays.* | indices) > coding.n - coding.k) {
+                return error.InvalidRelayClaim;
+            }
+            relays.* |= indices;
+        }
+        if (pending_block) self.route.expect_push(slot, indices & ~self.claim.?.received, now_ms);
+        assert(@popCount(relays.*) <= coding.n - coding.k);
     }
 
     pub fn receive(
         self: *Mesh,
         owner: anytype,
         part: *const wire.PartView,
-        flagged_relay: bool,
+        now_ms: u64,
         now: u32,
         stats: *Stats,
     ) Error!Admission {
@@ -278,7 +311,7 @@ pub const Mesh = struct {
         const claim = &self.claim.?;
         stats.parts_received +|= 1;
         claim.received |= mask(part.index);
-        if (flagged_relay) claim.relay |= mask(part.index);
+        if (result != .duplicate) self.route.received(part.index, now_ms);
         assert(@popCount(claim.received) == parts.count);
         if (result != .complete) return .admitted;
         return self.publish(owner, now, stats);
