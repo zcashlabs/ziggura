@@ -243,6 +243,88 @@ pub fn verify_and_prepare(
     return verify_bundle(bundle, sighash, .{ .flags = flags, .out = out });
 }
 
+fn finish_predecoded_action(
+    raw: *const [action_len]u8,
+    sig_bytes: [signature_len]u8,
+    pts: [4]pallas.Affine,
+    sighash: [32]u8,
+) Error!DecodedAction {
+    assert(raw.len == action_len);
+    assert(sig_bytes.len == signature_len);
+    const nf = pallas.Fp.from_bytes(raw[nf_offset..][0..32].*) catch {
+        return error.InvalidNullifier;
+    };
+    if (pts[1].is_identity()) return error.IdentityVerificationKey;
+    const cmx = pallas.Fp.from_bytes(raw[cmx_offset..][0..32].*) catch {
+        return error.InvalidNoteCommitment;
+    };
+    if (pts[2].is_identity()) return error.InvalidEphemeralKey;
+    const s = pallas.Fq.from_bytes(sig_bytes[32..64].*) catch {
+        return error.InvalidSpendSignature;
+    };
+    const rk_bytes: [32]u8 = raw[rk_offset..][0..32].*;
+    const r_bytes: [32]u8 = sig_bytes[0..32].*;
+    pallas.verify_predecoded(.spend, pts[1], rk_bytes, pts[3], r_bytes, s, &sighash) catch {
+        return error.InvalidSpendSignature;
+    };
+    return .{
+        .cv_net = pts[0],
+        .nf = nf,
+        .rk = pts[1],
+        .cmx = cmx,
+    };
+}
+
+fn verify_action_fast(
+    raw: *const [action_len]u8,
+    sig_bytes: [signature_len]u8,
+    sighash: [32]u8,
+) Error!DecodedAction {
+    assert(raw.len == action_len);
+    assert(sig_bytes.len == signature_len);
+    const pts = pallas.decode_batch4(.{
+        raw[cv_offset..][0..32].*,
+        raw[rk_offset..][0..32].*,
+        raw[epk_offset..][0..32].*,
+        sig_bytes[0..32].*,
+    }) orelse {
+        const decoded = try decode_action(raw);
+        pallas.verify_affine(.spend, decoded.rk, sig_bytes, &sighash) catch {
+            return error.InvalidSpendSignature;
+        };
+        return decoded;
+    };
+    return finish_predecoded_action(raw, sig_bytes, pts, sighash);
+}
+
+fn verify_action_pair(
+    raw0: *const [action_len]u8,
+    sig0: [signature_len]u8,
+    raw1: *const [action_len]u8,
+    sig1: [signature_len]u8,
+    sighash: [32]u8,
+) Error![2]DecodedAction {
+    assert(raw0.len == action_len and raw1.len == action_len);
+    assert(sig0.len == signature_len and sig1.len == signature_len);
+    const pts = pallas.decode_batch8(.{
+        raw0[cv_offset..][0..32].*,
+        raw0[rk_offset..][0..32].*,
+        raw0[epk_offset..][0..32].*,
+        sig0[0..32].*,
+        raw1[cv_offset..][0..32].*,
+        raw1[rk_offset..][0..32].*,
+        raw1[epk_offset..][0..32].*,
+        sig1[0..32].*,
+    }) orelse {
+        const d0 = try verify_action_fast(raw0, sig0, sighash);
+        const d1 = try verify_action_fast(raw1, sig1, sighash);
+        return .{ d0, d1 };
+    };
+    const d0 = try finish_predecoded_action(raw0, sig0, pts[0..4].*, sighash);
+    const d1 = try finish_predecoded_action(raw1, sig1, pts[4..8].*, sighash);
+    return .{ d0, d1 };
+}
+
 fn verify_bundle(
     bundle: *const transaction.Actions,
     sighash: [32]u8,
@@ -263,16 +345,35 @@ fn verify_bundle(
     const sigs_base: usize = bundle.proof.len;
     var cv_sum = pallas.Point.identity;
     var i: u32 = 0;
+    while (i + 2 <= bundle.count) : (i += 2) {
+        const off0: usize = @as(usize, i) * action_len;
+        const off1: usize = off0 + action_len;
+        const s_off0: usize = sigs_base + @as(usize, i) * signature_len;
+        const s_off1: usize = s_off0 + signature_len;
+        const pair = try verify_action_pair(
+            bundle.items[off0..][0..action_len],
+            bundle.auth[s_off0..][0..signature_len].*,
+            bundle.items[off1..][0..action_len],
+            bundle.auth[s_off1..][0..signature_len].*,
+            sighash,
+        );
+        cv_sum = cv_sum.add_affine(pair[0].cv_net);
+        cv_sum = cv_sum.add_affine(pair[1].cv_net);
+        if (inputs) |dst| {
+            dst.out[i] = build_statement(&pair[0], dst.flags, anchor);
+            dst.out[i + 1] = build_statement(&pair[1], dst.flags, anchor);
+        }
+    }
     while (i < bundle.count) : (i += 1) {
         const action_offset: usize = @as(usize, i) * action_len;
-        const decoded = try decode_action(bundle.items[action_offset..][0..action_len]);
-        cv_sum = cv_sum.add_affine(decoded.cv_net);
-
         const sig_offset: usize = sigs_base + @as(usize, i) * signature_len;
         const sig_bytes: [signature_len]u8 = bundle.auth[sig_offset..][0..signature_len].*;
-        pallas.verify_affine(.spend, decoded.rk, sig_bytes, &sighash) catch {
-            return error.InvalidSpendSignature;
-        };
+        const decoded = try verify_action_fast(
+            bundle.items[action_offset..][0..action_len],
+            sig_bytes,
+            sighash,
+        );
+        cv_sum = cv_sum.add_affine(decoded.cv_net);
         if (inputs) |dst| dst.out[i] = build_statement(&decoded, dst.flags, anchor);
     }
 

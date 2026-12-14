@@ -12,8 +12,10 @@ const std = @import("std");
 const assert = std.debug.assert;
 const pallas = @import("../pasta/pallas.zig");
 const vesta = @import("../pasta/vesta.zig");
+const vesta_fixed = @import("../pasta/vesta_fixed.zig");
 const halo_keys = @import("keys.zig");
 const halo_gates = @import("gates.zig");
+const fast_gates = @import("fast_gates.zig");
 const queries = @import("queries.zig");
 const opening = @import("opening.zig");
 const transcript = @import("transcript.zig");
@@ -28,6 +30,16 @@ pub const Keys = halo_keys.Keys;
 /// `[anchor, cv_x, cv_y, nf_old, rk_x, rk_y, cmx, enable_spend, enable_output,
 /// disable_cross_address]`. Historical versions use the first 9 slots and require slot 9 == 0.
 pub const Statement = [queries.instance_value_count]Fp;
+
+/// Maximum combined Actions and proofs in a single randomized batch verification call.
+pub const max_batch_actions: u32 = 128;
+pub const max_batch_proofs: u32 = 64;
+
+/// One proof item inside a cross-bundle / cross-transaction randomized Halo 2 batch.
+pub const BatchItem = struct {
+    statements: []const Statement,
+    proof: []const u8,
+};
 
 pub const Error = error{
     KeyVersionMismatch,
@@ -58,6 +70,8 @@ comptime {
     assert(max_proof_points == 13_937);
     assert(max_msm_terms == 16_041);
     assert(max_msm_terms <= vesta.msm_terms_max);
+    assert(max_batch_proofs * queries.fixed_points + max_batch_actions * queries.action_points <=
+        max_proof_points);
     assert(halo_gates.gate_count == 193);
     assert(halo_gates.lookup_count == queries.lookup_count);
     assert(halo_gates.fixed_query_count == queries.fixed_queries.len);
@@ -105,8 +119,12 @@ const OpeningResult = struct {
 /// Caller-owned reusable verification scratch covering up to 632 Actions with no heap usage.
 pub const Workspace = struct {
     msm_points: [max_msm_terms]Point = undefined,
+    msm_affine: [max_msm_terms]vesta_fixed.Affine = undefined,
     msm_scalars: [max_msm_terms]Fp = undefined,
+    ipa_scratch: [queries.n]Fp = undefined,
+    msm_scratch: vesta_fixed.MsmScratch = .{},
     msm_len: u32 = 0,
+    use_affine: bool = false,
     actions: [queries.max_actions]ActionData = undefined,
 
     fn reset(self: *Workspace, keys: *const Keys) void {
@@ -124,6 +142,19 @@ pub const Workspace = struct {
         self.msm_points[ipa_slot] = keys.ipa;
         @memset(self.msm_scalars[0..dynamic_offset], Fp.zero);
         self.msm_len = dynamic_offset;
+        self.use_affine = false;
+        assert(self.msm_len == dynamic_offset);
+        assert(self.msm_scalars[0].is_zero());
+    }
+
+    fn reset_affine(
+        self: *Workspace,
+        vk_affine: *const [dynamic_offset - fixed_offset]vesta_fixed.Affine,
+    ) void {
+        @memcpy(self.msm_affine[fixed_offset..dynamic_offset], vk_affine);
+        @memset(self.msm_scalars[0..dynamic_offset], Fp.zero);
+        self.msm_len = dynamic_offset;
+        self.use_affine = true;
         assert(self.msm_len == dynamic_offset);
         assert(self.msm_scalars[0].is_zero());
     }
@@ -131,12 +162,37 @@ pub const Workspace = struct {
     fn append_point(self: *Workspace, reader: *transcript.Reader) Error!u32 {
         assert(self.msm_len >= dynamic_offset);
         assert(self.msm_len < max_msm_terms);
+        if (self.use_affine) {
+            return self.append_points_batch(reader, 1);
+        }
         const point = reader.read_point() catch return error.InvalidProof;
         const slot: u32 = self.msm_len;
         self.msm_points[slot] = point;
         self.msm_scalars[slot] = Fp.zero;
         self.msm_len = slot + 1;
         return slot;
+    }
+
+    fn append_points_batch(self: *Workspace, reader: *transcript.Reader, count: u32) Error!u32 {
+        assert(count >= 1);
+        assert(self.msm_len + count <= max_msm_terms);
+        const start: u32 = self.msm_len;
+        if (!self.use_affine) {
+            for (0..count) |_| _ = try self.append_point(reader);
+            return start;
+        }
+        const need_bytes: u32 = count * 32;
+        if (reader.remaining() < need_bytes) return error.InvalidProof;
+        const src = reader.bytes[reader.cursor..][0..need_bytes];
+        reader.cursor += need_bytes;
+        try decode_and_absorb_points(
+            &reader.transcript,
+            src,
+            self.msm_affine[start..][0..count],
+        );
+        @memset(self.msm_scalars[start..][0..count], Fp.zero);
+        self.msm_len = start + count;
+        return start;
     }
 
     fn add_scalar(self: *Workspace, slot: u32, delta: Fp) void {
@@ -146,7 +202,100 @@ pub const Workspace = struct {
     }
 };
 
-const Table = @import("../pasta/vesta_fixed.zig").SrsTable;
+fn absorb_affine_bytes(
+    tr: *transcript.Transcript,
+    raw_x: *const [32]u8,
+    y_bytes: *const [32]u8,
+) void {
+    var buf: [65]u8 = undefined;
+    buf[0] = transcript.prefix_point;
+    @memcpy(buf[1..33], raw_x);
+    buf[32] &= 0x7f;
+    @memcpy(buf[33..65], y_bytes);
+    assert(buf[0] == transcript.prefix_point);
+    assert((buf[32] & 0x80) == 0);
+    tr.state.update(&buf);
+}
+
+fn decode_and_absorb_points(
+    tr: *transcript.Transcript,
+    src: []const u8,
+    dst: []vesta_fixed.Affine,
+) Error!void {
+    const count = dst.len;
+    assert(src.len == count * 32);
+    var i: usize = 0;
+    while (i + 8 <= count) : (i += 8) {
+        var pts: [8]vesta_fixed.Affine = undefined;
+        var ys: [8][32]u8 = undefined;
+        vesta_fixed.decode_affine_batch8(src[i * 32 ..][0..256], &pts, &ys) catch {
+            return error.InvalidProof;
+        };
+        inline for (0..8) |lane| {
+            dst[i + lane] = pts[lane];
+            absorb_affine_bytes(tr, src[(i + lane) * 32 ..][0..32], &ys[lane]);
+        }
+    }
+    while (i + 4 <= count) : (i += 4) {
+        var pts: [4]vesta_fixed.Affine = undefined;
+        var ys: [4][32]u8 = undefined;
+        vesta_fixed.decode_affine_batch4(src[i * 32 ..][0..128], &pts, &ys) catch {
+            return error.InvalidProof;
+        };
+        inline for (0..4) |lane| {
+            dst[i + lane] = pts[lane];
+            absorb_affine_bytes(tr, src[(i + lane) * 32 ..][0..32], &ys[lane]);
+        }
+    }
+    while (i < count) : (i += 1) {
+        var pt: vesta_fixed.Affine = undefined;
+        var y_bytes: [32]u8 = undefined;
+        vesta_fixed.decode_affine_one(src[i * 32 ..][0..32], &pt, &y_bytes) catch {
+            return error.InvalidProof;
+        };
+        dst[i] = pt;
+        absorb_affine_bytes(tr, src[i * 32 ..][0..32], &y_bytes);
+    }
+    assert(i == count);
+}
+
+fn read_scalar_fast(reader: *transcript.Reader) Error!Fp {
+    if (reader.remaining() < 32) return error.InvalidProof;
+    const raw: [32]u8 = reader.bytes[reader.cursor..][0..32].*;
+    const scalar = Fp.from_bytes(raw) catch return error.InvalidProof;
+    reader.cursor += 32;
+    var buf: [33]u8 = undefined;
+    buf[0] = transcript.prefix_scalar;
+    @memcpy(buf[1..33], &raw);
+    assert(buf[0] == transcript.prefix_scalar);
+    assert((buf[32] & 0x80) == 0);
+    reader.transcript.state.update(&buf);
+    return scalar;
+}
+
+const Table = vesta_fixed.SrsTable;
+const vk_affine_count: usize = dynamic_offset - fixed_offset;
+
+fn fill_vk_affine(keys: *const Keys, out: *[vk_affine_count]vesta_fixed.Affine) void {
+    var cursor: usize = 0;
+    for (keys.fixed) |p| {
+        out[cursor] = vesta_fixed.Affine.from_point(p);
+        cursor += 1;
+    }
+    for (keys.sigma) |p| {
+        out[cursor] = vesta_fixed.Affine.from_point(p);
+        cursor += 1;
+    }
+    for (keys.instances) |p| {
+        out[cursor] = vesta_fixed.Affine.from_point(p);
+        cursor += 1;
+    }
+    out[cursor] = vesta_fixed.Affine.from_point(keys.blind);
+    out[cursor + 1] = vesta_fixed.Affine.from_point(keys.ipa);
+    cursor += 2;
+    assert(cursor == vk_affine_count);
+    assert(!out[0].is_identity());
+}
 
 /// Own the proof scratch and its verification key. Populate the fixed-base table the
 /// first time a proof needs it. Never reuse proof-dependent scalars or transcript data.
@@ -154,12 +303,28 @@ pub const Verifier = struct {
     workspace: Workspace,
     keys: Keys,
     tables: Table,
+    vk_affine: [vk_affine_count]vesta_fixed.Affine,
     loaded: ?Version,
 
     pub fn init(self: *Verifier) void {
-        comptime assert(Table.total_bytes < 7 * 1024 * 1024);
+        comptime assert(Table.total_bytes < 8 * 1024 * 1024);
         self.loaded = null;
         assert(self.loaded == null);
+    }
+
+    fn ensure_loaded(self: *Verifier, version: Version) halo_keys.Error!void {
+        const ks = &self.keys;
+        const tbl = &self.tables;
+        const vka = &self.vk_affine;
+        if (self.loaded != version) {
+            self.loaded = null;
+            try ks.init(version);
+            tbl.init(ks);
+            fill_vk_affine(ks, vka);
+            self.loaded = version;
+        }
+        assert(tbl.initialized);
+        assert(ks.version == version);
     }
 
     pub fn check(
@@ -168,16 +333,7 @@ pub const Verifier = struct {
         statements: []const Statement,
         proof: []const u8,
     ) (Error || halo_keys.Error)!void {
-        if (self.loaded != version) {
-            self.loaded = null;
-            try self.keys.init(version);
-            self.tables.init(&self.keys);
-            self.loaded = version;
-        }
-        const tables = &self.tables;
-        const keys = &self.keys;
-        assert(tables.initialized);
-        assert(keys.version == version);
+        try self.ensure_loaded(version);
         try verify_equation(
             &self.workspace,
             &self.keys,
@@ -185,9 +341,72 @@ pub const Verifier = struct {
             statements,
             proof,
             &self.tables,
+            &self.vk_affine,
         );
     }
+
+    /// Randomized batch verification of up to 64 proofs / 128 total Actions sharing `version`.
+    /// Caller MUST supply independent CSPRNG entropy (`rng`) and MUST fall back to individual
+    /// `check()` calls in submission order on any error for exact error isolation.
+    pub fn check_batch(
+        self: *Verifier,
+        version: Version,
+        items: []const BatchItem,
+        rng: std.Random,
+    ) (Error || halo_keys.Error)!void {
+        if (items.len == 0 or items.len > max_batch_proofs) return error.InvalidActionCount;
+        var total_actions: u32 = 0;
+        for (items) |item| {
+            if (item.statements.len == 0 or item.statements.len > max_batch_actions) {
+                return error.InvalidActionCount;
+            }
+            total_actions += @intCast(item.statements.len);
+            if (total_actions > max_batch_actions) return error.InvalidActionCount;
+        }
+        try self.ensure_loaded(version);
+        const ws = &self.workspace;
+        const ks = &self.keys;
+        const tbl = &self.tables;
+        const vka = &self.vk_affine;
+        ws.reset_affine(vka);
+
+        for (items, 0..) |item, idx| {
+            const weight = if (idx == 0) Fp.one else sample_nonzero_weight(rng);
+            try accumulate_proof(
+                ws,
+                ks,
+                version,
+                item.statements,
+                item.proof,
+                tbl,
+                weight,
+                idx > 0,
+            );
+        }
+        const msm_scalars = &ws.msm_scalars;
+        const msm_affine = &ws.msm_affine;
+        const msm_len = ws.msm_len;
+        const acc = tbl.msm_halo_affine(
+            &ws.msm_scratch,
+            msm_scalars[0..fixed_offset],
+            msm_affine[fixed_offset..msm_len],
+            msm_scalars[fixed_offset..msm_len],
+        ) catch return error.InvalidProof;
+        if (!acc.is_identity()) return error.InvalidProof;
+        assert(total_actions <= max_batch_actions);
+        assert(ks.version == version);
+    }
 };
+
+fn sample_nonzero_weight(rng: std.Random) Fp {
+    var wide: [64]u8 = undefined;
+    rng.bytes(&wide);
+    const w = Fp.from_bytes_wide(wide);
+    const res = if (w.is_zero()) Fp.one else w;
+    assert(!res.is_zero());
+    assert(res.to_limbs()[3] < (@as(u64, 1) << 63));
+    return res;
+}
 
 /// Verifies a single Halo 2 proof against `statements` (1..=632 Actions) for `version`.
 pub fn verify(
@@ -200,22 +419,24 @@ pub fn verify(
     // Keep an independent variable-base oracle for verification vectors and tests.
     comptime assert(fixed_offset == 2048);
     comptime assert(coeff_offset == 0);
-    return verify_equation(workspace, keys, version, statements, proof, null);
+    return verify_equation(workspace, keys, version, statements, proof, null, null);
 }
 
-fn verify_equation(
+fn accumulate_proof(
     workspace: *Workspace,
     keys: *const Keys,
     version: Version,
     statements: []const Statement,
     proof: []const u8,
     table: ?*const Table,
+    weight: Fp,
+    accumulate_ipa: bool,
 ) Error!void {
     const shape = try validate_inputs(keys, version, statements, proof);
     assert(shape.action_count == statements.len);
     assert(shape.expected_proof_len <= proof.len);
+    const before_len = workspace.msm_len;
 
-    workspace.reset(keys);
     // Pre-NU6.2 proofs permit trailing bytes; later versions already enforced exact length.
     var reader = transcript.Reader.init(proof[0..shape.expected_proof_len]) catch {
         return error.InvalidProof;
@@ -243,22 +464,43 @@ fn verify_equation(
         &evals,
         h_eval,
         xn,
+        weight,
     );
-    try fold_ipa(workspace, &reader, open.v, open.x3);
+    try fold_ipa(workspace, &reader, open.v, open.x3, weight, accumulate_ipa);
 
     reader.finish() catch return error.InvalidProof;
-    assert(workspace.msm_len == dynamic_offset + queries.proof_point_count(shape.action_count));
+    assert(workspace.msm_len == before_len + queries.proof_point_count(shape.action_count));
+}
 
-    const points = workspace.msm_points[0..workspace.msm_len];
+fn verify_equation(
+    workspace: *Workspace,
+    keys: *const Keys,
+    version: Version,
+    statements: []const Statement,
+    proof: []const u8,
+    table: ?*const Table,
+    vk_affine: ?*const [vk_affine_count]vesta_fixed.Affine,
+) Error!void {
+    if (vk_affine) |vka| {
+        workspace.reset_affine(vka);
+    } else {
+        workspace.reset(keys);
+    }
+    try accumulate_proof(workspace, keys, version, statements, proof, table, Fp.one, false);
+    assert(workspace.msm_len > dynamic_offset);
+    assert(workspace.msm_len <= max_msm_terms);
+
     const scalars = workspace.msm_scalars[0..workspace.msm_len];
     const acc = if (table) |bases|
-        bases.msm_halo(
+        bases.msm_halo_affine(
+            &workspace.msm_scratch,
             scalars[0..fixed_offset],
-            points[fixed_offset..],
+            workspace.msm_affine[fixed_offset..workspace.msm_len],
             scalars[fixed_offset..],
         ) catch return error.InvalidProof
     else
-        vesta.msm(points, scalars) catch return error.InvalidProof;
+        vesta.msm(workspace.msm_points[0..workspace.msm_len], scalars) catch
+            return error.InvalidProof;
     if (!acc.is_identity()) {
         return error.InvalidProof;
     }
@@ -314,6 +556,55 @@ fn validate_inputs(
     };
 }
 
+fn absorb_instances_table(
+    reader: *transcript.Reader,
+    keys: *const Keys,
+    statements: []const Statement,
+    instance_len: u32,
+    bases: *const Table,
+) Error!void {
+    assert(statements.len >= 1);
+    assert(instance_len == 9 or instance_len == 10);
+    const s0 = statements[0][0];
+    const s7 = statements[0][7];
+    const s8 = statements[0][8];
+    const s9 = if (instance_len == 10) statements[0][9] else Fp.zero;
+    var all_shared = true;
+    for (statements[1..]) |*st| {
+        const st9 = if (instance_len == 10) st[9] else Fp.zero;
+        if (!st[0].eql(s0) or !st[7].eql(s7) or !st[8].eql(s8) or !st9.eql(s9)) {
+            all_shared = false;
+            break;
+        }
+    }
+    if (!all_shared) {
+        for (statements) |*statement| {
+            const result = bases.msm_instances(statement[0..instance_len]) catch
+                return error.InvalidProof;
+            reader.common_point(keys.blind.add(result)) catch return error.InvalidProof;
+        }
+        return;
+    }
+    const common_base = bases.instances.eval_common(keys.blind, s0, s7, s8, s9);
+    var off: usize = 0;
+    var chunk_aff: [16]vesta_fixed.Affine = undefined;
+    while (off < statements.len) {
+        const chunk = @min(statements.len - off, 16);
+        bases.instances.msm_batch_shared(
+            common_base,
+            statements[off..][0..chunk],
+            chunk_aff[0..chunk],
+        );
+        for (chunk_aff[0..chunk]) |pt| {
+            if (pt.is_identity()) return error.InvalidProof;
+            const xb = pt.x.to_bytes();
+            const yb = pt.y.to_bytes();
+            absorb_affine_bytes(&reader.transcript, &xb, &yb);
+        }
+        off += chunk;
+    }
+}
+
 fn absorb_instances(
     reader: *transcript.Reader,
     keys: *const Keys,
@@ -324,12 +615,7 @@ fn absorb_instances(
     assert(statements.len >= 1);
     assert(instance_len <= queries.instance_value_count);
     if (table) |bases| {
-        for (statements) |*statement| {
-            const result = bases.msm_instances(statement[0..instance_len]) catch
-                return error.InvalidProof;
-            reader.common_point(keys.blind.add(result)) catch return error.InvalidProof;
-        }
-        return;
+        return absorb_instances_table(reader, keys, statements, instance_len, bases);
     }
 
     // Every Action in an Orchard/Ironwood bundle shares slot 0 (anchor); compute it once
@@ -381,47 +667,47 @@ fn read_proof_commitments(
     assert(action_count >= 1);
     assert(action_count <= queries.max_actions);
 
-    var a: u32 = 0;
-    while (a < action_count) : (a += 1) {
-        var col: u32 = 0;
-        while (col < queries.advice_columns) : (col += 1) {
-            workspace.actions[a].advice_points[col] = try workspace.append_point(reader);
+    var cursor = try workspace.append_points_batch(reader, action_count * queries.advice_columns);
+    for (0..action_count) |a| {
+        for (0..queries.advice_columns) |col| {
+            workspace.actions[a].advice_points[col] = cursor;
+            cursor += 1;
         }
     }
     const theta = reader.squeeze_challenge();
 
-    a = 0;
-    while (a < action_count) : (a += 1) {
-        var l: u32 = 0;
-        while (l < queries.lookup_count) : (l += 1) {
-            workspace.actions[a].lookup_pair_points[l][0] = try workspace.append_point(reader);
-            workspace.actions[a].lookup_pair_points[l][1] = try workspace.append_point(reader);
+    cursor = try workspace.append_points_batch(reader, action_count * queries.lookup_count * 2);
+    for (0..action_count) |a| {
+        for (0..queries.lookup_count) |l| {
+            workspace.actions[a].lookup_pair_points[l][0] = cursor;
+            workspace.actions[a].lookup_pair_points[l][1] = cursor + 1;
+            cursor += 2;
         }
     }
     const beta = reader.squeeze_challenge();
     const gamma = reader.squeeze_challenge();
 
-    a = 0;
-    while (a < action_count) : (a += 1) {
-        var s: u32 = 0;
-        while (s < queries.permutation_sets) : (s += 1) {
-            workspace.actions[a].permutation_points[s] = try workspace.append_point(reader);
+    const perm_and_lp = action_count * (queries.permutation_sets + queries.lookup_count) + 1;
+    cursor = try workspace.append_points_batch(reader, perm_and_lp);
+    for (0..action_count) |a| {
+        for (0..queries.permutation_sets) |s| {
+            workspace.actions[a].permutation_points[s] = cursor;
+            cursor += 1;
         }
     }
-    a = 0;
-    while (a < action_count) : (a += 1) {
-        var l: u32 = 0;
-        while (l < queries.lookup_count) : (l += 1) {
-            workspace.actions[a].lookup_product_points[l] = try workspace.append_point(reader);
+    for (0..action_count) |a| {
+        for (0..queries.lookup_count) |l| {
+            workspace.actions[a].lookup_product_points[l] = cursor;
+            cursor += 1;
         }
     }
-    const vanishing_point = try workspace.append_point(reader);
+    const vanishing_point = cursor;
     const y = reader.squeeze_challenge();
 
+    cursor = try workspace.append_points_batch(reader, queries.quotient_pieces);
     var quotient_points: [queries.quotient_pieces]u32 = undefined;
-    var p: u32 = 0;
-    while (p < queries.quotient_pieces) : (p += 1) {
-        quotient_points[p] = try workspace.append_point(reader);
+    for (0..queries.quotient_pieces) |p| {
+        quotient_points[p] = cursor + @as(u32, @intCast(p));
     }
     const x = reader.squeeze_challenge();
 
@@ -446,39 +732,35 @@ fn read_proof_evaluations(
 
     var a: u32 = 0;
     while (a < action_count) : (a += 1) {
-        workspace.actions[a].instance_eval = reader.read_scalar() catch return error.InvalidProof;
+        workspace.actions[a].instance_eval = try read_scalar_fast(reader);
     }
     a = 0;
     while (a < action_count) : (a += 1) {
         var q: u32 = 0;
         while (q < queries.advice_queries.len) : (q += 1) {
-            workspace.actions[a].advice_evals[q] =
-                reader.read_scalar() catch return error.InvalidProof;
+            workspace.actions[a].advice_evals[q] = try read_scalar_fast(reader);
         }
     }
 
     var evals: ProofEvaluations = undefined;
     var fq: u32 = 0;
     while (fq < queries.fixed_queries.len) : (fq += 1) {
-        evals.fixed[fq] = reader.read_scalar() catch return error.InvalidProof;
+        evals.fixed[fq] = try read_scalar_fast(reader);
     }
-    evals.vanishing = reader.read_scalar() catch return error.InvalidProof;
+    evals.vanishing = try read_scalar_fast(reader);
     var sig: u32 = 0;
     while (sig < queries.permutation_column_count) : (sig += 1) {
-        evals.sigma[sig] = reader.read_scalar() catch return error.InvalidProof;
+        evals.sigma[sig] = try read_scalar_fast(reader);
     }
 
     a = 0;
     while (a < action_count) : (a += 1) {
         var set: u32 = 0;
         while (set < queries.permutation_sets) : (set += 1) {
-            workspace.actions[a].permutation_evals[set][0] =
-                reader.read_scalar() catch return error.InvalidProof;
-            workspace.actions[a].permutation_evals[set][1] =
-                reader.read_scalar() catch return error.InvalidProof;
+            workspace.actions[a].permutation_evals[set][0] = try read_scalar_fast(reader);
+            workspace.actions[a].permutation_evals[set][1] = try read_scalar_fast(reader);
             if (set + 1 < queries.permutation_sets) {
-                workspace.actions[a].permutation_evals[set][2] =
-                    reader.read_scalar() catch return error.InvalidProof;
+                workspace.actions[a].permutation_evals[set][2] = try read_scalar_fast(reader);
             } else {
                 workspace.actions[a].permutation_evals[set][2] = Fp.zero;
             }
@@ -490,8 +772,7 @@ fn read_proof_evaluations(
         while (l < queries.lookup_count) : (l += 1) {
             var slot: u32 = 0;
             while (slot < 5) : (slot += 1) {
-                workspace.actions[a].lookup_evals[l][slot] =
-                    reader.read_scalar() catch return error.InvalidProof;
+                workspace.actions[a].lookup_evals[l][slot] = try read_scalar_fast(reader);
             }
         }
     }
@@ -549,10 +830,11 @@ fn evaluate_quotient(
     }
     const active: Fp = Fp.one.sub(inactive);
 
+    const pre = fast_gates.Precomputed.init(&evals.fixed, ch.y, ch.theta);
     var fold: Fp = Fp.zero;
     var a: u32 = 0;
     while (a < actions.len) : (a += 1) {
-        fold = fold_action_constraints(&actions[a], evals, ch, l0, last, active, fold);
+        fold = fold_action_constraints(&actions[a], evals, &pre, ch, l0, last, active, fold);
     }
     const inv_vanishing = xn.sub(Fp.one).invert() orelse return error.InvalidProof;
     return fold.mul(inv_vanishing);
@@ -561,21 +843,15 @@ fn evaluate_quotient(
 fn fold_action_constraints(
     action: *const ActionData,
     evals: *const ProofEvaluations,
+    pre: *const fast_gates.Precomputed,
     ch: *const ProofCommitments,
     l0: Fp,
     last: Fp,
     active: Fp,
     initial_fold: Fp,
 ) Fp {
-    var fold: Fp = initial_fold;
-
-    // 1. Custom gate constraints in query order.
-    var gate_idx: u32 = 0;
-    while (gate_idx < halo_gates.gate_count) : (gate_idx += 1) {
-        const val = halo_gates.evaluate(&evals.fixed, &action.advice_evals, gate_idx);
-        fold = fold.mul(ch.y).add(val);
-    }
-    assert(gate_idx == halo_gates.gate_count);
+    // 1. Custom gate constraints in query order (fused with precomputed selectors).
+    var fold: Fp = pre.fold_gates(&action.advice_evals, initial_fold);
 
     // 2. Permutation boundary and chaining constraints.
     fold = fold.mul(ch.y).add(l0.mul(Fp.one.sub(action.permutation_evals[0][0])));
@@ -593,7 +869,7 @@ fn fold_action_constraints(
     // 4. Lookup constraints (3 lookup arguments, 5 constraints each).
     var l: u32 = 0;
     while (l < queries.lookup_count) : (l += 1) {
-        const compressed = halo_gates.lookup(&evals.fixed, &action.advice_evals, l, ch.theta);
+        const compressed = pre.lookup(&action.advice_evals, l);
         const z = action.lookup_evals[l][0];
         const z_next = action.lookup_evals[l][1];
         const input = action.lookup_evals[l][2];
@@ -657,6 +933,7 @@ fn fold_multiopening(
     evals: *const ProofEvaluations,
     h_eval: Fp,
     xn: Fp,
+    weight: Fp,
 ) Error!OpeningResult {
     const x1 = reader.squeeze_challenge();
     const x2 = reader.squeeze_challenge();
@@ -666,7 +943,7 @@ fn fold_multiopening(
     var u: [queries.point_sets]Fp = undefined;
     var ui: u32 = 0;
     while (ui < queries.point_sets) : (ui += 1) {
-        u[ui] = reader.read_scalar() catch return error.InvalidProof;
+        u[ui] = try read_scalar_fast(reader);
     }
     const x4 = reader.squeeze_challenge();
 
@@ -678,7 +955,7 @@ fn fold_multiopening(
         [_][opening.opening_points]Fp{[_]Fp{Fp.zero} ** opening.opening_points} **
         queries.point_sets;
 
-    var group_weight: Fp = Fp.one;
+    var group_weight: Fp = weight;
     var g_rev: u32 = queries.point_sets;
     while (g_rev > 0) {
         g_rev -= 1;
@@ -887,10 +1164,12 @@ fn fold_ipa(
     reader: *transcript.Reader,
     v: Fp,
     x3: Fp,
+    weight: Fp,
+    accumulate: bool,
 ) Error!void {
     const s_slot = try workspace.append_point(reader);
     const xi = reader.squeeze_challenge();
-    workspace.add_scalar(s_slot, xi);
+    workspace.add_scalar(s_slot, xi.mul(weight));
     const z = reader.squeeze_challenge();
 
     var rounds_l: [queries.k]u32 = undefined;
@@ -903,8 +1182,8 @@ fn fold_ipa(
         u[r] = reader.squeeze_challenge();
     }
 
-    const c = reader.read_scalar() catch return error.InvalidProof;
-    const f = reader.read_scalar() catch return error.InvalidProof;
+    const c = try read_scalar_fast(reader);
+    const f = try read_scalar_fast(reader);
 
     var u_inv: [queries.k]Fp = u;
     var inv_scratch: [queries.k]Fp = undefined;
@@ -912,13 +1191,15 @@ fn fold_ipa(
 
     r = 0;
     while (r < queries.k) : (r += 1) {
-        workspace.add_scalar(rounds_l[r], u_inv[r]);
-        workspace.add_scalar(rounds_r[r], u[r]);
+        workspace.add_scalar(rounds_l[r], u_inv[r].mul(weight));
+        workspace.add_scalar(rounds_r[r], u[r].mul(weight));
     }
 
-    // Expand -c * s_vec directly into the empty monomial coefficient bank [0..2048].
-    assert(workspace.msm_scalars[0].is_zero());
-    workspace.msm_scalars[0] = c.neg();
+    const dst: *[queries.n]Fp = if (accumulate)
+        &workspace.ipa_scratch
+    else
+        workspace.msm_scalars[0..queries.n];
+    dst[0] = c.neg().mul(weight);
     var b: Fp = Fp.one;
     var x_power: Fp = x3;
     var half_len: u32 = 1;
@@ -928,17 +1209,18 @@ fn fold_ipa(
         const challenge: Fp = u[rev];
         b = b.mul(Fp.one.add(challenge.mul(x_power)));
         x_power = x_power.square();
-        var idx: u32 = 0;
-        while (idx < half_len) : (idx += 1) {
-            workspace.msm_scalars[half_len + idx] = workspace.msm_scalars[idx].mul(challenge);
-        }
+        for (0..half_len) |idx| dst[half_len + idx] = dst[idx].mul(challenge);
         half_len *= 2;
     }
     assert(half_len == queries.n);
-
-    workspace.msm_scalars[0] = workspace.msm_scalars[0].sub(v);
-    workspace.msm_scalars[ipa_slot] = workspace.msm_scalars[ipa_slot].sub(c.mul(b).mul(z));
-    workspace.msm_scalars[blind_slot] = workspace.msm_scalars[blind_slot].sub(f);
+    const sc = &workspace.msm_scalars;
+    if (accumulate) {
+        for (0..queries.n) |idx| sc[idx] = sc[idx].add(dst[idx]);
+    }
+    sc[0] = sc[0].sub(v.mul(weight));
+    sc[ipa_slot] = sc[ipa_slot].sub(c.mul(b).mul(z).mul(weight));
+    sc[blind_slot] = sc[blind_slot].sub(f.mul(weight));
+    assert(!weight.is_zero());
 }
 
 // ============================================================================
@@ -1265,4 +1547,64 @@ test "historical Halo statement capacity follows the block byte limit" {
         error.InvalidActionCount,
         validate_inputs(key, .insecure, &TestBuffers.statements, buf),
     );
+}
+
+test "randomized cross-bundle check_batch verifies valid batches and fails closed on any tamper" {
+    const verifier = try testing.allocator.create(Verifier);
+    defer testing.allocator.destroy(verifier);
+    verifier.init();
+
+    var s1: [1]Statement = undefined;
+    var s2: [2]Statement = undefined;
+    var s3: [2]Statement = undefined;
+    var s4: [4]Statement = undefined;
+    const p1 = test_parse_fixture(fixture_post_1, &s1);
+    const p2 = test_parse_fixture(fixture_post_2, &s2);
+    const p3 = test_parse_fixture(fixture_post_restricted_2, &s3);
+    const p4 = test_parse_fixture(fixture_post_4, &s4);
+
+    var prng = std.Random.DefaultPrng.init(0x4861_6c6f_4261_7463);
+    const rng = prng.random();
+
+    const valid_items = [_]BatchItem{
+        .{ .statements = &s1, .proof = p1.proof },
+        .{ .statements = &s2, .proof = p2.proof },
+        .{ .statements = &s3, .proof = p3.proof },
+        .{ .statements = &s4, .proof = p4.proof },
+    };
+    try verifier.check_batch(.post_nu6_3, &valid_items, rng);
+
+    // Empty batch fails closed.
+    try testing.expectError(
+        Error.InvalidActionCount,
+        verifier.check_batch(.post_nu6_3, &.{}, rng),
+    );
+
+    // Single-bit proof tamper in middle item fails closed.
+    const plen = p3.proof.len;
+    @memcpy(TestBuffers.proof_copy[0..plen], p3.proof);
+    TestBuffers.proof_copy[plen - 17] ^= 0x04;
+    var bad_proof_items = valid_items;
+    bad_proof_items[2].proof = TestBuffers.proof_copy[0..plen];
+    try testing.expectError(
+        Error.InvalidProof,
+        verifier.check_batch(.post_nu6_3, &bad_proof_items, rng),
+    );
+
+    // Statement tamper in last item fails closed.
+    var bad_s4 = s4;
+    bad_s4[3][6] = bad_s4[3][6].add(Fp.one);
+    var bad_stmt_items = valid_items;
+    bad_stmt_items[3].statements = &bad_s4;
+    try testing.expectError(
+        Error.InvalidProof,
+        verifier.check_batch(.post_nu6_3, &bad_stmt_items, rng),
+    );
+
+    // Verifier recovers cleanly after batch failures.
+    try verifier.check_batch(.post_nu6_3, &valid_items, rng);
+}
+
+test {
+    _ = fast_gates;
 }

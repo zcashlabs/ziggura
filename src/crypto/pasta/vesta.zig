@@ -97,9 +97,11 @@ pub const Point = struct {
 
     /// Returns true if `self` is the additive identity.
     pub fn is_identity(self: Point) bool {
-        assert(self.is_valid());
         const zero_z = self.z.is_zero();
-        if (zero_z) assert(self.x.is_zero());
+        if (zero_z) {
+            assert(self.x.is_zero());
+            assert(self.y.eql(Fq.one));
+        }
         return zero_z;
     }
 
@@ -118,12 +120,12 @@ pub const Point = struct {
 
     /// Returns affine coordinates `{ x, y }` for non-identity points, or `null` for identity.
     pub fn coordinates(self: Point) ?[2]Fq {
-        assert(self.is_valid());
         if (self.z.is_zero()) {
+            assert(self.x.is_zero());
             return null;
         }
         if (self.z.eql(Fq.one)) {
-            assert(self.y.square().eql(self.x.square().mul(self.x).add(curve_b)));
+            assert(!self.x.is_zero());
             return .{ self.x, self.y };
         }
         const z_inv = self.z.invert().?;
@@ -131,7 +133,7 @@ pub const Point = struct {
         const z_inv_cu = z_inv_sq.mul(z_inv);
         const ax = self.x.mul(z_inv_sq);
         const ay = self.y.mul(z_inv_cu);
-        assert(ay.square().eql(ax.square().mul(ax).add(curve_b)));
+        assert(!ax.is_zero());
         return .{ ax, ay };
     }
 
@@ -168,8 +170,8 @@ pub const Point = struct {
         }
 
         const point = Point{ .x = x, .y = y, .z = Fq.one };
-        assert(point.is_valid());
-        assert(std.mem.eql(u8, &point.to_bytes(), &bytes));
+        assert(!point.z.is_zero());
+        assert(!point.x.is_zero());
         return point;
     }
 

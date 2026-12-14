@@ -36,7 +36,14 @@ const std = @import("std");
 const assert = std.debug.assert;
 const pallas = @import("pallas.zig");
 const vesta = @import("vesta.zig");
+const field_arith = @import("field_arith.zig");
+const vesta_msm = @import("vesta_msm.zig");
 const halo_keys = @import("../halo2/keys.zig");
+
+pub const MsmScratch = vesta_msm.MsmScratch;
+pub const decode_affine_batch8 = vesta_msm.decode_affine_batch8;
+pub const decode_affine_batch4 = vesta_msm.decode_affine_batch4;
+pub const decode_affine_one = vesta_msm.decode_affine_one;
 
 pub const Fp = pallas.Fp;
 pub const Fq = pallas.Fq;
@@ -119,74 +126,26 @@ inline fn fq_is_one(a: Fq) bool {
     return fq_eql(a, Fq.one);
 }
 
+const fq_ops = field_arith.Ops(Fq.modulus_limbs, fq_mont_inv);
+const fp_ops = field_arith.Ops(Fp.modulus_limbs, fp_mont_inv);
+
 /// Fast exact `Fp.to_limbs()` exploiting `p_2 == 0` and `p_3 == 2^62` (8 64x64 multiplies).
 pub inline fn fp_to_limbs(s: Fp) [4]u64 {
     comptime {
         assert(Fp.modulus_limbs[2] == 0);
         assert(fp_m3 == (@as(u64, 1) << 62));
     }
-    var t = s.limbs;
-    inline for (0..4) |_| {
-        const k: u64 = t[0] *% fp_mont_inv;
-        const p0: u128 = @as(u128, t[0]) +% (@as(u128, k) *% @as(u128, fp_m0));
-        const p1: u128 = @as(u128, t[1]) +% (@as(u128, k) *% @as(u128, fp_m1)) +% (p0 >> 64);
-        const p2: u128 = @as(u128, t[2]) +% (p1 >> 64);
-        const p3: u128 = @as(u128, t[3]) +% (@as(u128, k) << 62) +% (p2 >> 64);
-        t = .{ @truncate(p1), @truncate(p2), @truncate(p3), @truncate(p3 >> 64) };
-    }
-    const lt_p = if (t[3] != fp_m3)
-        t[3] < fp_m3
-    else if (t[2] != 0)
-        false
-    else if (t[1] != fp_m1)
-        t[1] < fp_m1
-    else
-        t[0] < fp_m0;
-    if (lt_p) return t;
-    const d0 = @subWithOverflow(t[0], fp_m0);
-    const d1a = @subWithOverflow(t[1], fp_m1);
-    const d1 = @subWithOverflow(d1a[0], d0[1]);
-    const b1: u64 = @as(u64, d1a[1]) + @as(u64, d1[1]);
-    const d2 = @subWithOverflow(t[2], b1);
-    const d3 = t[3] -% fp_m3 -% d2[1];
-    return .{ d0[0], d1[0], d2[0], d3 };
+    return fp_ops.from_mont(s.limbs);
 }
 
 inline fn fq_lt_q(l: [4]u64) bool {
     comptime assert(Fq.modulus_limbs[2] == 0);
-    if (l[3] != fq_m3) return l[3] < fq_m3;
-    if (l[2] != 0) return false;
-    if (l[1] != fq_m1) return l[1] < fq_m1;
-    return l[0] < fq_m0;
-}
-
-inline fn fq_sub_q(l: [4]u64) [4]u64 {
-    comptime assert(Fq.modulus_limbs[2] == 0);
-    const d0 = @subWithOverflow(l[0], fq_m0);
-    const d1a = @subWithOverflow(l[1], fq_m1);
-    const d1 = @subWithOverflow(d1a[0], d0[1]);
-    const b1: u64 = @as(u64, d1a[1]) + @as(u64, d1[1]);
-    const d2 = @subWithOverflow(l[2], b1);
-    const d3 = l[3] -% fq_m3 -% d2[1];
-    return .{ d0[0], d1[0], d2[0], d3 };
-}
-
-inline fn fq_reduce_once(l: [4]u64) [4]u64 {
-    comptime assert(fq_m3 == (@as(u64, 1) << 62));
-    return if (fq_lt_q(l)) l else fq_sub_q(l);
+    return fq_ops.canonical(l);
 }
 
 pub inline fn fq_add(a: Fq, b: Fq) Fq {
     comptime assert(fq_m3 < (@as(u64, 1) << 63));
-    const s0 = @addWithOverflow(a.limbs[0], b.limbs[0]);
-    const s1a = @addWithOverflow(a.limbs[1], b.limbs[1]);
-    const s1 = @addWithOverflow(s1a[0], s0[1]);
-    const c1: u64 = @as(u64, s1a[1]) + @as(u64, s1[1]);
-    const s2a = @addWithOverflow(a.limbs[2], b.limbs[2]);
-    const s2 = @addWithOverflow(s2a[0], c1);
-    const c2: u64 = @as(u64, s2a[1]) + @as(u64, s2[1]);
-    const s3 = a.limbs[3] +% b.limbs[3] +% c2;
-    return .{ .limbs = fq_reduce_once(.{ s0[0], s1[0], s2[0], s3 }) };
+    return .{ .limbs = fq_ops.add(a.limbs, b.limbs) };
 }
 
 pub inline fn fq_double(a: Fq) Fq {
@@ -196,24 +155,7 @@ pub inline fn fq_double(a: Fq) Fq {
 
 pub inline fn fq_sub(a: Fq, b: Fq) Fq {
     comptime assert(Fq.modulus_limbs[2] == 0);
-    const d0 = @subWithOverflow(a.limbs[0], b.limbs[0]);
-    const d1a = @subWithOverflow(a.limbs[1], b.limbs[1]);
-    const d1 = @subWithOverflow(d1a[0], d0[1]);
-    const b1: u64 = @as(u64, d1a[1]) + @as(u64, d1[1]);
-    const d2a = @subWithOverflow(a.limbs[2], b.limbs[2]);
-    const d2 = @subWithOverflow(d2a[0], b1);
-    const b2: u64 = @as(u64, d2a[1]) + @as(u64, d2[1]);
-    const d3a = @subWithOverflow(a.limbs[3], b.limbs[3]);
-    const d3 = @subWithOverflow(d3a[0], b2);
-    const borrow = d3a[1] | d3[1];
-    if (borrow == 0) return .{ .limbs = .{ d0[0], d1[0], d2[0], d3[0] } };
-    const r0 = @addWithOverflow(d0[0], fq_m0);
-    const r1a = @addWithOverflow(d1[0], fq_m1);
-    const r1 = @addWithOverflow(r1a[0], r0[1]);
-    const c1: u64 = @as(u64, r1a[1]) + @as(u64, r1[1]);
-    const r2 = @addWithOverflow(d2[0], c1);
-    const r3 = d3[0] +% fq_m3 +% r2[1];
-    return .{ .limbs = .{ r0[0], r1[0], r2[0], r3 } };
+    return .{ .limbs = fq_ops.sub(a.limbs, b.limbs) };
 }
 
 pub inline fn fq_neg(a: Fq) Fq {
@@ -222,165 +164,53 @@ pub inline fn fq_neg(a: Fq) Fq {
     return fq_sub(.{ .limbs = Fq.modulus_limbs }, a);
 }
 
-inline fn fq_mont_reduce_step(t0: u64, t1: u64, t2: u64, t3: u64, t4: u64) [4]u64 {
+/// Pasta CIOS Montgomery multiplication (`16 + 8 = 24` 64x64 multiplies, BMI2/ADX on x86_64).
+pub inline fn fq_mul(a: Fq, b: Fq) Fq {
     comptime {
         assert(Fq.modulus_limbs[2] == 0);
         assert(fq_m3 == (@as(u64, 1) << 62));
     }
-    const k: u64 = t0 *% fq_mont_inv;
-    const p0: u128 = @as(u128, t0) +% (@as(u128, k) *% @as(u128, fq_m0));
-    const c0: u64 = @truncate(p0 >> 64);
-    const p1: u128 = @as(u128, t1) +% (@as(u128, k) *% @as(u128, fq_m1)) +% c0;
-    const o0: u64 = @truncate(p1);
-    const c1: u64 = @truncate(p1 >> 64);
-    // m[2] == 0: zero multiplication!
-    const p2: u128 = @as(u128, t2) +% c1;
-    const o1: u64 = @truncate(p2);
-    const c2: u64 = @truncate(p2 >> 64);
-    // m[3] == 2^62: shift instead of multiplication!
-    const p3: u128 = @as(u128, t3) +% (@as(u128, k) << 62) +% c2;
-    const o2: u64 = @truncate(p3);
-    const c3: u64 = @truncate(p3 >> 64);
-    return .{ o0, o1, o2, t4 +% c3 };
+    return .{ .limbs = fq_ops.mul(a.limbs, b.limbs) };
 }
 
-/// Unrolled Pasta CIOS Montgomery multiplication (`16 + 8 = 24` 64x64 multiplies).
-pub fn fq_mul(a: Fq, b: Fq) Fq {
+/// Dedicated Pasta Montgomery squaring (`10 + 8 = 18` 64x64 multiplies, BMI2/ADX on x86_64).
+pub inline fn fq_sq(a: Fq) Fq {
     comptime {
         assert(Fq.modulus_limbs[2] == 0);
         assert(fq_m3 == (@as(u64, 1) << 62));
     }
-    const al = a.limbs;
-    const bl = b.limbs;
-    var t = [4]u64{ 0, 0, 0, 0 };
-    inline for (0..4) |i| {
-        const ai: u128 = al[i];
-        const m0: u128 = @as(u128, t[0]) +% ai *% bl[0];
-        const m1: u128 = @as(u128, t[1]) +% ai *% bl[1] +% (m0 >> 64);
-        const m2: u128 = @as(u128, t[2]) +% ai *% bl[2] +% (m1 >> 64);
-        const m3: u128 = @as(u128, t[3]) +% ai *% bl[3] +% (m2 >> 64);
-        t = fq_mont_reduce_step(
-            @truncate(m0),
-            @truncate(m1),
-            @truncate(m2),
-            @truncate(m3),
-            @truncate(m3 >> 64),
-        );
-    }
-    return .{ .limbs = fq_reduce_once(t) };
+    return .{ .limbs = fq_ops.sq(a.limbs) };
 }
 
-/// Dedicated unrolled Pasta Montgomery squaring (`10 + 8 = 18` 64x64 multiplies).
-pub fn fq_sq(a: Fq) Fq {
-    comptime {
-        assert(Fq.modulus_limbs[2] == 0);
-        assert(fq_m3 == (@as(u64, 1) << 62));
-    }
-    const l = a.limbs;
-    // Off-diagonal products grouped by exact limb position i + j in {1, 2, 3, 4, 5, 6}.
-    const p01: u128 = @as(u128, l[0]) *% l[1];
-    const r1: u64 = @truncate(p01);
-    const p02: u128 = @as(u128, l[0]) *% l[2] +% (p01 >> 64);
-    const r2: u64 = @truncate(p02);
-    const p03: u128 = @as(u128, l[0]) *% l[3] +% (p02 >> 64);
-    const p12: u128 = @as(u128, @as(u64, @truncate(p03))) +% @as(u128, l[1]) *% l[2];
-    const r3: u64 = @truncate(p12);
-    const p13: u128 = (p03 >> 64) +% @as(u128, l[1]) *% l[3] +% (p12 >> 64);
-    const r4: u64 = @truncate(p13);
-    const p23: u128 = @as(u128, l[2]) *% l[3] +% (p13 >> 64);
-    const r5: u64 = @truncate(p23);
-    const r6: u64 = @truncate(p23 >> 64);
-
-    // Double off-diagonals and fold diagonal squares d0..d3 into 8 limbs s0..s7.
-    const d0: u128 = @as(u128, l[0]) *% l[0];
-    const d1: u128 = @as(u128, l[1]) *% l[1];
-    const d2: u128 = @as(u128, l[2]) *% l[2];
-    const d3: u128 = @as(u128, l[3]) *% l[3];
-
-    const s0: u64 = @truncate(d0);
-    const e1: u128 = (d0 >> 64) +% (@as(u128, r1) << 1);
-    const e2: u128 = (e1 >> 64) +% @as(u128, @as(u64, @truncate(d1))) +% (@as(u128, r2) << 1);
-    const e3: u128 = (e2 >> 64) +% (d1 >> 64) +% (@as(u128, r3) << 1);
-    const e4: u128 = (e3 >> 64) +% @as(u128, @as(u64, @truncate(d2))) +% (@as(u128, r4) << 1);
-    const e5: u128 = (e4 >> 64) +% (d2 >> 64) +% (@as(u128, r5) << 1);
-    const e6: u128 = (e5 >> 64) +% @as(u128, @as(u64, @truncate(d3))) +% (@as(u128, r6) << 1);
-    const s7: u64 = @truncate((e6 >> 64) +% (d3 >> 64));
-
-    return fq_reduce_8limbs(.{
-        s0,
-        @truncate(e1),
-        @truncate(e2),
-        @truncate(e3),
-        @truncate(e4),
-        @truncate(e5),
-        @truncate(e6),
-        s7,
-    });
-}
-
-inline fn fq_reduce_8limbs(s: [8]u64) Fq {
-    comptime {
-        assert(Fq.modulus_limbs[2] == 0);
-        assert(fq_m3 == (@as(u64, 1) << 62));
-    }
-    var t = s;
-    var carry_top: u64 = 0;
-    inline for (0..4) |i| {
-        const k: u64 = t[i] *% fq_mont_inv;
-        const p0: u128 = @as(u128, t[i]) +% @as(u128, k) *% fq_m0;
-        const p1: u128 = @as(u128, t[i + 1]) +% @as(u128, k) *% fq_m1 +% (p0 >> 64);
-        t[i + 1] = @truncate(p1);
-        const p2: u128 = @as(u128, t[i + 2]) +% (p1 >> 64);
-        t[i + 2] = @truncate(p2);
-        const p3: u128 = @as(u128, t[i + 3]) +% (@as(u128, k) << 62) +% (p2 >> 64);
-        t[i + 3] = @truncate(p3);
-        const c3: u64 = @truncate(p3 >> 64);
-        if (i + 4 < 8) {
-            const p4: u128 = @as(u128, t[i + 4]) +% c3 +% carry_top;
-            t[i + 4] = @truncate(p4);
-            carry_top = @truncate(p4 >> 64);
-        }
-    }
-    return .{ .limbs = fq_reduce_once(.{ t[4], t[5], t[6], t[7] }) };
-}
-
-/// Fast windowed Fermat inversion `a^(q - 2)` using 4-bit windows + dedicated `fq_sq`.
+/// Fast Kaliski binary-GCD Montgomery inversion for `Fq`.
 pub fn fq_invert(a: Fq) ?Fq {
     assert(fq_lt_q(a.limbs));
-    if ((a.limbs[0] | a.limbs[1] | a.limbs[2] | a.limbs[3]) == 0) return null;
-
-    // 4-bit fixed window table: tbl[k] = a^k for k in 0..15 (~255 sq + 64 mul vs 380 mul!).
-    var tbl: [16]Fq = undefined;
-    tbl[0] = Fq.one;
-    tbl[1] = a;
-    for (2..16) |k| tbl[k] = fq_mul(tbl[k - 1], a);
-
-    var acc = Fq.one;
-    var started = false;
-    var limb_rev: usize = 4;
-    while (limb_rev > 0) {
-        limb_rev -= 1;
-        const word = fq_minus_2[limb_rev];
-        var nib_rev: u6 = 16;
-        while (nib_rev > 0) {
-            nib_rev -= 1;
-            const nib: usize = @intCast((word >> (nib_rev * 4)) & 0xf);
-            if (started) {
-                acc = fq_sq(fq_sq(fq_sq(fq_sq(acc))));
-                if (nib != 0) acc = fq_mul(acc, tbl[nib]);
-            } else if (nib != 0) {
-                acc = tbl[nib];
-                started = true;
-            }
-        }
-    }
-    assert(fq_lt_q(acc.limbs));
-    return acc;
+    const inv = fq_ops.invert(a.limbs) orelse return null;
+    assert(fq_lt_q(inv));
+    return .{ .limbs = inv };
 }
 
 // ---------------------------------------------------------------------------
 // Fast Jacobian point ops using exact Pasta Fq primitives
 // ---------------------------------------------------------------------------
+
+pub fn jac_double_pub(p: Point) Point {
+    comptime assert(vesta.curve_b.eql(Fq.from_u64(5)));
+    assert(fq_lt_q(p.x.limbs));
+    return jac_double(p);
+}
+
+pub fn jac_madd_pub(p: Point, q: Affine) Point {
+    comptime assert(@sizeOf(Affine) == 64);
+    assert(fq_lt_q(q.x.limbs));
+    return jac_madd(p, q);
+}
+
+pub fn jac_add_pub(p: Point, q: Point) Point {
+    comptime assert(vesta.curve_b.eql(Fq.from_u64(5)));
+    assert(fq_lt_q(p.x.limbs));
+    return jac_add(p, q);
+}
 
 fn jac_double(p: Point) Point {
     comptime assert(vesta.curve_b.eql(Fq.from_u64(5)));
@@ -493,6 +323,32 @@ pub const Affine = struct {
     }
 };
 
+const fp_mod_ci: comptime_int = pallas.fp_modulus;
+const pm1_256_odd_offset: u256 = @intCast((@as(comptime_int, 1) << 255) % fp_mod_ci);
+const pm1_256_even_offset: u256 = @intCast(
+    (((@as(comptime_int, 1) << 256) - 1 + fp_mod_ci) >> 1) % fp_mod_ci,
+);
+
+/// Recodes any canonical scalar `s in Fp` into 256 bits `k` such that
+/// `sum_{j=0}^{255} (2 * bit(k, j) - 1) * 2^j == s (mod p)`.
+pub fn recode_pm1_256(s: Fp) [4]u64 {
+    const limbs = fp_to_limbs(s);
+    const u: u256 = (@as(u256, limbs[0])) |
+        (@as(u256, limbs[1]) << 64) |
+        (@as(u256, limbs[2]) << 128) |
+        (@as(u256, limbs[3]) << 192);
+    assert(u < pallas.fp_modulus);
+    var k: u256 = (u >> 1) + if ((u & 1) == 1) pm1_256_odd_offset else pm1_256_even_offset;
+    if (k >= pallas.fp_modulus) k -= pallas.fp_modulus;
+    assert(k < pallas.fp_modulus);
+    return .{
+        @truncate(k),
+        @truncate(k >> 64),
+        @truncate(k >> 128),
+        @truncate(k >> 192),
+    };
+}
+
 /// Recodes any canonical scalar `s in Fp` into 255 bits `k` such that
 /// `sum_{j=0}^{254} (2 * bit(k, j) - 1) * 2^j == s (mod p)`.
 pub fn recode_pm1(s: Fp) [4]u64 {
@@ -522,8 +378,26 @@ inline fn affine_apply_chord(p: Affine, q_x: Fq, numer: Fq, inv_d: Fq) Affine {
 }
 
 /// Complete batch-affine addition: sets `acc[i] = acc[i] + rhs[i]` for `i in 0..acc.len`
-/// using one Montgomery batch inversion (`<= batch_max`). Handles identity, doubling, and inverse.
-pub fn batch_add_affine(
+/// using Montgomery batch inversion (chunked at `<= 512` to bound Debug stack frames).
+pub noinline fn batch_add_affine(
+    comptime batch_max: usize,
+    acc: []Affine,
+    rhs: []const Affine,
+) void {
+    const n = acc.len;
+    assert(n == rhs.len and n <= batch_max);
+    if (n == 0) return;
+    const chunk_max: usize = @min(batch_max, 512);
+    var off: usize = 0;
+    while (off < n) {
+        const take = @min(n - off, chunk_max);
+        batch_add_affine_chunk(chunk_max, acc[off..][0..take], rhs[off..][0..take]);
+        off += take;
+    }
+    assert(off == n);
+}
+
+noinline fn batch_add_affine_chunk(
     comptime batch_max: usize,
     acc: []Affine,
     rhs: []const Affine,
@@ -533,6 +407,7 @@ pub fn batch_add_affine(
     if (n == 0) return;
 
     var actions: [batch_max]BatchAddAction = undefined;
+    var diffs: [batch_max]Fq = undefined;
     var prods: [batch_max]Fq = undefined;
     var cur_prod = Fq.one;
     var has_chord = false;
@@ -547,14 +422,18 @@ pub fn batch_add_affine(
         } else if (fq_eql(p.x, q.x)) {
             if (fq_eql(p.y, q.y) and !fq_is_zero(p.y)) {
                 actions[i] = .double;
-                cur_prod = fq_mul(cur_prod, fq_double(p.y));
+                const d = fq_double(p.y);
+                diffs[i] = d;
+                cur_prod = fq_mul(cur_prod, d);
                 has_chord = true;
             } else {
                 actions[i] = .set_identity;
             }
         } else {
             actions[i] = .add;
-            cur_prod = fq_mul(cur_prod, fq_sub(q.x, p.x));
+            const d = fq_sub(q.x, p.x);
+            diffs[i] = d;
+            cur_prod = fq_mul(cur_prod, d);
             has_chord = true;
         }
         prods[i] = cur_prod;
@@ -573,14 +452,14 @@ pub fn batch_add_affine(
                 const q = rhs[rev];
                 const prev = if (rev == 0) Fq.one else prods[rev - 1];
                 const inv_d = fq_mul(inv_prod, prev);
-                inv_prod = fq_mul(inv_prod, fq_sub(q.x, p.x));
+                inv_prod = fq_mul(inv_prod, diffs[rev]);
                 acc[rev] = affine_apply_chord(p, q.x, fq_sub(q.y, p.y), inv_d);
             },
             .double => {
                 const p = acc[rev];
                 const prev = if (rev == 0) Fq.one else prods[rev - 1];
                 const inv_d = fq_mul(inv_prod, prev);
-                inv_prod = fq_mul(inv_prod, fq_double(p.y));
+                inv_prod = fq_mul(inv_prod, diffs[rev]);
                 const x2 = fq_sq(p.x);
                 acc[rev] = affine_apply_chord(p, p.x, fq_add(fq_double(x2), x2), inv_d);
             },
@@ -675,6 +554,20 @@ fn horner_fold_planes(planes: []const Affine) Point {
     while (j > 0) {
         j -= 1;
         if (!acc.z.is_zero()) acc = jac_double(acc);
+        if (!planes[j].is_identity()) acc = jac_madd(acc, planes[j]);
+    }
+    assert(acc.z.is_zero() or !acc.x.is_zero());
+    return acc;
+}
+
+/// Folds `planes[0..count]` via radix-4 Horner `sum_{j=0}^{count-1} 4^j * planes[j]`.
+fn horner_fold_planes_pow4(planes: []const Affine) Point {
+    assert(planes.len >= 1 and planes.len <= 128);
+    var acc = Point.identity;
+    var j: usize = planes.len;
+    while (j > 0) {
+        j -= 1;
+        if (!acc.z.is_zero()) acc = jac_double(jac_double(acc));
         if (!planes[j].is_identity()) acc = jac_madd(acc, planes[j]);
     }
     assert(acc.z.is_zero() or !acc.x.is_zero());
@@ -983,6 +876,11 @@ fn BucketAccumulator(comptime bucket_count: usize) type {
     };
 }
 
+pub fn reduce_affine_buckets(comptime bucket_count: usize, buckets: []const Affine) Point {
+    assert(buckets.len == bucket_count);
+    return reduce_affine_buckets_fast(bucket_count, buckets[0..bucket_count]);
+}
+
 /// Fast Jacobian reduction over affine buckets (`11M` mixed-add + `16M` running sum -> ZERO
 /// `Fq.invert()` calls!). Faster than small-batch affine reduction for `B <= 4096`.
 fn reduce_affine_buckets_fast(
@@ -1004,38 +902,53 @@ fn reduce_affine_buckets_fast(
 }
 
 // ---------------------------------------------------------------------------
-// InstanceTable: 2D vertical+horizontal ±1 Comb (256 KiB) for keys.instances[0..10]
+// InstanceTable: 2-bit-pair 6-base ±1 Comb (8 x 2048 = 1 MiB) for Action slots
 // ---------------------------------------------------------------------------
 
-/// 2D vertical+horizontal `±1` Comb (8 x 512 affine points = 256 KiB) for `keys.instances[0..10]`.
+/// 2D radix-4 `±1` Comb (8 x 2,048 affine points = 1 MiB) for the 6 per-Action varying
+/// instance bases (`keys.instances[1..7]`), plus affine copies of the 4 bundle-constant
+/// bases (`instances[0, 7, 8, 9]`). Processes 2 bits per scalar per lookup (112 adds/action).
 pub const InstanceTable = struct {
-    pub const stride_bits: u32 = 32;
+    pub const varying_count: u32 = 6;
+    pub const pair_bases_count: u32 = varying_count * 2;
+    pub const stride_bits: u32 = 16;
     pub const stride_count: u32 = 8;
-    pub const entries_per_stride: usize = @as(usize, 1) << (instance_count - 1);
+    pub const entries_per_stride: usize = @as(usize, 1) << (pair_bases_count - 1);
     pub const table_bytes: usize = @sizeOf([stride_count][entries_per_stride]Affine);
 
     const index_mask: u32 = @intCast(entries_per_stride - 1);
     const sign_bit: u32 = @intCast(entries_per_stride);
-    const half_lanes: usize = 4;
-    const batch_len: usize = half_lanes * stride_bits;
+    const action_chunk: usize = 16;
+    const stream_lanes: usize = 2;
+    const stream_batch: usize = stream_lanes * action_chunk * stride_bits;
 
     comptime {
-        assert(entries_per_stride == 512);
-        assert(stride_count * stride_bits == 256);
-        assert(table_bytes == 256 * 1024);
-        assert(batch_len == 128);
+        assert(entries_per_stride == 2048);
+        assert(stride_count * stride_bits * 2 == 256);
+        assert(table_bytes == 1024 * 1024);
+        assert(stream_batch == 512);
     }
 
     tables: [stride_count][entries_per_stride]Affine,
+    fixed_bases: [4]Affine, // slots 0, 7, 8, 9
     initialized: bool,
 
     pub fn init_from_points(self: *InstanceTable, instances: *const [instance_count]Point) void {
-        var cur: [instance_count]Affine = undefined;
-        batch_to_affine(instance_count, instances, &cur);
+        var all: [instance_count]Affine = undefined;
+        batch_to_affine(instance_count, instances, &all);
+        self.fixed_bases = .{ all[0], all[7], all[8], all[9] };
+        var cur: [varying_count]Affine = all[1 .. 1 + varying_count].*;
         for (0..stride_count) |s| {
-            build_pm1_group_table(instance_count, &cur, &self.tables[s]);
+            var dbl = cur;
+            batch_double_affine(varying_count, &dbl);
+            var pair_bases: [pair_bases_count]Affine = undefined;
+            inline for (0..varying_count) |r| {
+                pair_bases[2 * r] = cur[r];
+                pair_bases[2 * r + 1] = dbl[r];
+            }
+            build_pm1_group_table(pair_bases_count, &pair_bases, &self.tables[s]);
             if (s + 1 < stride_count) {
-                for (0..stride_bits) |_| batch_double_affine(instance_count, &cur);
+                for (0..stride_bits * 2) |_| batch_double_affine(varying_count, &cur);
             }
         }
         self.initialized = true;
@@ -1045,23 +958,53 @@ pub const InstanceTable = struct {
 
     fn fill_stride(
         self: *const InstanceTable,
-        masks: *const [scalar_bits]u16,
+        codewords: *const [varying_count][4]u64,
         stride: usize,
         dst: *[stride_bits]Affine,
     ) void {
         assert(stride < stride_count);
         const tbl = &self.tables[stride];
-        const base = stride * stride_bits;
-        const len: usize = @min(@as(usize, stride_bits), scalar_bits - base);
-        for (0..len) |j| {
-            const m: u32 = masks[base + j];
+        const w_idx = stride >> 1;
+        const shift_base: u6 = @intCast((stride & 1) * 32);
+        var words: [varying_count]u64 = undefined;
+        inline for (0..varying_count) |r| words[r] = codewords[r][w_idx] >> shift_base;
+        for (0..stride_bits) |j| {
+            const bit_shift: u6 = @intCast(2 * j);
+            var m: u32 = 0;
+            inline for (0..varying_count) |r| {
+                m |= @as(u32, @truncate((words[r] >> bit_shift) & 3)) << @intCast(2 * r);
+            }
             dst[j] = if ((m & sign_bit) != 0)
                 tbl[m & index_mask]
             else
                 tbl[(~m) & index_mask].neg();
         }
-        if (len < stride_bits) dst[len] = Affine.identity;
-        assert(len >= 31);
+        assert(w_idx < 4);
+    }
+
+    fn add_fixed_slot(acc: Point, base: Affine, scalar: Fp) Point {
+        if (scalar.is_zero() or base.is_identity()) return acc;
+        if (scalar.eql(Fp.one)) return jac_madd(acc, base);
+        assert(!base.is_identity());
+        assert(!scalar.is_zero());
+        return jac_add(acc, mul_fast(base.to_point(), scalar));
+    }
+
+    pub fn eval_common(
+        self: *const InstanceTable,
+        blind: Point,
+        anchor: Fp,
+        s7: Fp,
+        s8: Fp,
+        s9: Fp,
+    ) Point {
+        assert(self.initialized);
+        var acc = add_fixed_slot(blind, self.fixed_bases[0], anchor);
+        acc = add_fixed_slot(acc, self.fixed_bases[1], s7);
+        acc = add_fixed_slot(acc, self.fixed_bases[2], s8);
+        acc = add_fixed_slot(acc, self.fixed_bases[3], s9);
+        assert(self.initialized);
+        return acc;
     }
 
     pub fn msm(self: *const InstanceTable, scalars: []const Fp) Error!Point {
@@ -1069,38 +1012,87 @@ pub const InstanceTable = struct {
         if (scalars.len > instance_count) return error.TooManyTerms;
         if (scalars.len == 0) return Point.identity;
 
-        var codewords: [instance_count][4]u64 = undefined;
-        for (0..scalars.len) |j| codewords[j] = recode_pm1(scalars[j]);
-        for (scalars.len..instance_count) |j| codewords[j] = recode_pm1(Fp.zero);
-
-        var masks: [scalar_bits]u16 = undefined;
-        extract_group_masks(instance_count, &codewords, &masks);
-
-        // Fold 8 strides of 32 bits via 4 parallel lanes (3 batch inversions + 32 Horner steps).
-        var planes: [batch_len]Affine = undefined;
-        var rhs: [batch_len]Affine = undefined;
-        for (0..half_lanes) |lane| {
-            self.fill_stride(&masks, lane, planes[lane * stride_bits ..][0..stride_bits]);
-            self.fill_stride(
-                &masks,
-                half_lanes + lane,
-                rhs[lane * stride_bits ..][0..stride_bits],
-            );
+        var codewords: [varying_count][4]u64 = undefined;
+        for (0..varying_count) |j| {
+            const s = if (1 + j < scalars.len) scalars[1 + j] else Fp.zero;
+            codewords[j] = recode_pm1_256(s);
         }
-        batch_add_affine(batch_len, &planes, &rhs);
+
+        var planes: [4 * stride_bits]Affine = undefined;
+        var rhs: [4 * stride_bits]Affine = undefined;
+        for (0..4) |lane| {
+            self.fill_stride(&codewords, lane, planes[lane * stride_bits ..][0..stride_bits]);
+        }
+        for (0..4) |lane| {
+            self.fill_stride(&codewords, 4 + lane, rhs[lane * stride_bits ..][0..stride_bits]);
+        }
+        batch_add_affine(4 * stride_bits, &planes, &rhs);
         batch_add_affine(
             2 * stride_bits,
             planes[0 .. 2 * stride_bits],
-            planes[2 * stride_bits .. batch_len],
+            planes[2 * stride_bits ..],
         );
         batch_add_affine(
             stride_bits,
             planes[0..stride_bits],
             planes[stride_bits .. 2 * stride_bits],
         );
-        const res = horner_fold_planes(planes[0..stride_bits]);
+        var acc = horner_fold_planes_pow4(planes[0..stride_bits]);
+        acc = add_fixed_slot(acc, self.fixed_bases[0], scalars[0]);
+        if (scalars.len > 7) acc = add_fixed_slot(acc, self.fixed_bases[1], scalars[7]);
+        if (scalars.len > 8) acc = add_fixed_slot(acc, self.fixed_bases[2], scalars[8]);
+        if (scalars.len > 9) acc = add_fixed_slot(acc, self.fixed_bases[3], scalars[9]);
         assert(self.initialized);
-        return res;
+        return acc;
+    }
+
+    /// Evaluates `common_base + sum_{j=1..6} statements[a][j] * instances[j]` for a chunk
+    /// of up to 16 Actions simultaneously using shared batch-affine inversions.
+    pub noinline fn msm_batch_shared(
+        self: *const InstanceTable,
+        common_base: Point,
+        statements: []const [instance_count]Fp,
+        out: []Affine,
+    ) void {
+        const count = statements.len;
+        assert(self.initialized);
+        assert(count >= 1 and count <= action_chunk and out.len == count);
+
+        var codewords: [action_chunk][varying_count][4]u64 = undefined;
+        for (0..count) |a| {
+            for (0..varying_count) |j| codewords[a][j] = recode_pm1_256(statements[a][1 + j]);
+        }
+
+        const half_ops = count * stride_bits;
+        const full_ops = stream_lanes * half_ops;
+        var planes: [stream_batch]Affine = undefined;
+        var rhs: [stream_batch]Affine = undefined;
+        for (0..count) |a| {
+            const p0 = a * stride_bits;
+            self.fill_stride(&codewords[a], 0, planes[p0..][0..stride_bits]);
+            self.fill_stride(&codewords[a], 1, planes[half_ops + p0 ..][0..stride_bits]);
+        }
+        var s: usize = 2;
+        while (s < stride_count) : (s += 2) {
+            for (0..count) |a| {
+                const p0 = a * stride_bits;
+                self.fill_stride(&codewords[a], s, rhs[p0..][0..stride_bits]);
+                self.fill_stride(&codewords[a], s + 1, rhs[half_ops + p0 ..][0..stride_bits]);
+            }
+            batch_add_affine(stream_batch, planes[0..full_ops], rhs[0..full_ops]);
+        }
+        batch_add_affine(
+            action_chunk * stride_bits,
+            planes[0..half_ops],
+            planes[half_ops..full_ops],
+        );
+
+        var jac_out: [action_chunk]Point = undefined;
+        for (0..count) |a| {
+            const varying = horner_fold_planes_pow4(planes[a * stride_bits ..][0..stride_bits]);
+            jac_out[a] = jac_add(varying, common_base);
+        }
+        batch_to_affine(action_chunk, jac_out[0..count], out[0..count]);
     }
 };
 
@@ -1313,6 +1305,21 @@ pub const SrsTable = struct {
         assert(self.initialized);
         return res;
     }
+
+    pub fn msm_halo_affine(
+        self: *const SrsTable,
+        scratch: *MsmScratch,
+        coeff_scalars: *const [coeff_count]Fp,
+        dynamic_points: []const Affine,
+        dynamic_scalars: []const Fp,
+    ) Error!Point {
+        assert(self.initialized);
+        const fixed_part = self.msm_coefficients(coeff_scalars);
+        const dynamic_part = try vesta_msm.msm_affine(scratch, dynamic_points, dynamic_scalars);
+        const res = jac_add(fixed_part, dynamic_part);
+        assert(self.initialized);
+        return res;
+    }
 };
 
 fn signed_window_digit(comptime window_bits: u32, limbs: [4]u64, window_index: u32) i32 {
@@ -1345,5 +1352,6 @@ fn signed_window_digit(comptime window_bits: u32, limbs: [4]u64, window_index: u
 const testing = std.testing;
 
 test {
+    _ = @import("vesta_glv.zig");
     testing.refAllDecls(@import("vesta_fixed_test.zig"));
 }
