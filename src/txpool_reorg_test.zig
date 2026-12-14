@@ -1041,3 +1041,144 @@ test "one queue step per turn, disconnected parent precedes a still pending chil
     try testing.expectEqual(0, h.svc.drain_announcements().len);
     try testing.expectEqual(0, h.svc.replay_failures);
 }
+
+// Independently serialized Modern Regtest payments. The signer is not part of the node.
+// See tools/pq_test.py for fixture provenance, sighashes and stock interoperability checks.
+const PqPayment = struct {
+    raw: []const u8,
+    ids: txpool.Ids,
+
+    fn chain() ![3]PqPayment {
+        const bytes = @embedFile("testdata/bonsai-v7.bin");
+        const names = [_][]const u8{
+            "fa56d3e1dd53817c8cc5252c74b252fc22fb341984fe65e347fba0388c123f13",
+            "50c84149ce9116e70bc1c3da2e476046eb49c8c5434972d93d036d234ea0008e",
+            "ab6c15e922e73e7e14a9e9a8d3129bb40b1bae698f75d7d7fa1132b482fafc69",
+        };
+        var result: [3]PqPayment = undefined;
+        var reader = try c.Reader.init(bytes);
+        for (&result, names) |*item, name| {
+            const size = try reader.int(u16);
+            const raw = try reader.take(size);
+            const parsed = try bridge.V7Tx.decode(raw);
+            item.* = .{ .raw = raw, .ids = parsed.ids() };
+            try testing.expectEqual(try c.parse_hash(name), item.ids.txid);
+        }
+        try testing.expectEqual(0, reader.left());
+        assert(result[1].raw.len > bonsai.signature_bytes);
+        assert(result[2].raw.len > result[1].raw.len);
+        return result;
+    }
+
+    fn submit(self: PqPayment, h: *Harness) !void {
+        const before = h.svc.pending.pool.count;
+        const receipt = try h.svc.submit(self.raw, now_sec);
+        try testing.expectEqual(self.ids, receipt.ids);
+        try testing.expectEqual(before + 1, h.svc.pending.pool.count);
+        assert(h.svc.pending.pool.contains_txid(self.ids.txid));
+        assert(h.svc.pending.stamp.same(h.host.index.stamp));
+    }
+
+    fn bad_signature(self: PqPayment, h: *Harness, offset: u32, expected: anyerror) !void {
+        assert(self.raw.len <= 8192);
+        assert(offset < self.raw.len);
+        var raw: [8192]u8 = undefined;
+        const copy = raw[0..self.raw.len];
+        @memcpy(copy, self.raw);
+        copy[offset] ^= 1;
+        const altered = (try bridge.V7Tx.decode(copy)).ids();
+        try testing.expectEqual(self.ids.txid, altered.txid);
+        try testing.expect(!std.mem.eql(u8, &self.ids.auth, &altered.auth));
+        const count = h.svc.pending.pool.count;
+        const stamp = h.host.index.stamp;
+        try testing.expectError(expected, h.svc.submit(copy, now_sec));
+        try testing.expectEqual(count, h.svc.pending.pool.count);
+        try testing.expect(!h.svc.pending.pool.contains_txid(self.ids.txid));
+        try testing.expect(stamp.same(h.host.index.stamp));
+    }
+};
+
+fn fund_pq_payment(h: *Harness, fund: PqPayment) !void {
+    const source = try c.parse_hash(
+        "535072a874a96d20dd71b46c049250b9b9ea48087faae1549485d58c3a806e1e",
+    );
+    try h.open(19, true);
+    var random = @import("seed.zig").Random{ .state = 19 };
+    const params = regtest.Params{ .tag = random.next(), .nonce = random.next() };
+    const first = try regtest.modern_candidate(&h.host.head, params, &h.aux_asm, &h.fork_raw);
+    try h.svc.accept(first, now_sec);
+    try testing.expectEqual(source, h.svc.lookup.block_entry(1, 0).?.txid);
+    _ = try h.svc.generate(98, now_sec);
+    try testing.expectError(error.ImmatureCoinbase, h.svc.submit(fund.raw, now_sec));
+    _ = try h.svc.generate(1, now_sec);
+    try fund.submit(h);
+    _ = try h.svc.generate(1, now_sec);
+    const index = &h.host.index;
+    const legacy = try index.lookup(idx.outpoint(fund.ids.txid, 0), false);
+    const pq = try index.lookup(v7_ledger.pq_outpoint(fund.ids.txid, 1), false);
+    try testing.expectEqual(1_000_000, legacy.amount);
+    try testing.expectEqual(207_233_333, pq.amount);
+    try testing.expect(!try index.contains(v7_ledger.pq_outpoint(fund.ids.txid, 0)));
+    try testing.expect(!try index.contains(idx.outpoint(fund.ids.txid, 1)));
+    assert(h.host.catalog.height == 101);
+    assert(h.svc.pending.pool.count == 0);
+}
+
+test "Bonsai payment: one post-quantum input followed by a mixed legacy and PQ child" {
+    const h = try testing.allocator.create(Harness);
+    defer testing.allocator.destroy(h);
+    const chain = try PqPayment.chain();
+    try fund_pq_payment(h, chain[0]);
+    try chain[1].bad_signature(h, 512, error.PqNullFail);
+    try chain[1].submit(h);
+    try chain[2].bad_signature(h, 512, error.PqNullFail);
+    // Offset 208 lies in the DER signature, before the hash type and compressed SEC1 key.
+    try chain[2].bad_signature(h, 208, error.EvalFalse);
+    try chain[2].submit(h);
+    const last = h.svc.raw_transaction(chain[2].ids.txid).?;
+    try testing.expectEqual(1, last.parent_count);
+    _ = try h.svc.generate(1, now_sec);
+    try testing.expectEqual(0, h.svc.pending.pool.count);
+    const final = try h.host.index.lookup(idx.outpoint(chain[2].ids.txid, 0), false);
+    try testing.expectEqual(206_233_333, final.amount);
+    try testing.expectEqual(102, final.height);
+    try testing.expectEqual(0, (try @import("state_invariants.zig").check(&h.host)).pq_coins);
+}
+
+test "Bonsai payment: replay three disconnected spends in order and reopen the new branch" {
+    const h = try testing.allocator.create(Harness);
+    defer testing.allocator.destroy(h);
+    const chain = try PqPayment.chain();
+    try fund_pq_payment(h, chain[0]);
+    for (chain[1..]) |item| try item.submit(h);
+    _ = try h.svc.generate(1, now_sec);
+    const lease = try h.host.open_fork(100, now_sec);
+    for (0..3) |_| try h.mine_on_fork(lease, &.{});
+    try testing.expectEqual(2, try h.svc.select_fork(lease));
+    try h.svc.refresh();
+    for (chain, 0..) |item, i| {
+        try h.svc.requeue_pending(now_sec);
+        try testing.expectEqual(i + 1, h.svc.pending.pool.count);
+        const entry = h.svc.raw_transaction(item.ids.txid).?;
+        try testing.expectEqualSlices(u8, item.raw, entry.raw);
+        try testing.expectEqual(@intFromBool(i != 0), entry.parent_count);
+    }
+    const queue = &h.svc_mem.replay;
+    try testing.expectEqual(3, queue.report.admitted);
+    try testing.expect(!queue.active());
+    _ = try h.svc.generate(1, now_sec);
+    try testing.expectEqual(0, h.svc.pending.pool.count);
+    try testing.expectEqual(104, h.host.catalog.height);
+    const digest = @import("state_digest.zig");
+    var slots: [node.small.index.cells]u32 = undefined;
+    const expected = try digest.compute(&h.host, &slots);
+    h.disk.crash_drop_unflushed();
+    try h.host.open_profile(&h.host_mem, &h.disk, .regtest, @splat(2), now_sec, true);
+    try testing.expectEqual(expected, try digest.compute(&h.host, &slots));
+    try testing.expectEqual(0, (try @import("state_invariants.zig").check(&h.host)).pq_coins);
+    try h.svc.init(&h.host, &h.svc_mem, 311);
+    for (chain, 1..) |item, i| {
+        try testing.expectEqual(item.ids.txid, h.svc.lookup.block_entry(104, @intCast(i)).?.txid);
+        try testing.expectError(error.AlreadyConfirmed, h.svc.submit(item.raw, now_sec));
+    }
+}

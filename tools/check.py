@@ -282,6 +282,9 @@ def main(argv=None):
                 run_checked(cmd)
             run_checked([sys.executable, "-B", ROOT / "tools/stock_work_test.py",
                          "--bin", rel_bin, "--zakurad", args.stock])
+            for flags in ((), ("--quic",)):
+                run_checked([sys.executable, "-B", ROOT / "tools/pq_test.py",
+                             "--bin", rel_bin, "--zakurad", args.stock, *flags])
             if args.payments is not None:
                 run_checked([sys.executable, "-B", ROOT / "tools/stock_bridge_test.py",
                              "--bin", rel_bin, "--zakurad", args.stock,
