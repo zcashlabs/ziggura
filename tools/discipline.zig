@@ -3,6 +3,7 @@
 //! such as termination, allocator lifetimes, or the absence of indirect calls.
 const std = @import("std");
 const Ast = std.zig.Ast;
+pub const architecture = @import("architecture.zig");
 const assert = std.debug.assert;
 const I = Ast.TokenIndex;
 const eql = std.mem.eql;
@@ -172,6 +173,7 @@ fn check(path: []const u8, data: [:0]const u8, expected: ?Issue) !void {
 }
 
 test "reject external dependencies and runtime safety overrides" {
+    _ = architecture;
     const source = "ledger.zig";
     try check(source, "const p = @import(\"vendor\");", .external_dependency);
     try check(source, "const p = @import(\"../across.zig\");", .external_dependency);

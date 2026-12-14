@@ -27,22 +27,22 @@ const assert = std.debug.assert;
 const Secp256k1 = std.crypto.ecc.Secp256k1;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
-const c = @import("../common/root.zig").codec;
-const tx = @import("../chain/root.zig").transaction;
-const rules = @import("../chain/root.zig").rules;
-const block = @import("../consensus/root.zig").block;
-const script = @import("../consensus/root.zig").script;
-const secp = @import("../crypto/root.zig").secp256k1;
-const idx = @import("../state/root.zig").index;
-const funding = @import("../consensus/root.zig").funding;
-const txpool = @import("../mempool/root.zig").pool;
-const bonsai = @import("../crypto/root.zig").bonsai;
-const v7 = @import("../chain/root.zig").v7;
-const bridge = @import("../state/root.zig").v7_bridge;
-const v7_ledger = @import("../state/root.zig").v7_ledger;
+const c = @import("../../common/root.zig").codec;
+const tx = @import("../../chain/root.zig").transaction;
+const rules = @import("../../chain/root.zig").rules;
+const block = @import("../../consensus/root.zig").block;
+const script = @import("../../consensus/root.zig").script;
+const secp = @import("../../crypto/root.zig").secp256k1;
+const idx = @import("../../state/root.zig").index;
+const funding = @import("../../consensus/root.zig").funding;
+const txpool = @import("../../mempool/root.zig").pool;
+const bonsai = @import("../../crypto/root.zig").bonsai;
+const v7 = @import("../../chain/root.zig").v7;
+const bridge = @import("../../state/root.zig").v7_bridge;
+const v7_ledger = @import("../../state/root.zig").v7_ledger;
 
 const Op = script.Op;
-const kat_blob = @embedFile("../testdata/pq/bonsai-kat.bin");
+const kat_blob = @embedFile("../../testdata/pq/bonsai-kat.bin");
 
 comptime {
     assert(v7.tx_version == 7);
@@ -204,7 +204,7 @@ pub fn secp_pubkey(sk_u64: u64) [33]u8 {
     assert(sk_u64 != 0);
     var sk: [32]u8 = @splat(0);
     std.mem.writeInt(u64, sk[24..32], sk_u64, .big);
-    const pt = @import("secp_fixture.zig").point(sk, .big);
+    const pt = @import("secp.zig").point(sk, .big);
     const out = pt.toCompressedSec1();
     assert(out[0] == 2 or out[0] == 3);
     return out;
@@ -274,7 +274,7 @@ pub fn secp_sign_der(sk_u64: u64, digest_hash: c.Hash, out: *[73]u8) []const u8 
     var z_be: [32]u8 = undefined;
     std.mem.writeInt(u256, &z_be, z_int, .big);
     const z = Secp256k1.scalar.Scalar.fromBytes(z_be, .big) catch unreachable;
-    const r_pt = @import("secp_fixture.zig").point(k.toBytes(.big), .big);
+    const r_pt = @import("secp.zig").point(k.toBytes(.big), .big);
     const r_int = std.mem.readInt(u256, &r_pt.affineCoordinates().x.toBytes(.big), .big) %
         Secp256k1.scalar.field_order;
     var r_be: [32]u8 = undefined;

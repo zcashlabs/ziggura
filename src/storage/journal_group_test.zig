@@ -13,7 +13,7 @@ const testing = std.testing;
 const c = @import("../common/root.zig").codec;
 const block_mod = @import("../consensus/root.zig").block;
 const tx_mod = @import("../chain/root.zig").transaction;
-const reference = @import("../audit/root.zig").reference;
+const reference = @import("../testing/root.zig").reference;
 const j = @import("journal.zig");
 
 const FaultStore = j.FaultStore;

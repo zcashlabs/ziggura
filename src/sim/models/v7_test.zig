@@ -18,7 +18,7 @@ const v7 = @import("../../chain/root.zig").v7;
 const bridge = @import("../../state/root.zig").v7_bridge;
 const v7_ledger = @import("../../state/root.zig").v7_ledger;
 const adm = @import("../../mempool/root.zig").v7_admission;
-const fix = @import("../../testing/root.zig").v7_admission_fixture;
+const fix = @import("../fixtures/v7.zig");
 const model = @import("v7.zig");
 
 const vec5_bytes = @embedFile("../../testdata/v7/v7-vec-5.bin");

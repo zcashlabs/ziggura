@@ -23,7 +23,7 @@ const c = @import("../common/root.zig").codec;
 const block = @import("../consensus/root.zig").block;
 const tx = @import("../chain/root.zig").transaction;
 const digest = @import("../chain/root.zig").digest;
-const reference = @import("../audit/root.zig").reference;
+const reference = @import("../testing/root.zig").reference;
 const v7 = @import("../chain/root.zig").v7;
 
 const kat_blob = @embedFile("../testdata/pq/bonsai-kat.bin");

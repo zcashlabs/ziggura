@@ -13,6 +13,7 @@
 //!   Dobbertin-Bosselaers-Preneel KATs: BIP-66, Zcash Protocol Spec §5.4.4, ISO/IEC 10118-3.
 const std = @import("std");
 const assert = std.debug.assert;
+const secp_fixture = @import("../../sim/root.zig").secp_fixture;
 const sprout_ed25519 = @import("../../consensus/root.zig").sprout_ed25519;
 const transparent = @import("../../crypto/root.zig").secp256k1;
 const Curve = std.crypto.ecc.Edwards25519;
@@ -246,8 +247,8 @@ test "secp256k1 BIP-66 DER, Zcash high-S acceptance, SEC1 hybrid keys, and RIPEM
         32,
         "4b688df40bcedbe641ddb16ff0a1842d9c67ea1c3bf63f3e0471baa664531d1a",
     );
-    const pk_pt = @import("../secp_fixture.zig").point(sk.toBytes(.little), .little);
-    const r_pt = @import("../secp_fixture.zig").point(k_nonce.toBytes(.little), .little);
+    const pk_pt = secp_fixture.point(sk.toBytes(.little), .little);
+    const r_pt = secp_fixture.point(k_nonce.toBytes(.little), .little);
     const r_x = r_pt.affineCoordinates().x.toBytes(.big);
     const r = Secp256k1.scalar.Scalar.fromBytes(r_x, .big) catch unreachable;
     const z = Secp256k1.scalar.Scalar.fromBytes(digest, .big) catch unreachable;

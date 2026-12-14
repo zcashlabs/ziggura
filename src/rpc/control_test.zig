@@ -31,7 +31,7 @@ const v7_pq = @import("../state/root.zig").v7_pq;
 const block_tx = @import("../consensus/root.zig").block_transaction;
 const modern_regtest = @import("../state/root.zig").modern_regtest;
 const regtest = @import("../node/root.zig").regtest;
-const reference = @import("../audit/root.zig").reference;
+const reference = @import("../testing/root.zig").reference;
 const rpc = @import("wire/root.zig");
 const ctrl = @import("control.zig");
 

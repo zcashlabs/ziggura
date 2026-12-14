@@ -15,7 +15,7 @@
 //! - Zakura P2P v2 (`p2p-v2/5`), tx relay, Stream 4 discovery, and BPv1 propagation protocols:
 //!   stock Zakura (`zakura-network/src/zakura`, MIT OR Apache-2.0) via local `src/v2_link*.zig`.
 //! - NU8 v7 transaction encoding & Variant 0 sighash: draft ZIP 248 / ZIP 280 (MIT) via local
-//!   `src/testing/v7_admission_fixture.zig`.
+//!   `src/sim/fixtures/v7.zig`.
 //! - Clean-room TigerStyle Zig: bounded startup-only allocation via `Runner`, zero OS/sockets/
 //!   wall-clock/live-randomness, deterministic isolated seed replay.
 
@@ -40,7 +40,7 @@ const state_invariants = @import("../node/root.zig").invariants;
 const txpool = @import("../mempool/root.zig").pool;
 const v2_link = @import("../p2p/root.zig").v2_link;
 const v2_relay_link = @import("../p2p/root.zig").v2_relay_link;
-const v7_fix = @import("../testing/root.zig").v7_admission_fixture;
+const v7_fix = @import("fixtures/v7.zig");
 
 /// Immutable Modern Regtest prefix height so block 1..3 coinbases are mature at h101..h103.
 pub const max_cases: u32 = 65_536;

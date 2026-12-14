@@ -3371,7 +3371,7 @@ test "deterministic seeded loopback chaos model across 8 seeds (loss, dup, reord
 }
 
 test "runtime fixtures/nu7.zref real Zcash Mainnet txs multiplexed over lossy QUIC streams" {
-    const reference = @import("../audit/root.zig").reference;
+    const reference = @import("../testing/root.zig").reference;
     const block = @import("../consensus/root.zig").block;
     const tx_mod = @import("../chain/root.zig").transaction;
     const digest = @import("../chain/root.zig").digest;
@@ -4067,7 +4067,7 @@ test "probe: deterministic seeded PTO chaos model across 6 seeds (ACK loss, reor
 }
 
 test "probe: runtime fixtures/nu7.zref real Mainnet txs recovered via PTO probes under tail loss" {
-    const reference = @import("../audit/root.zig").reference;
+    const reference = @import("../testing/root.zig").reference;
     const block = @import("../consensus/root.zig").block;
     const tx_mod = @import("../chain/root.zig").transaction;
     const digest = @import("../chain/root.zig").digest;

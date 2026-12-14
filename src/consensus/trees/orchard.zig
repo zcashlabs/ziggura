@@ -888,7 +888,7 @@ fn test_apply_block_actions(
 
 test "mainnet fixtures/nu7.zref replay: Orchard and Ironwood trees after height 3543405" {
     const testing = std.testing;
-    const reference = @import("../../audit/root.zig").reference;
+    const reference = @import("../../testing/root.zig").reference;
 
     const filedata = try std.fs.cwd().readFileAlloc(
         testing.allocator,
@@ -1103,7 +1103,7 @@ test "Orchard append_tracking: carry merge into peaks[18], two-step boundaries, 
 test "Orchard append_tracking: seeded sweep and fixtures/nu7.zref Orchard/Ironwood boundaries" {
     const testing = std.testing;
     const sv = @import("../../testing/root.zig").subtree_vectors;
-    const reference = @import("../../audit/root.zig").reference;
+    const reference = @import("../../testing/root.zig").reference;
 
     try sv.verify_seeded_property_sweep(TestSubtreeSpec, 0x4f52_4348_5355_4231, 12);
 

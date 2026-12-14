@@ -1142,6 +1142,6 @@ pub fn run_detailed(
     };
 }
 
-comptime {
-    if (@import("builtin").is_test) _ = @import("fork_test.zig");
+test {
+    _ = @import("fork_test.zig");
 }

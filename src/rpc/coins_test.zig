@@ -28,7 +28,7 @@ const node = @import("../node/root.zig").host;
 const service = @import("../node/root.zig").service;
 const block_tx = @import("../consensus/root.zig").block_transaction;
 const fix = @import("../testing/root.zig").v7_admission_fixture;
-const reference = @import("../audit/root.zig").reference;
+const reference = @import("../testing/root.zig").reference;
 const rpc = @import("wire/root.zig");
 const coins = @import("coins.zig");
 

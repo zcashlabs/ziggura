@@ -793,7 +793,7 @@ test "unknown extension parameters ignored; duplicates, role violations, and bad
 
 test "Zakura negotiated flow-control windows validated against real NU7 Mainnet blocks" {
     // Runtime fixture read in tests only; core production code performs zero I/O and zero alloc.
-    const reference = @import("../audit/root.zig").reference;
+    const reference = @import("../testing/root.zig").reference;
     const file = std.fs.cwd().openFile("fixtures/nu7.zref", .{}) catch return;
     defer file.close();
     const raw_ref = try file.readToEndAlloc(testing.allocator, reference.file_size + 1);

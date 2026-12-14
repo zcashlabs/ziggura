@@ -1245,7 +1245,7 @@ test "negative errors, stale index, rollback, stopped node, and RpcError mapping
 }
 
 test "real NU6.3/NU7 Mainnet blocks and v4/v5/v6 transactions from fixtures/nu7.zref" {
-    const reference = @import("../../audit/root.zig").reference;
+    const reference = @import("../../testing/root.zig").reference;
     const data = try std.fs.cwd().readFileAlloc(
         testing.allocator,
         "fixtures/nu7.zref",

@@ -309,7 +309,7 @@ test "template ZIP 317 fee priority, unpaid action cap, size cap, and error boun
 }
 
 test "template filters real fixtures/nu7.zref transactions and passes node.Trial.accept" {
-    const reference = @import("../../audit/root.zig").reference;
+    const reference = @import("../../testing/root.zig").reference;
     const testing = std.testing;
 
     const data = try std.fs.cwd().readFileAlloc(

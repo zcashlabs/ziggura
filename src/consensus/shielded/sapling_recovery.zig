@@ -700,7 +700,7 @@ test "actual on-chain Mainnet Heartwood (0x01) and Testnet Canopy (0x02) Sapling
 }
 
 test "all 401 recorded Mainnet blocks in fixtures/nu7.zref (runtime test load only)" {
-    const reference = @import("../../audit/root.zig").reference;
+    const reference = @import("../../testing/root.zig").reference;
     const block = @import("../block.zig");
 
     const data = try std.fs.cwd().readFileAlloc(

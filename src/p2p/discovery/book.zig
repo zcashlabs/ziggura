@@ -789,6 +789,6 @@ fn is_public_addr(addr: std.net.Address) bool {
     return true;
 }
 
-comptime {
-    if (@import("builtin").is_test) _ = @import("book_test.zig");
+test {
+    _ = @import("book_test.zig");
 }

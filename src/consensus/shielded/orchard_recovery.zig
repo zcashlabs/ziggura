@@ -951,7 +951,7 @@ test "published zcash-test-vectors non-zero and zero-OVK note encryption vectors
 }
 
 test "all 401 recorded Mainnet blocks in fixtures/nu7.zref (runtime test load only)" {
-    const reference = @import("../../audit/root.zig").reference;
+    const reference = @import("../../testing/root.zig").reference;
     const block = @import("../block.zig");
 
     const data = try std.fs.cwd().readFileAlloc(

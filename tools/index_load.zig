@@ -1,5 +1,5 @@
 //! Opt-in capacity check for one production-size state index (about 11 GiB).
-//! tools/zig run -O ReleaseSafe --dep zakura -Mroot=tools/index_load.zig -Mzakura=src/root.zig
+//! tools/zig build index-load -Doptimize=ReleaseSafe
 //! The first two counts use the NU7 fixture's tree sizes. All keys are synthetic.
 //! The remaining load is a stress case. It is not a count of historical Sapling spends.
 const std = @import("std");

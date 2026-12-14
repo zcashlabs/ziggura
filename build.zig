@@ -24,6 +24,17 @@ pub fn build(b: *std.Build) void {
     if (b.args) |args| run.addArgs(args);
     b.step("run", "Run the local node").dependOn(&run.step);
 
+    const style = style_checks(b);
+    const tests = test_steps(b, target, optimize);
+    const verify = b.step("check", "Check style, tests and the Mainnet recording");
+    verify.dependOn(style);
+    verify.dependOn(tests);
+    verify.dependOn(&audit.step);
+    verify.dependOn(traces(b, node));
+    index_load(b, target, optimize);
+}
+
+fn style_checks(b: *std.Build) *std.Build.Step {
     const lint = b.addExecutable(.{
         .name = "tigerstyle",
         .root_module = b.createModule(.{
@@ -42,27 +53,58 @@ pub fn build(b: *std.Build) void {
     const check_style = b.addRunArtifact(lint);
     const fmt = b.addFmt(.{
         .check = true,
-        .paths = &.{ "build.zig", "src", "tools/style.zig", "tools/discipline.zig" },
+        .paths = &.{ "build.zig", "src", "tools" },
     });
     const style = b.step("style", "Check TigerStyle, ambient resources and imports");
     style.dependOn(&b.addRunArtifact(lint_tests).step);
     style.dependOn(&check_style.step);
     style.dependOn(&fmt.step);
 
-    const suite = b.addTest(.{
+    return style;
+}
+
+// A focused test run must never reduce the coverage of the aggregate check step.
+fn test_steps(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Step {
+    const module = b.createModule(.{
+        .root_source_file = b.path("src/tests.zig"),
+        .optimize = optimize,
+        .target = target,
+    });
+    const suite = b.addRunArtifact(b.addTest(.{ .root_module = module }));
+    const filter = b.option([]const u8, "test-filter", "Match a test or module name in build test");
+    const selected = if (filter) |name| b.addRunArtifact(b.addTest(.{
+        .root_module = module,
+        .filters = &.{name},
+    })) else suite;
+    b.step("test", "Run known answers, properties and simulations").dependOn(&selected.step);
+    return &suite.step;
+}
+
+fn index_load(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) void {
+    const library = b.addModule("zakura", .{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const tool = b.addExecutable(.{
+        .name = "index-load",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/tests.zig"),
+            .root_source_file = b.path("tools/index_load.zig"),
             .optimize = optimize,
             .target = target,
+            .imports = &.{.{ .name = "zakura", .module = library }},
         }),
     });
-    const check = b.addRunArtifact(suite);
-    b.step("test", "Run known answers, properties and simulations").dependOn(&check.step);
-    const verify = b.step("check", "Check style, tests and the Mainnet recording");
-    verify.dependOn(style);
-    verify.dependOn(&check.step);
-    verify.dependOn(&audit.step);
-    verify.dependOn(traces(b, node));
+    const load = b.step("index-load", "Exercise a production-size index (about 11 GiB)");
+    load.dependOn(&b.addRunArtifact(tool).step);
 }
 
 const Suite = enum { core, headers, pool, v7, forks, bp, groups, utxos, all };

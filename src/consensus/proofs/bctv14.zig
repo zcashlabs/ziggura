@@ -357,7 +357,7 @@ test "all 5 BCTV14 pairing equations and G2 subgroup check fail independently on
 }
 
 test "historical V1 genesis block and fixtures/nu7.zref V4-V6 blocks pass verify_sprout" {
-    const reference = @import("../../audit/root.zig").reference;
+    const reference = @import("../../testing/root.zig").reference;
     const block = @import("../block.zig");
     var keys: Keys = undefined;
     try keys.init();

@@ -20,7 +20,7 @@ const ledger = @import("../ledger.zig");
 const compact = @import("compact.zig");
 const resize_mod = @import("resize.zig");
 const state_digest = @import("../../node/root.zig").digest;
-const reference = @import("../../audit/root.zig").reference;
+const reference = @import("../../testing/root.zig").reference;
 const seed_mod = @import("../../common/root.zig").seed;
 
 const MockHost = struct {

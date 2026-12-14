@@ -7,7 +7,7 @@
 //! - PRNG: `seed.Random` (SplitMix64, Steele et al. 2014, public domain / CC0).
 //! - Zcash v4/v5/v6/v7 script, auth, and block commitments: Zcash Protocol Spec
 //!   (CC-BY-SA-4.0 / MIT) & local `src/state/verification/batch.zig`,
-//!   `src/testing/v7_admission_fixture.zig`.
+//!   `src/sim/fixtures/v7.zig`.
 //! - Real Mainnet transactions loaded in tests only from `fixtures/nu7.zref`.
 
 const std = @import("std");
@@ -29,7 +29,7 @@ const idx = @import("../index/root.zig");
 const regtest = @import("../../node/root.zig").regtest;
 const state_digest = @import("../../node/root.zig").digest;
 const invariants = @import("../../node/root.zig").invariants;
-const reference = @import("../../audit/root.zig").reference;
+const reference = @import("../../testing/root.zig").reference;
 const fix = @import("../../testing/root.zig").v7_admission_fixture;
 const Random = @import("../../common/root.zig").seed.Random;
 

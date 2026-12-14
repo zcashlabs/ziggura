@@ -686,7 +686,7 @@ test "real stock modern Regtest blocks across heights 1, 2, 24, 25, 26 and shiel
 
 test "real fixtures/nu7.zref NU7 coinbase height parsing and ZIP 235 fee split parity" {
     const block = @import("../consensus/root.zig").block;
-    const reference = @import("../audit/root.zig").reference;
+    const reference = @import("../testing/root.zig").reference;
 
     const data = try std.fs.cwd().readFileAlloc(
         std.testing.allocator,

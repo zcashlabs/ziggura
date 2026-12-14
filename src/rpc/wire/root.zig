@@ -987,7 +987,7 @@ test "request ID preservation across valid, escaped, null, negative, and failing
 }
 
 test "real Mainnet transactions and blocks from fixtures/nu7.zref loaded at runtime" {
-    const reference = @import("../../audit/root.zig").reference;
+    const reference = @import("../../testing/root.zig").reference;
     const data = try std.fs.cwd().readFileAlloc(
         std.testing.allocator,
         "fixtures/nu7.zref",

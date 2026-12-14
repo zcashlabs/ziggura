@@ -652,7 +652,7 @@ pub fn validate_tx(
 // -----------------------------------------------------------------------------
 
 const block = @import("../block.zig");
-const reference = @import("../../audit/root.zig").reference;
+const reference = @import("../../testing/root.zig").reference;
 const vectors = @import("../../testing/root.zig").sprout_vectors;
 
 test {

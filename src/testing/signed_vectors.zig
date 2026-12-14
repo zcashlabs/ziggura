@@ -65,7 +65,7 @@ const FixtureCurve = struct {
             endian: std.builtin.Endian,
         ) std.crypto.errors.IdentityElementError!FixtureCurve {
             if (std.mem.allEqual(u8, &bytes, 0)) return error.IdentityElement;
-            const p = @import("secp_fixture.zig").point(bytes, endian);
+            const p = @import("../sim/root.zig").secp_fixture.point(bytes, endian);
             assert(!p.z.isZero());
             return .{ .inner = p };
         }

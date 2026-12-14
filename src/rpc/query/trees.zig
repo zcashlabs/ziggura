@@ -730,7 +730,7 @@ test "OrchardFrontier and orchard_odd_to_legacy agree with orchard.Tree across 0
 }
 
 test "OrchardFrontier matches real Mainnet NU7 Orchard and Ironwood trees from fixtures/nu7.zref" {
-    const reference = @import("../../audit/root.zig").reference;
+    const reference = @import("../../testing/root.zig").reference;
     const data = try std.fs.cwd().readFileAlloc(
         testing.allocator,
         "fixtures/nu7.zref",

@@ -18,7 +18,7 @@ const tx = @import("../../chain/root.zig").transaction;
 const digest = @import("../../chain/root.zig").digest;
 const rules = @import("../../chain/root.zig").rules;
 const v7 = @import("../../chain/root.zig").v7;
-const reference = @import("../../audit/root.zig").reference;
+const reference = @import("../../testing/root.zig").reference;
 
 const OutputSpec = struct {
     value: u64,

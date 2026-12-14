@@ -635,7 +635,7 @@ test "canonical encoding, group checks, identity rk/epk, and signature mutations
 const digest = @import("../../chain/root.zig").digest;
 const block = @import("../block.zig");
 const rules = @import("../../chain/root.zig").rules;
-const reference = @import("../../audit/root.zig").reference;
+const reference = @import("../../testing/root.zig").reference;
 
 const TestCoin = struct {
     amount: i64,

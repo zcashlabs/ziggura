@@ -2633,7 +2633,7 @@ test "ephemeral v7 legacy callback: real ECDSA P2PKH, P2SH 2-of-2, S.4b binding,
 }
 
 test "real mainnet fixtures/nu7.zref differential replay through version-neutral LedgerTx" {
-    const reference = @import("../../audit/root.zig").reference;
+    const reference = @import("../../testing/root.zig").reference;
     const block = @import("../../consensus/root.zig").block;
     const funding = @import("../../consensus/root.zig").funding;
     const Store = idx.Memory(.{
@@ -2825,7 +2825,7 @@ fn seed_tx_nullifiers(index: *idx.Index, t: *const tx.Tx, height: u32) !void {
     }
 }
 
-fn test_seed_reserve(record: *const @import("../../audit/root.zig").reference.Record) !u64 {
+fn test_seed_reserve(record: *const @import("../../testing/root.zig").reference.Record) !u64 {
     const funding = @import("../../consensus/root.zig").funding;
     const issued = try funding.subsidy.scheduled_issuance(.mainnet, record.height);
     var sum: u128 = 0;

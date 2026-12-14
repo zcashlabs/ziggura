@@ -1589,7 +1589,7 @@ test "atomic rollback on mid-block capacity failure and fork CatalogMismatch rej
 }
 
 test "all 401 recorded Mainnet blocks in fixtures/nu7.zref (runtime test load only)" {
-    const reference = @import("../../audit/root.zig").reference;
+    const reference = @import("../../testing/root.zig").reference;
 
     const data = try std.fs.cwd().readFileAlloc(
         std.testing.allocator,

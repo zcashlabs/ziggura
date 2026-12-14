@@ -694,7 +694,7 @@ test "modern_template ZIP 317 Rev 3 priority, unpaid cap, size/reserve guards, e
 }
 
 test "modern_template with real fixtures/nu7.zref txs respects branch/budget and passes inspect" {
-    const reference = @import("../../audit/root.zig").reference;
+    const reference = @import("../../testing/root.zig").reference;
     const data = try std.fs.cwd().readFileAlloc(
         testing.allocator,
         "fixtures/nu7.zref",

@@ -5,6 +5,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Ast = std.zig.Ast;
 const discipline = @import("discipline.zig");
+const architecture = discipline.architecture;
 const eql = std.mem.eql;
 const print = std.debug.print;
 const max_lines = 70;
@@ -82,6 +83,14 @@ const Totals = struct {
         try self.widths(path, data);
         const ast = try Ast.parse(allocator, data, .zig);
         if (ast.errors.len != 0) return error.InvalidSyntax;
+        if (!architecture.owned(path)) {
+            print("{s} is outside a registered subsystem\n", .{path});
+            self.problems += 1;
+        } else if (architecture.first_violation(&ast, path)) |token| {
+            const line = ast.tokenLocation(0, token).line + 1;
+            print("{s}:{d} forbidden dependency {s}\n", .{ path, line, ast.tokenSlice(token) });
+            self.problems += 1;
+        }
         for (0..ast.tokens.len) |i| {
             const token: Ast.TokenIndex = @intCast(i);
             if (discipline.violation(&ast, path, token)) |issue| {

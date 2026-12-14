@@ -33,7 +33,7 @@ const sync = @import("sync.zig");
 const driver = @import("driver.zig");
 const tx_relay = @import("tx_relay.zig");
 const service = @import("../../node/root.zig").service;
-const reference = @import("../../audit/root.zig").reference;
+const reference = @import("../../testing/root.zig").reference;
 const Random = @import("../../common/root.zig").seed.Random;
 const relay_driver = @import("relay_driver.zig");
 

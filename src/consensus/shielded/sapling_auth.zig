@@ -352,7 +352,7 @@ fn verify_spend_auth_sig(rk_bytes: [32]u8, sig_bytes: [64]u8, sighash: [32]u8) E
 
 const block_mod = @import("../block.zig");
 const digest_mod = @import("../../chain/root.zig").digest;
-const reference = @import("../../audit/root.zig").reference;
+const reference = @import("../../testing/root.zig").reference;
 const rules = @import("../../chain/root.zig").rules;
 
 const TestOutpointKey = struct {

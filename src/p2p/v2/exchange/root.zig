@@ -1215,7 +1215,7 @@ fn compute_outbound_cap(limits: v2.ControlLimits, stream_cap: u32, peer_cap: u32
 const testing = std.testing;
 const journal = @import("../../../storage/root.zig").journal;
 const node = @import("../../../node/root.zig").host;
-const reference = @import("../../../audit/root.zig").reference;
+const reference = @import("../../../testing/root.zig").reference;
 
 const reg1 = @embedFile("../../../testdata/regtest/regtest-1.bin");
 const reg2 = @embedFile("../../../testdata/regtest/regtest-2.bin");

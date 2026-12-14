@@ -331,7 +331,7 @@ pub const Storage = union(Mode) {
 const testing = std.testing;
 const block = @import("../consensus/root.zig").block;
 const tx = @import("../chain/root.zig").transaction;
-const reference = @import("../audit/root.zig").reference;
+const reference = @import("../testing/root.zig").reference;
 
 test "catalog_storage: buffer mode sequential append, slice pointer identity, and limits" {
     var buf: [64]u8 = @splat(0xee);

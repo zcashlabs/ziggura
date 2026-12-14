@@ -665,7 +665,7 @@ test "real mainnet embedded blocks verify all V4, V5, and V6 Sapling proofs" {
 }
 
 test "real mainnet fixtures/nu7.zref verifies all 401 blocks' V4, V5, and V6 Sapling proofs" {
-    const reference = @import("../../audit/root.zig").reference;
+    const reference = @import("../../testing/root.zig").reference;
     const block = @import("../block.zig");
     const data = try std.fs.cwd().readFileAlloc(
         std.testing.allocator,

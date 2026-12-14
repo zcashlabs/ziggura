@@ -1,5 +1,7 @@
 //! Seeded simulators, independent models and reproducible fault schedules.
 
+pub const secp_fixture = @import("fixtures/secp.zig");
+pub const v7_fixture = @import("fixtures/v7.zig");
 pub const bp_model = @import("models/propagation.zig");
 pub const coins = @import("coins.zig");
 pub const fork_model = @import("models/fork.zig");

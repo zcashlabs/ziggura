@@ -1072,7 +1072,7 @@ test "quic_crypto_stream: real NU7 transactions from fixtures/nu7.zref round-tri
     const codec = @import("../common/root.zig").codec;
     const tx_mod = @import("../chain/root.zig").transaction;
     const block_mod = @import("../consensus/root.zig").block;
-    const reference = @import("../audit/root.zig").reference;
+    const reference = @import("../testing/root.zig").reference;
 
     const alloc = std.testing.allocator;
     const zref = try std.fs.cwd().readFileAlloc(alloc, "fixtures/nu7.zref", reference.file_size);
@@ -1445,7 +1445,7 @@ test "quic_crypto_stream: probe_pair partial ACK, single gap, retransmission, la
 }
 
 test "quic_crypto_stream: probe_pair splits single partially-ACKed packet & real NU7 payload" {
-    const reference = @import("../audit/root.zig").reference;
+    const reference = @import("../testing/root.zig").reference;
     const alloc = std.testing.allocator;
     const zref = try std.fs.cwd().readFileAlloc(alloc, "fixtures/nu7.zref", reference.file_size);
     defer alloc.free(zref);

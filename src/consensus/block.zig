@@ -654,7 +654,7 @@ test "testnet NU8 type-aware inspect: v7 coinbase, PQ sigops, malformed PQ, and 
 }
 
 test "real mainnet fixtures/nu7.zref runtime block inspection parity" {
-    const reference = @import("../audit/root.zig").reference;
+    const reference = @import("../testing/root.zig").reference;
     const data = try std.fs.cwd().readFileAlloc(
         std.testing.allocator,
         "fixtures/nu7.zref",

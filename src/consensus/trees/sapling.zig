@@ -1016,7 +1016,7 @@ test "published zcashd 16-leaf Sapling roots and legacy serialization vectors" {
 }
 
 test "fixtures/nu7.zref Sapling frontier seed and post-3543405 replay" {
-    const ref = @import("../../audit/root.zig").reference;
+    const ref = @import("../../testing/root.zig").reference;
     const blk = @import("../block.zig");
     const codec = @import("../../common/root.zig").codec;
     const tx_mod = @import("../../chain/root.zig").transaction;
@@ -1351,7 +1351,7 @@ test "Sapling append_tracking: carry merge verification, two-step boundaries, an
 
 test "Sapling append_tracking: seeded property sweep and fixtures/nu7.zref mainnet boundary" {
     const sv = @import("../../testing/root.zig").subtree_vectors;
-    const ref = @import("../../audit/root.zig").reference;
+    const ref = @import("../../testing/root.zig").reference;
     const blk = @import("../block.zig");
     const codec = @import("../../common/root.zig").codec;
     const tx_mod = @import("../../chain/root.zig").transaction;

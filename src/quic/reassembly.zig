@@ -990,7 +990,7 @@ test "real Zcash NU7 transactions and blocks from fixtures/nu7.zref reassembled 
     const codec = @import("../common/root.zig").codec;
     const tx_mod = @import("../chain/root.zig").transaction;
     const block_mod = @import("../consensus/root.zig").block;
-    const reference = @import("../audit/root.zig").reference;
+    const reference = @import("../testing/root.zig").reference;
 
     const alloc = std.testing.allocator;
     const data = try std.fs.cwd().readFileAlloc(alloc, "fixtures/nu7.zref", reference.file_size);

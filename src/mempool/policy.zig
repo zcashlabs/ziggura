@@ -1017,7 +1017,7 @@ test "real embedded mainnet blocks and coinbase/ordinary fee checks" {
 test "all 401 recorded mainnet NU6.3/NU7 blocks in fixtures/nu7.zref with real paid fees" {
     const block = @import("../consensus/root.zig").block;
     const digest = @import("../chain/root.zig").digest;
-    const reference = @import("../audit/root.zig").reference;
+    const reference = @import("../testing/root.zig").reference;
 
     const data = try std.fs.cwd().readFileAlloc(
         std.testing.allocator,

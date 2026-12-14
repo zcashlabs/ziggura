@@ -316,7 +316,7 @@ const testing = std.testing;
 const block = @import("../consensus/root.zig").block;
 const rules = @import("../chain/root.zig").rules;
 const tx = @import("../chain/root.zig").transaction;
-const reference = @import("../audit/root.zig").reference;
+const reference = @import("../testing/root.zig").reference;
 const seed_mod = @import("../common/root.zig").seed;
 
 fn sha256_direct(data: []const u8) [32]u8 {

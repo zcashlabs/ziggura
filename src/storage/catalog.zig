@@ -616,7 +616,7 @@ fn rebalance(entries: []Entry, node: u32) u32 {
 // =============================================================================
 
 const testing = std.testing;
-const reference = @import("../audit/root.zig").reference;
+const reference = @import("../testing/root.zig").reference;
 
 const CheckFrame = struct {
     node: u32,

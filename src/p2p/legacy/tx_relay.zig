@@ -1100,7 +1100,7 @@ fn build_v4_test_tx(out: []u8, prev_hash: c.Hash, amount: i64) ![]const u8 {
 }
 
 test "two peers exchange real mainnet v4, v5, and v6 transactions from fixtures/nu7.zref" {
-    const reference = @import("../../audit/root.zig").reference;
+    const reference = @import("../../testing/root.zig").reference;
     const block = @import("../../consensus/root.zig").block;
 
     const data = try std.fs.cwd().readFileAlloc(

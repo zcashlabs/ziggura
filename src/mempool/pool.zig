@@ -1420,7 +1420,7 @@ fn count_occupied(table: []const u32) u32 {
 // =============================================================================
 
 const testing = std.testing;
-const reference = @import("../audit/root.zig").reference;
+const reference = @import("../testing/root.zig").reference;
 
 const SyntheticSpec = struct {
     version: u32 = 6,

@@ -807,7 +807,7 @@ test "QUIC packet negative checks: fixed bit, reserved bits, auth tamper, bad ve
 
 test "real NU7 Mainnet blocks from fixtures/nu7.zref streamed over 1-RTT QUIC packets" {
     // Runtime fixture read in tests only; core production code performs zero I/O and zero alloc.
-    const reference = @import("../../audit/root.zig").reference;
+    const reference = @import("../../testing/root.zig").reference;
     const file = std.fs.cwd().openFile("fixtures/nu7.zref", .{}) catch return;
     defer file.close();
     const raw_ref = try file.readToEndAlloc(testing.allocator, reference.file_size + 1);

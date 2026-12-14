@@ -10,7 +10,7 @@ const c = @import("../../common/root.zig").codec;
 const tx = @import("../../chain/root.zig").transaction;
 const block = @import("../../consensus/root.zig").block;
 const digest = @import("../../chain/root.zig").digest;
-const reference = @import("../../audit/root.zig").reference;
+const reference = @import("../../testing/root.zig").reference;
 const rpc = @import("root.zig");
 
 fn expect_valid_json(bytes: []const u8) !void {

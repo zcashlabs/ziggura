@@ -1366,7 +1366,7 @@ const block = @import("../../../consensus/root.zig").block;
 const journal = @import("../../../storage/root.zig").journal;
 const node = @import("../../../node/root.zig").host;
 const quic_wire_frame = @import("../../../quic/root.zig").frame;
-const reference = @import("../../../audit/root.zig").reference;
+const reference = @import("../../../testing/root.zig").reference;
 
 const reg1 = @embedFile("../../../testdata/regtest/regtest-1.bin");
 const reg2 = @embedFile("../../../testdata/regtest/regtest-2.bin");

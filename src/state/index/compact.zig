@@ -886,7 +886,7 @@ test "index_compact: randomized histories with fork-bank compaction match shadow
 }
 
 test "index_compact: real NU7 transactions from fixtures/nu7.zref compact cleanly" {
-    const reference = @import("../../audit/root.zig").reference;
+    const reference = @import("../../testing/root.zig").reference;
     const block_mod = @import("../../consensus/root.zig").block;
     const tx_mod = @import("../../chain/root.zig").transaction;
     const digest_mod = @import("../../chain/root.zig").digest;
