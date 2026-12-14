@@ -20,7 +20,17 @@ pub const Error = error{
 pub const Pool = enum(u8) { sapling, orchard, ironwood };
 pub const Key = [37]u8;
 const Tag = enum(u8) { empty, present, erased };
-const max_probes: u32 = 128;
+pub const max_probes: u32 = 128;
+
+/// Triangular offsets visit each slot once in a power-of-two table before truncation.
+/// For 0 <= j < i < N, the factors of 2(T_i - T_j) = (i - j)(i + j + 1) have opposite
+/// parity. The even factor is less than 2N, so the difference cannot be a multiple of N.
+pub fn probe_slot(hash: u32, mask: u32, ordinal: usize) u32 {
+    assert(ordinal < max_probes);
+    assert(ordinal <= mask);
+    const i: u32 = @intCast(ordinal);
+    return (hash +% (i * (i + 1) / 2)) & mask;
+}
 
 pub fn outpoint(hash: Hash, index: u32) Key {
     var key: Key = undefined;
@@ -75,11 +85,17 @@ const Value = struct {
 const Cell = struct {
     key: Key = @splat(0),
     tag: Tag = .empty,
+    ordinal: u8 = 0, // Successful probe, stored in the existing cell padding.
     value: Value = .{ .height = 0 },
 };
 
 const Write = struct { slot: u32, cell: Cell };
-const Search = struct { slot: u32, found: bool };
+const Search = struct { slot: u32, ordinal: u8, found: bool };
+
+comptime {
+    assert(@sizeOf(Cell) == 64);
+    assert(max_probes - 1 <= std.math.maxInt(u8));
+}
 
 pub const Coin = struct {
     amount: i64,
@@ -237,21 +253,22 @@ pub const Index = struct {
         assert(std.math.isPowerOfTwo(self.table.len));
         // Hashing only selects a search window. Equality always compares all 37 bytes.
         const hash: u32 = @truncate(std.hash.Wyhash.hash(0, key));
-        var empty: ?u32 = null;
+        var empty: ?Search = null;
         for (0..@min(self.table.len, max_probes)) |i| {
-            const slot = (hash +% @as(u32, @intCast(i))) & mask;
+            const slot = probe_slot(hash, mask, i);
             const cell = self.at(slot, overlay);
+            const ordinal: u8 = @intCast(i);
             switch (cell.tag) {
-                .empty => return .{ .slot = empty orelse slot, .found = false },
+                .empty => return empty orelse .{ .slot = slot, .ordinal = ordinal, .found = false },
                 .erased => if (empty == null) {
-                    empty = slot;
+                    empty = .{ .slot = slot, .ordinal = ordinal, .found = false };
                 },
                 .present => if (std.mem.eql(u8, &cell.key, key)) {
-                    return .{ .slot = slot, .found = true };
+                    return .{ .slot = slot, .ordinal = ordinal, .found = true };
                 },
             }
         }
-        if (empty) |slot| return .{ .slot = slot, .found = false };
+        if (empty) |available| return available;
         return error.IndexCapacity;
     }
 
@@ -284,7 +301,12 @@ pub const Index = struct {
         var stored = value;
         stored.start = self.pending_used;
         stored.size = size;
-        try self.put(result.slot, .{ .key = key, .tag = .present, .value = stored });
+        try self.put(result.slot, .{
+            .key = key,
+            .tag = .present,
+            .ordinal = result.ordinal,
+            .value = stored,
+        });
         @memcpy(self.added_scripts[start..][0..size], payload);
         self.pending_used += size;
         self.pending_live += 1;
@@ -338,6 +360,7 @@ pub const Index = struct {
         }
         try self.put(result.slot, .{
             .tag = .present,
+            .ordinal = result.ordinal,
             .key = key,
             .value = .{ .height = height },
         });
@@ -521,4 +544,71 @@ test "sprout tags 7 and 8 reuse payload storage, isolate overlay, publish, undo,
     index.discard();
     try expect(index.used == 0 and index.live == 0);
     try expect(!try index.contains(nf));
+}
+
+test "triangular probes visit distinct slots including wrapped small tables" {
+    const testing = std.testing;
+    var n: u32 = 4;
+    while (n <= 1 << 27) : (n *= 2) {
+        const mask = n - 1;
+        for ([_]u32{ 0, mask, n, 0x7fff_fffc, 0xffff_ffff }) |home| {
+            var seen: [max_probes]u32 = undefined;
+            var expected = home & mask;
+            for (0..@min(max_probes, n)) |i| {
+                const actual = probe_slot(home, mask, i);
+                try testing.expectEqual(expected, actual);
+                try testing.expect(std.mem.indexOfScalar(u32, seen[0..i], actual) == null);
+                seen[i] = actual;
+                expected = (expected + @as(u32, @intCast(i + 1))) & mask;
+            }
+        }
+    }
+}
+
+test "dense index resolves live and absent keys after overlay rollback" {
+    const testing = std.testing;
+    const slots = 1 << 18;
+    const batch = 1 << 12;
+    const live = slots * 3 / 4;
+    const Mem = Memory(.{
+        .cells = slots,
+        .changes = batch,
+        .scripts = 64,
+        .added_scripts = 64,
+    });
+    const mem = try testing.allocator.create(Mem);
+    defer testing.allocator.destroy(mem);
+    var db = mem.init(c.zero);
+    const hash: Hash = @splat(0x33);
+    const coin = Coin{ .amount = 17, .height = 1, .script = "", .coinbase = false };
+    for (0..live / batch) |b| {
+        try db.begin(db.stamp);
+        for (b * batch..(b + 1) * batch) |i| {
+            try db.insert(outpoint(hash, @intCast(i)), coin);
+        }
+        db.publish(@splat(@intCast(b + 1)));
+    }
+    try testing.expectEqual(live, db.live);
+    for (0..2) |round| {
+        try db.begin(db.stamp);
+        for (0..batch / 2) |i| {
+            _ = try db.spend(outpoint(hash, @intCast(i * 83)));
+            try db.insert(outpoint(hash, @intCast(live + i)), coin);
+        }
+        if (round == 0) {
+            db.discard();
+        } else {
+            db.publish(@splat(0xfe));
+            try db.undo_last(db.stamp);
+        }
+        try testing.expectEqual(live, db.live);
+    }
+    for (0..slots) |i| {
+        const key = outpoint(hash, @intCast(i));
+        const result = try db.locate(&key, false);
+        try testing.expectEqual(i < live, result.found);
+        if (result.found) {
+            try testing.expectEqual(result.ordinal, db.table[result.slot].ordinal);
+        }
+    }
 }

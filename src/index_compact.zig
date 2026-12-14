@@ -29,8 +29,8 @@
 //!       (uses caller's equal-capacity `spare` backing memory as the rebuild buffer).
 //!
 //! Provenance & compatibility note:
-//!   - Mirrors `src/index.zig` probing (`Wyhash.hash(0, &key)`, linear probe `max_probes = 128`)
-//!     without modifying `index.zig`. Private `Cell`/`Tag`/`Value` types are accessed via Zig
+//!   - Shares the bounded triangular probe sequence with the active index.
+//!     Private `Cell`/`Tag`/`Value` types are accessed via Zig
 //!     field/enum reflection on `pub const Index.table`. Preserves every key namespace
 //!     uniformly: tag 0 (coins), tags 1..6 (Sapling/Orchard/Ironwood nullifiers & anchors),
 //!     tags 7..8 (Sprout nullifiers & payload anchors), and tag 9 (future PQ entries, with or
@@ -44,14 +44,13 @@ const assert = std.debug.assert;
 const c = @import("codec.zig");
 const index = @import("index.zig");
 
-/// Linear probe window mirrored from `src/index.zig` (`const max_probes: u32 = 128`).
-pub const max_probes: u32 = 128;
+pub const max_probes = index.max_probes;
 
 /// Compaction recommendation thresholds.
 pub const tombstone_ratio_divisor: u32 = 4; // >= 25% of table slots are tombstones.
 pub const occupancy_numerator: u32 = 3; // >= 75% non-empty slots with >= 1 tombstone.
 pub const occupancy_denominator: u32 = 4;
-pub const probe_run_threshold: u32 = max_probes / 2; // >= 64 contiguous non-empty slots.
+pub const probe_run_threshold: u32 = max_probes / 2; // >= 64 probes for a live key.
 pub const script_used_divisor: u32 = 2; // >= 50% of scripts arena used...
 pub const script_obsolete_divisor: u32 = 4; // ...with >= 25% of used bytes reclaimable.
 
@@ -71,47 +70,27 @@ pub const Stats = struct {
     empty: u32 = 0,
     live_script_bytes: u32 = 0,
     obsolete_script_bytes: u32 = 0,
-    longest_non_empty_run: u32 = 0,
+    longest_probe: u32 = 0,
 };
 
-/// Single-pass `O(table.len)` inspection of live entries, tombstones, probe run length,
+/// Single-pass `O(table.len)` inspection of live entries, tombstones, successful search length,
 /// and reclaimable script/payload bytes.
 pub fn inspect(active: *const index.Index) Stats {
     assert(active.table.len <= std.math.maxInt(u32));
     assert(active.used <= active.scripts.len);
 
     var out: Stats = .{};
-    var cur_run: u32 = 0;
-    var prefix_run: u32 = 0;
-    var in_prefix = true;
     var live_bytes_u64: u64 = 0;
-
-    for (active.table) |cell| {
+    for (active.table) |*cell| {
         switch (cell.tag) {
-            .empty => {
-                out.empty += 1;
-                in_prefix = false;
-                cur_run = 0;
-            },
-            .erased => {
-                out.erased += 1;
-                cur_run += 1;
-                if (in_prefix) prefix_run += 1;
-                if (cur_run > out.longest_non_empty_run) out.longest_non_empty_run = cur_run;
-            },
+            .empty => out.empty += 1,
+            .erased => out.erased += 1,
             .present => {
                 out.live += 1;
                 live_bytes_u64 += cell.value.size;
-                cur_run += 1;
-                if (in_prefix) prefix_run += 1;
-                if (cur_run > out.longest_non_empty_run) out.longest_non_empty_run = cur_run;
+                out.longest_probe = @max(out.longest_probe, @as(u32, cell.ordinal) + 1);
             },
         }
-    }
-
-    if (!in_prefix) {
-        const wrap_run = cur_run + prefix_run;
-        if (wrap_run > out.longest_non_empty_run) out.longest_non_empty_run = wrap_run;
     }
 
     const live_bytes: u32 = @intCast(@min(live_bytes_u64, @as(u64, active.used)));
@@ -138,7 +117,7 @@ pub fn recommended(active: *const index.Index) bool {
         const occupied: u64 = @as(u64, st.live) + st.erased;
         if (@as(u64, st.erased) * tombstone_ratio_divisor >= table_len) return true;
         if (occupied * occupancy_denominator >= table_len * occupancy_numerator) return true;
-        if (st.longest_non_empty_run >= probe_run_threshold) return true;
+        if (st.longest_probe >= probe_run_threshold) return true;
     }
 
     if (st.obsolete_script_bytes > 0) {
@@ -253,19 +232,6 @@ pub fn spans_overlap(a: ByteSpan, b: ByteSpan) bool {
     return a.start < b.end and b.start < a.end;
 }
 
-fn first_scan_slot(table: []const Cell) u32 {
-    assert(table.len >= 4);
-    assert(std.math.isPowerOfTwo(table.len));
-    const mask: u32 = @intCast(table.len - 1);
-    for (table, 0..) |cell, i| {
-        if (cell.tag == .empty) return (@as(u32, @intCast(i)) +% 1) & mask;
-    }
-    for (table, 0..) |cell, i| {
-        if (cell.tag == .erased) return (@as(u32, @intCast(i)) +% 1) & mask;
-    }
-    return 0;
-}
-
 /// Rebuilds all `.present` entries from `active` into freshly cleared `target`
 /// (`target.table.len >= active.table.len`, both powers of two, strictly disjoint).
 /// Keeps `active` read-only and never touches memory beyond `target`'s active slices.
@@ -280,16 +246,12 @@ pub fn rebuild_into_target(
     @memset(target.table, .{});
     @memset(target.mapping, 0);
 
-    const mask: u32 = @intCast(active.table.len - 1);
-    const start_slot = first_scan_slot(active.table);
     var rebuilt_live: u32 = 0;
     var rebuilt_used: u32 = 0;
-    for (0..active.table.len) |step| {
-        const src_slot = (start_slot +% @as(u32, @intCast(step))) & mask;
-        const cell = active.table[src_slot];
+    for (active.table) |*cell| {
         if (cell.tag != .present) continue;
 
-        const dst_slot = try find_empty_slot(target.table, &cell.key);
+        const dst = try find_empty_slot(target.table, &cell.key);
         var next_val = cell.value;
         if (cell.value.size > 0) {
             if (cell.value.start > active.used) return error.ScriptCapacity;
@@ -306,7 +268,8 @@ pub fn rebuild_into_target(
             next_val.start = 0;
             next_val.size = 0;
         }
-        target.table[dst_slot] = .{
+        target.table[dst.slot] = .{
+            .ordinal = dst.ordinal,
             .key = cell.key,
             .tag = .present,
             .value = next_val,
@@ -319,7 +282,9 @@ pub fn rebuild_into_target(
     return .{ .live = rebuilt_live, .used = rebuilt_used };
 }
 
-fn find_empty_slot(table: []const Cell, key: *const index.Key) index.Error!u32 {
+const Placement = struct { slot: u32, ordinal: u8 };
+
+fn find_empty_slot(table: []const Cell, key: *const index.Key) index.Error!Placement {
     assert(table.len >= 4);
     assert(std.math.isPowerOfTwo(table.len));
 
@@ -327,10 +292,10 @@ fn find_empty_slot(table: []const Cell, key: *const index.Key) index.Error!u32 {
     const hash: u32 = @truncate(std.hash.Wyhash.hash(0, key));
     const limit = @min(table.len, max_probes);
     for (0..limit) |i| {
-        const slot = (hash +% @as(u32, @intCast(i))) & mask;
+        const slot = index.probe_slot(hash, mask, i);
         const cell = &table[slot];
         switch (cell.tag) {
-            .empty => return slot,
+            .empty => return .{ .slot = slot, .ordinal = @intCast(i) },
             .present => if (std.mem.eql(u8, &cell.key, key)) return error.AlreadyPresent,
             .erased => unreachable, // Freshly cleared `spare.table` has zero tombstones.
         }
@@ -408,15 +373,7 @@ fn test_inject_tag9(
 ) !void {
     assert(target.state != .preparing);
     assert(key[0] == 9);
-    const mask: u32 = @intCast(target.table.len - 1);
-    const hash: u32 = @truncate(std.hash.Wyhash.hash(0, &key));
-    const slot = blk: {
-        for (0..@min(target.table.len, max_probes)) |i| {
-            const s = (hash +% @as(u32, @intCast(i))) & mask;
-            if (target.table[s].tag != .present) break :blk s;
-        }
-        return error.IndexCapacity;
-    };
+    const dst = try find_empty_slot(target.table, &key);
     var start: u32 = 0;
     const size: u32 = @intCast(payload.len);
     if (size > 0) {
@@ -425,7 +382,8 @@ fn test_inject_tag9(
         @memcpy(target.scripts[start..][0..size], payload);
         target.used += size;
     }
-    target.table[slot] = .{
+    target.table[dst.slot] = .{
+        .ordinal = dst.ordinal,
         .key = key,
         .tag = .present,
         .value = .{ .height = height, .start = start, .size = size },
@@ -438,7 +396,7 @@ fn test_lookup_raw_payload(target: *const index.Index, key: index.Key) ?[]const 
     const mask: u32 = @intCast(target.table.len - 1);
     const hash: u32 = @truncate(std.hash.Wyhash.hash(0, &key));
     for (0..@min(target.table.len, max_probes)) |i| {
-        const s = (hash +% @as(u32, @intCast(i))) & mask;
+        const s = index.probe_slot(hash, mask, i);
         const cell = &target.table[s];
         if (cell.tag == .empty) return null;
         if (cell.tag == .present and std.mem.eql(u8, &cell.key, &key)) {
@@ -663,7 +621,7 @@ fn find_keys_for_slot(
     return out;
 }
 
-test "index_compact: wrapped cluster near max_probes preserves reachability" {
+test "index_compact: wrapped probe sequence near max_probes preserves reachability" {
     const Mem = index.Memory(.{ .cells = 256, .changes = 256, .scripts = 64, .added_scripts = 64 });
     var ma: Mem = undefined;
     var mb: Mem = undefined;
@@ -673,7 +631,7 @@ test "index_compact: wrapped cluster near max_probes preserves reachability" {
     const k130 = find_keys_for_slot(126, 130, 255, 0x10);
     const k200 = find_keys_for_slot(4, 200, 255, 0x20);
 
-    // Block 1: 126 keys at home 130 fill 130..255 (max dist 125); 4 at home 200 wrap to 0..3.
+    // The first home needs 126 probes, wrapping around the table. Mix in a second home.
     const coin1: index.Coin = .{ .amount = 1, .height = 1, .coinbase = false, .script = "" };
     const coin2: index.Coin = .{ .amount = 2, .height = 1, .coinbase = false, .script = "" };
     try active.begin(active.stamp);
@@ -681,7 +639,8 @@ test "index_compact: wrapped cluster near max_probes preserves reachability" {
     for (k200) |k| try active.insert(k, coin2);
     active.publish(@splat(1));
 
-    // Block 2: spend one interior key; wrapped cluster would fail naive 0..255 scan.
+    try std.testing.expectEqual(126, inspect(&active).longest_probe);
+    // Remove an interior key. Its tombstone must leave later keys reachable.
     try active.begin(active.stamp);
     _ = try active.spend(k130[5]);
     active.publish(@splat(2));
@@ -695,8 +654,7 @@ test "index_compact: wrapped cluster near max_probes preserves reachability" {
     }
     for (k200) |k| try std.testing.expect(try active.contains(k));
 
-    // Spend 2 more keys and compact again: cluster shrinks to 127 (< max_probes), restoring
-    // exact negative lookup (`false` instead of `error.IndexCapacity`) for spent keys.
+    // With fewer than 128 keys, every absent key must resolve within the search budget.
     try active.begin(active.stamp);
     _ = try active.spend(k130[6]);
     _ = try active.spend(k130[7]);

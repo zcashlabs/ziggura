@@ -108,21 +108,21 @@ pub fn target_cells_for_load(current_cells: u32, live: u32, max_cells: u32) ?u32
 }
 
 /// Returns the next `2x` cell count when `active` is quiescent and exceeds `3/8` live load
-/// or hits `probe_limit` contiguous non-empty slots; otherwise returns `null`.
+/// or a live key uses the entire probe budget.
 pub fn recommended(active: *const index.Index, max_cells: u32) ?u32 {
     if (active.state == .preparing) return null;
     if (active.table.len < min_cells or active.table.len > max_cells) return null;
     if (active.used > active.scripts.len) return null;
     const cur: u32 = @intCast(active.table.len);
     const next = next_cells(cur, max_cells) orelse return null;
-    // O(1) fast path for live load > 3/8 before scanning table runs.
+    // O(1) fast path for live load > 3/8 before scanning the table.
     if (@as(u64, active.live) * load_denominator > @as(u64, cur) * load_numerator) {
         assert(next == cur * 2);
         return next;
     }
     const st = compact.inspect(active);
     assert(st.live <= cur);
-    if (st.longest_non_empty_run >= probe_limit) return next;
+    if (st.longest_probe >= probe_limit) return next;
     return null;
 }
 

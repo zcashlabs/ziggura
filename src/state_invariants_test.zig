@@ -275,6 +275,10 @@ test "state_invariants: deliberate mutations detect every error class and Produc
             cell.value.height = 3;
             try testing.expectError(error.IllegalHeight, inv.check(&host));
             cell.value.height = 1;
+            const ordinal = cell.ordinal;
+            cell.ordinal = 255;
+            try testing.expectError(error.IndexCorrupt, inv.check(&host));
+            cell.ordinal = ordinal;
             const saved_tag = cell.key[0];
             cell.key[0] = 10;
             try testing.expectError(error.IndexCorrupt, inv.check(&host));

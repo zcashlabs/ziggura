@@ -484,7 +484,7 @@ test "index_resize: ProbeLimit recovery doubles table and breaks collision chain
     const keys = find_keys_at_slot(129, 0, 255, 0x77);
     const coin: index.Coin = .{ .amount = 5, .height = 1, .coinbase = false, .script = "" };
 
-    // Fill 128 colliding keys at home slot 0 -> probe window [0..127] completely full.
+    // Use all 128 probe positions for home slot zero.
     try active.begin(active.stamp);
     for (keys[0..128]) |k| try active.insert(k, coin);
     active.publish(@splat(1));

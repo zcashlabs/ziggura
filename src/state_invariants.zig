@@ -41,7 +41,7 @@ const sprout_tree = @import("sprout_tree.zig");
 
 const none: u32 = std.math.maxInt(u32);
 const max_avl_depth: u32 = 40;
-const max_probes: u32 = 128;
+const max_probes = idx.max_probes;
 
 comptime {
     assert(max_avl_depth == 40);
@@ -364,12 +364,15 @@ fn safe_index_locate(index: *const idx.Index, key: *const idx.Key) ?u32 {
     const bound = @min(index.table.len, max_probes);
     var i: usize = 0;
     while (i < bound) : (i += 1) {
-        const slot = (hash +% @as(u32, @intCast(i))) & mask;
+        const slot = idx.probe_slot(hash, mask, i);
         const cell = &index.table[slot];
         switch (cell.tag) {
             .empty => return null,
             .erased => {},
-            .present => if (std.mem.eql(u8, &cell.key, key)) return slot,
+            .present => if (std.mem.eql(u8, &cell.key, key)) {
+                if (cell.ordinal != i) return null;
+                return slot;
+            },
         }
     }
     assert(i == bound);

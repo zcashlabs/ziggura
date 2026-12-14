@@ -52,7 +52,7 @@ pub const op_checkpqsigadd: u8 = bonsai.op_checkpqsigadd;
 const pool_capacity: u16 = @intCast(max_stack_depth + 4);
 const max_num_size_default: u8 = 4;
 const max_num_size_locktime: u8 = 5;
-const max_probes: u32 = 128;
+const max_probes = idx.max_probes;
 
 // Static read-only 1-byte payloads for OP_1NEGATE (index 0) and OP_1..OP_16 (indices 1..16).
 const small_int_bytes = [17]u8{
@@ -303,7 +303,7 @@ pub const PqTable = struct {
         const hash: u32 = @truncate(std.hash.Wyhash.hash(0, key));
         var empty: ?u32 = null;
         for (0..@min(self.table.len, max_probes)) |i| {
-            const slot = (hash +% @as(u32, @intCast(i))) & mask;
+            const slot = idx.probe_slot(hash, mask, i);
             const cell = self.at(slot, overlay);
             switch (cell.tag) {
                 .empty => return .{ .slot = empty orelse slot, .found = false },
