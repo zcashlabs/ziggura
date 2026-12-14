@@ -24,7 +24,7 @@
 //! - PQ UTXO namespace `9` and `34`-byte lock payload: draft ZIP 273 (MIT).
 //! - BLAKE2b-256 (`std.crypto.hash.blake2.Blake2b256`, Zig stdlib, MIT) with
 //!   personalization `"ZcashUtxoEntry01"` per `src/state/utxo.zig`.
-//! - Clean-room Zig implementation for `zakura-zig`. Zero wall clock; one startup alloc.
+//! - Clean-room Zig implementation for `ziggura`. Zero wall clock; one startup alloc.
 
 const std = @import("std");
 const assert = std.debug.assert;

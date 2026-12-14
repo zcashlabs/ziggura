@@ -219,7 +219,7 @@ def run(binary, root, sockets, exhaustive):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bin", type=Path, default=ROOT / "zig-out/bin/zakura-zig")
+    parser.add_argument("--bin", type=Path, default=ROOT / "zig-out/bin/ziggura")
     parser.add_argument("--sockets", action="store_true", help="add a loopback branch switch")
     parser.add_argument("--all-cuts", action="store_true", help="test every staged byte prefix")
     args = parser.parse_args()

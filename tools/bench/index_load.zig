@@ -4,7 +4,7 @@
 //! The remaining load is a stress case. It is not a count of historical Sapling spends.
 const std = @import("std");
 const assert = std.debug.assert;
-const index = @import("zakura").state.index;
+const index = @import("ziggura").state.index;
 const zero: index.Hash = @splat(0);
 const orchard = 50_480_873;
 const ironwood = 1_050_414;

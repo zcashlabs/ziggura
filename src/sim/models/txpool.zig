@@ -24,7 +24,7 @@
 //!   preserving exact `FailureClass` (Zeller & Hildebrandt 2002).
 //! - Zcash v4/v5/v6 wire formats, ZIP 203 expiry threshold (`500_000_000`), and
 //!   ZIP 239/244/229 `WtxId` digests: Zcash Protocol Specification (CC-BY-SA-4.0 / MIT).
-//! - Clean-room Zig implementation for `zakura-zig`. Zero wall-clock reads; one startup
+//! - Clean-room Zig implementation for `ziggura`. Zero wall-clock reads; one startup
 //!   workspace allocation per `run`, zero heap allocations in hot paths.
 
 const std = @import("std");

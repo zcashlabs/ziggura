@@ -120,7 +120,7 @@ def check_fingerprints(binary, chains, tip):
 
 def check_dir_hygiene(node_dirs):
     for node_dir in node_dirs:
-        assert not list(node_dir.glob(".zakura-rpc-*")), node_dir
-        keys = list(node_dir.glob(".zakura-node-*.key"))
+        assert not list(node_dir.glob(".ziggura-rpc-*")), node_dir
+        keys = list(node_dir.glob(".ziggura-node-*.key"))
         assert len(keys) == 1, (node_dir, keys)
         assert stat.S_IMODE(keys[0].stat().st_mode) == 0o600, keys[0]

@@ -159,13 +159,13 @@ def exercise(binary, root, count, profile):
         assert importer.call("submitblock", new[3]) is None
         query_tip(importer, count + 8, new[2])
     assert new[2] in invoke(binary, "status", follower)
-    assert not list(root.glob(".zakura-rpc-*"))
+    assert not list(root.glob(".ziggura-rpc-*"))
     print(f"PASS restart, cookie rotation, submitblock, height {count + 8}", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bin", type=Path, default=Path("zig-out/bin/zakura-zig"))
+    parser.add_argument("--bin", type=Path, default=Path("zig-out/bin/ziggura"))
     parser.add_argument("--count", type=int, default=111, choices=range(1, 257), metavar="N")
     parser.add_argument("--modern", action="store_true")
     args = parser.parse_args()

@@ -2,7 +2,7 @@
 """Compare the CLI, fault traces and storage on native and emulated Linux CPUs.
 
 Build a second binary with tools/zig build -Dtarget=aarch64-linux -Doptimize=ReleaseSafe
--p .lab/arm, then pass --guest .lab/arm/bin/zakura-zig --emulator qemu-aarch64-static.
+-p .lab/arm, then pass --guest .lab/arm/bin/ziggura --emulator qemu-aarch64-static.
 The script never installs an emulator, registers a kernel handler or uses a socket.
 """
 import argparse
@@ -77,7 +77,7 @@ def exchange(native, guest, root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bin", type=Path, default=ROOT / "zig-out/bin/zakura-zig")
+    parser.add_argument("--bin", type=Path, default=ROOT / "zig-out/bin/ziggura")
     parser.add_argument("--guest", type=Path, required=True)
     parser.add_argument("--emulator", required=True)
     parser.add_argument("--full", action="store_true", help="also check the Mainnet NU7 recording")

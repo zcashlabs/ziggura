@@ -45,8 +45,8 @@ def check_pins(binary, root, profile):
             elapsed = time.monotonic() - started
             print(f"PASS followed 6 new blocks after restart in {elapsed:.2f} s", flush=True)
 
-    assert len(list(root.glob(".zakura-node-*.key"))) == 3
-    for key in root.glob(".zakura-node-*.key"):
+    assert len(list(root.glob(".ziggura-node-*.key"))) == 3
+    for key in root.glob(".ziggura-node-*.key"):
         assert stat.S_IMODE(key.stat().st_mode) == 0o600
     left = run(binary, "fingerprint", a, network=profile)
     assert left == run(binary, "fingerprint", b, network=profile)
@@ -55,7 +55,7 @@ def check_pins(binary, root, profile):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bin", type=Path, default=Path("zig-out/bin/zakura-zig"))
+    parser.add_argument("--bin", type=Path, default=Path("zig-out/bin/ziggura"))
     parser.add_argument("--modern", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="zig-pin-") as work:

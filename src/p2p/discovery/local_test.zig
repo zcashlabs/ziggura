@@ -65,7 +65,7 @@ test "loopback record verifies across networks and leaves identity file intact" 
     var key_name_buf: [64]u8 = undefined;
     const key_name = try std.fmt.bufPrintZ(
         &key_name_buf,
-        ".zakura-node-{x}.key",
+        ".ziggura-node-{x}.key",
         .{&binding.journal_id},
     );
     var key_before: [92]u8 = undefined;

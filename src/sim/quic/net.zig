@@ -7,7 +7,7 @@
 //! Provenance:
 //! - Datagram size bounds match `src/quic/packets.zig` (`mtu = 1200`) and RFC 9000
 //!   Section 14 (IETF Trust Legal Provisions / Simplified BSD License).
-//! - Clean-room Zig implementation for `zakura-zig` TigerStyle fault simulation.
+//! - Clean-room Zig implementation for `ziggura` TigerStyle fault simulation.
 
 const std = @import("std");
 const assert = std.debug.assert;

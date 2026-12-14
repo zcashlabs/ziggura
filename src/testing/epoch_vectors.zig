@@ -18,7 +18,7 @@
 //! - Every expected value in `mainnet_epochs`, `testnet_epochs`, `subsidy_boundaries`, and
 //!   `real_blocks` carries an explicit `Provenance` tag identifying its independent source
 //!   (`protocol_spec`, `zip_spec`, `zcashd_fixture`, or `zref_fixture`). Expected values are
-//!   never derived by invoking local `zakura-zig` functions.
+//!   never derived by invoking local `ziggura` functions.
 //! - Zero heap allocation, zero I/O, zero recursion, zero floats in core; bounded buffers and
 //!   explicit fail-closed error sets throughout.
 

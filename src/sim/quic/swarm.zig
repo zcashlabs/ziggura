@@ -31,7 +31,7 @@
 //!
 //! Provenance & licenses:
 //! - Multi-peer hub admission, port discrimination, round-robin `next()`, and expiry semantics
-//!   exercise local `src/daemon/udp/hub.zig` (`Core(node.Trial)`, zakura-zig).
+//!   exercise local `src/daemon/udp/hub.zig` (`Core(node.Trial)`, ziggura).
 //! - Host initialization, regtest mining, journal restart, and differential checks follow
 //!   `src/sim/network.zig` and `src/sim/quic/root.zig`; bounded retries use
 //!   `src/quic/reconnect.zig`.

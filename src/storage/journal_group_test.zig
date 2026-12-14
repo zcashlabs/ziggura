@@ -2,7 +2,7 @@
 //! for `journal.Journal(Store).append_group` and `RecordKind.extension` (`ZIGAPPD1`).
 //!
 //! Provenance & licensing:
-//!   - Original clean-room Zig test suite for `zakura-zig`.
+//!   - Original clean-room Zig test suite for `ziggura`.
 //!   - Reuses `src/storage/journal.zig` v1 on-disk framing, `src/consensus/block.zig` /
 //!     `src/chain/transaction.zig`,
 //!     and runtime `fixtures/nu7.zref` via `src/audit/reference.zig` in tests only.

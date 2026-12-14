@@ -122,7 +122,7 @@ def sync_peers(binary, root, profile, chain, height, expected):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bin", type=Path, default=Path("zig-out/bin/zakura-zig"))
+    parser.add_argument("--bin", type=Path, default=Path("zig-out/bin/ziggura"))
     parser.add_argument("--mainnet", type=Path, default=Path("fixtures/main-400.bin"))
     parser.add_argument("--modern-only", action="store_true")
     parser.add_argument("--sockets", action="store_true")

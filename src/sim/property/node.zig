@@ -10,8 +10,8 @@
 //! Provenance:
 //! - PRNG: `seed.Random` (SplitMix64, Steele et al. 2014, public domain / CC0).
 //! - Regtest v4 block framing & MTP timestamp clamping: Zcash Protocol Specification
-//!   (CC-BY-SA-4.0) / `src/node/regtest/root.zig` (local `zakura-zig`).
-//! - Clean-room Zig implementation for `zakura-zig`. Zero wall clock; zero hot-path alloc.
+//!   (CC-BY-SA-4.0) / `src/node/regtest/root.zig` (local `ziggura`).
+//! - Clean-room Zig implementation for `ziggura`. Zero wall clock; zero hot-path alloc.
 
 const std = @import("std");
 const assert = std.debug.assert;

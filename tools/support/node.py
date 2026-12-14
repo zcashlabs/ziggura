@@ -12,7 +12,7 @@ import time
 
 HOST = "127.0.0.1"
 LIMIT = 25
-READY = re.compile(r"daemon 127\.0\.0\.1 p2p (\d+) rpc (\d+) cookie (\.zakura-rpc-[a-f0-9]+) quic (\d+) ([a-f0-9]{64})")
+READY = re.compile(r"daemon 127\.0\.0\.1 p2p (\d+) rpc (\d+) cookie (\.ziggura-rpc-[a-f0-9]+) quic (\d+) ([a-f0-9]{64})")
 
 
 def run(binary, command, chain, *args, check=True, network="regtest"):

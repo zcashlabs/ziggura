@@ -61,7 +61,7 @@ pub const max_upgrades: u32 = 12;
 /// Software version matching `src/cli/root.zig` (`0.1.0`) in Zcash numeric client-version format.
 pub const client_version: u64 = 10_000;
 pub const client_build = "v0.1.0-dev";
-pub const client_subversion = "/zakura-zig:0.1.0/";
+pub const client_subversion = "/ziggura:0.1.0/";
 pub const protocol_version: u32 = peer.local_version;
 
 const UpgradeSpec = struct {

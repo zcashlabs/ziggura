@@ -77,7 +77,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--zakurad", type=Path, required=True)
     parser.add_argument("--payments", type=Path, required=True)
-    parser.add_argument("--bin", type=Path, default=Path("zig-out/bin/zakura-zig"))
+    parser.add_argument("--bin", type=Path, default=Path("zig-out/bin/ziggura"))
     parser.add_argument("--quic", action="store_true")
     parser.add_argument("--discover", action="store_true")
     parser.add_argument("--propagate", action="store_true")

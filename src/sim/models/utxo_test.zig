@@ -2,7 +2,7 @@
 //! and seeded property tests for `src/sim/models/utxo.zig`.
 //!
 //! Provenance & licenses:
-//! - Clean-room Zig test suite for `zakura-zig`.
+//! - Clean-room Zig test suite for `ziggura`.
 //! - Independently verifies BLAKE2b-256 (`"ZcashUtxoEntry01"`) modular `u256` commitments,
 //!   Bitcoin Core / `zcashd` `GetBogoSize` (`50 + script.len`, MIT), and ZIP 273 namespace `9`
 //!   (`34`-byte PQ lock, MIT).

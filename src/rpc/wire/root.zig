@@ -868,7 +868,7 @@ test "all 14 Zcash RPC reply encoders produce valid canonical JSON" {
     }};
     const peers = [_]PeerInfo{.{
         .addr = "127.0.0.1:8233",
-        .subver = "/zakura-zig:0.1.0/",
+        .subver = "/ziggura:0.1.0/",
         .version = 170_200,
         .inbound = false,
         .starting_height = 3_543_405,
@@ -909,7 +909,7 @@ test "all 14 Zcash RPC reply encoders produce valid canonical JSON" {
         .{ .node_info = .{
             .version = 100,
             .build = "v0.1.0",
-            .subversion = "/zakura-zig:0.1.0/",
+            .subversion = "/ziggura:0.1.0/",
             .protocol_version = 170_200,
             .blocks = 3_543_691,
             .connections = 1,

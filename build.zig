@@ -8,7 +8,7 @@ pub fn build(b: *std.Build) void {
     }
 
     const node = b.addExecutable(.{
-        .name = "zakura-zig",
+        .name = "ziggura",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .optimize = optimize,
@@ -89,7 +89,7 @@ fn index_load(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
 ) void {
-    const library = b.addModule("zakura", .{
+    const library = b.addModule("ziggura", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
@@ -100,7 +100,7 @@ fn index_load(
             .root_source_file = b.path("tools/bench/index_load.zig"),
             .optimize = optimize,
             .target = target,
-            .imports = &.{.{ .name = "zakura", .module = library }},
+            .imports = &.{.{ .name = "ziggura", .module = library }},
         }),
     });
     const load = b.step("index-load", "Exercise a production-size index (about 11 GiB)");

@@ -15,7 +15,7 @@
 //!       * Final-size immutability / `FINAL_SIZE_ERROR` (RFC 9000 §4.5)
 //!       * Conflicting overlapping data -> `PROTOCOL_VIOLATION` (RFC 9000 §2.2)
 //!       * CRYPTO streams forbid FIN and RESET_STREAM (RFC 9000 §7.5, §19.6)
-//!   - Original clean-room Zig implementation for `zakura-zig`. No sockets or packet framing.
+//!   - Original clean-room Zig implementation for `ziggura`. No sockets or packet framing.
 
 const std = @import("std");
 const assert = std.debug.assert;

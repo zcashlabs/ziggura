@@ -13,7 +13,7 @@
 //!   - Regtest blocks `src/testdata/regtest/regtest-0.bin`..`regtest-6.bin` and runtime test
 //!     fixture
 //!     `fixtures/nu7.zref` (loaded via `reference.zig` in tests only) are local project vectors.
-//!   - Original clean-room Zig implementation for `zakura-zig`. Zero sockets or global state.
+//!   - Original clean-room Zig implementation for `ziggura`. Zero sockets or global state.
 
 const std = @import("std");
 const assert = std.debug.assert;

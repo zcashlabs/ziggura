@@ -18,7 +18,7 @@
 //!     * PTO probe selection & late-ACK idempotency (RFC 9002 §6.2.4)
 //!     * Transport parameter stream limits `bidi_local` vs `bidi_remote` (RFC 9000 §18.2)
 //!     * Stream & flow-control frame validation (RFC 9000 §19.4–§19.14)
-//! - Clean-room Zig implementation for `zakura-zig`. Fail closed; atomic error handling.
+//! - Clean-room Zig implementation for `ziggura`. Fail closed; atomic error handling.
 
 const std = @import("std");
 const assert = std.debug.assert;

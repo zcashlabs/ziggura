@@ -28,7 +28,7 @@
 //! - Outbound QUIC lifecycle, anti-amplification compatibility, and timeout bounds align with
 //!   local `src/quic/connection.zig`, `src/daemon/udp/hub.zig`, `src/p2p/peers/book.zig`,
 //!   `src/p2p/v2/link/root.zig`,
-//!   `src/p2p/v2/relay/link.zig`, and `src/node/service.zig` (zakura-zig).
+//!   `src/p2p/v2/relay/link.zig`, and `src/node/service.zig` (ziggura).
 //! - QUIC v1 connection close, idle expiry, and `PING` keepalive follow IETF RFC 9000
 //!   (May 2021, IETF Trust Legal Provisions / Simplified BSD License).
 //! - Zakura `p2p-v2/5` authenticated `NodeId` pinning and `cap_tx_relay` negotiation follow

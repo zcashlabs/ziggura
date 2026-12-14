@@ -18,7 +18,7 @@
 //! - Regtest / Modern Regtest block construction & PoW work: Zcash Protocol Specification
 //!   (CC-BY-SA-4.0 / MIT), `src/node/regtest/root.zig`, `src/node/regtest/modern.zig`,
 //!   `src/consensus/pow.zig`.
-//! - Clean-room Zig implementation for `zakura-zig`. Zero wall-clock reads, zero recursion,
+//! - Clean-room Zig implementation for `ziggura`. Zero wall-clock reads, zero recursion,
 //!   one startup `Runner` allocation per `run`, zero hot-path allocations.
 
 const std = @import("std");

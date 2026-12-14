@@ -111,7 +111,7 @@ def exercise(binary, chain):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bin", type=Path, default=Path("zig-out/bin/zakura-zig"))
+    parser.add_argument("--bin", type=Path, default=Path("zig-out/bin/ziggura"))
     parser.add_argument("--source", type=Path, help="copy an existing Regtest fixture")
     args = parser.parse_args()
     binary = args.bin.resolve(strict=True)

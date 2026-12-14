@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Repeatable verification driver for zakura-zig. Stdlib only, offline by default.
+"""Repeatable verification driver for ziggura. Stdlib only, offline by default.
 
 Default offline stages:
   1. `tools/zig build check --summary all -Doptimize=ReleaseSafe -jN`
@@ -131,7 +131,7 @@ def compare_deterministic(rel_bin, dbg_bin, cli_args):
 
 def check_help(rel_bin, dbg_bin):
     usage = run_captured([rel_bin])
-    assert usage.startswith("zakura-zig ") and "PEER is a loopback port" in usage
+    assert usage.startswith("ziggura ") and "PEER is a loopback port" in usage
     for binary in (rel_bin, dbg_bin):
         for args in ([], ["-h"], ["--help"]):
             assert run_captured([binary, *args]) == usage
@@ -188,8 +188,8 @@ def run_builds(jobs):
     run_checked([ZIG, "build", "check", "--summary", "all", "-Doptimize=ReleaseSafe", jflag])
     run_checked([ZIG, "build", "-p", RELEASE_PREFIX, "-Doptimize=ReleaseSafe", jflag])
     run_checked([ZIG, "build", "-p", DEBUG_PREFIX, "-Doptimize=Debug", jflag])
-    rel_bin = RELEASE_PREFIX / "bin/zakura-zig"
-    dbg_bin = DEBUG_PREFIX / "bin/zakura-zig"
+    rel_bin = RELEASE_PREFIX / "bin/ziggura"
+    dbg_bin = DEBUG_PREFIX / "bin/ziggura"
     for binary in (rel_bin, dbg_bin):
         if not binary.is_file():
             print(f"FAIL expected built binary missing: {binary}", file=sys.stderr, flush=True)
@@ -209,7 +209,7 @@ def run_builds(jobs):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
-        description="Repeatable verification driver for zakura-zig (offline by default).",
+        description="Repeatable verification driver for ziggura (offline by default).",
         epilog=(
             "Default offline run: zig build check (ReleaseSafe), build ReleaseSafe + Debug "
             "under .lab/, stack_check.py on x86_64 Linux Debug, and deterministic smoke "

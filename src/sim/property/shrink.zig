@@ -4,7 +4,7 @@
 //! - Two-phase minimization inspired by delta debugging (Zeller & Hildebrandt 2002,
 //!   binary chunk range removal) followed by per-operation argument simplification
 //!   and a final cleanup pass (QuickCheck / Hypothesis shrink-toward-zero ordering).
-//! - Original clean-room Zig implementation for `zakura-zig`. Zero heap allocation,
+//! - Original clean-room Zig implementation for `ziggura`. Zero heap allocation,
 //!   zero recursion, zero wall-clock reads, strictly bounded evaluation budget.
 //! - A shrink candidate is accepted ONLY when re-evaluation reproduces the EXACT same
 //!   `FailureClass` as the original counterexample (never sliding across failure classes).

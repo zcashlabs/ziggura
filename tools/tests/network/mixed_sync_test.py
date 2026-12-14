@@ -85,7 +85,7 @@ def exercise(binary, writer, dest, command, fork):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bin", type=Path, default=Path("zig-out/bin/zakura-zig"))
+    parser.add_argument("--bin", type=Path, default=Path("zig-out/bin/ziggura"))
     binary = parser.parse_args().bin.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="zig-mixed-sync-") as work:
         root = Path(work)

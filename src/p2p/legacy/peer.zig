@@ -149,7 +149,7 @@ pub const Session = struct {
             .addr_recv = self.config.remote,
             .addr_from = local,
             .nonce = self.config.nonce,
-            .user_agent = "/zakura-zig:0.1.0/",
+            .user_agent = "/ziggura:0.1.0/",
             .start_height = self.config.height,
             .relay = self.config.relay,
         };

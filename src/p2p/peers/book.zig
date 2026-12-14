@@ -8,7 +8,7 @@
 //! with BLAKE2b-256 integrity checks. Zero sockets, zero file I/O, zero heap allocation.
 //!
 //! Provenance & licenses:
-//! - Deterministic SplitMix64 backoff jitter reuses `src/common/seed.zig` (zakura-zig).
+//! - Deterministic SplitMix64 backoff jitter reuses `src/common/seed.zig` (ziggura).
 //! - Network selection matches `src/chain/rules.zig`; 32-byte authenticated `NodeId` matches
 //!   `src/quic/tls/auth.zig` (`ID-9`, `zakura-quic` v3.0.0, MIT OR Apache-2.0).
 //! - Address validation and canonical snapshot codec live in `src/p2p/peers/address.zig` and

@@ -157,7 +157,7 @@ def daemon(args, log, work):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bin", type=Path, default=ROOT / "zig-out/bin/zakura-zig")
+    parser.add_argument("--bin", type=Path, default=ROOT / "zig-out/bin/ziggura")
     parser.add_argument("--strace", default="strace")
     parser.add_argument("--sockets", action="store_true", help="include a loopback daemon")
     args = parser.parse_args()

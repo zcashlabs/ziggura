@@ -136,7 +136,7 @@ def exercise(binary, root, discover):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bin", type=Path, default=Path("zig-out/bin/zakura-zig"))
+    parser.add_argument("--bin", type=Path, default=Path("zig-out/bin/ziggura"))
     parser.add_argument("--discover", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="zig-propagation-") as work:

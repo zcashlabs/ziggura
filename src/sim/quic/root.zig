@@ -10,7 +10,7 @@
 //!
 //! Provenance & licenses:
 //! - Host initialization, regtest block generation, journal restart, and full ledger/
-//!   journal convergence comparison follow `src/sim/network.zig` (zakura-zig).
+//!   journal convergence comparison follow `src/sim/network.zig` (ziggura).
 //! - Live QUIC handshake, anti-amplification allowance, and `p2p-v2/5` link pumping
 //!   mirror `src/daemon/udp/client.zig` and `src/daemon/udp/serve.zig` without OS sockets.
 //! - QUIC v1 packet drop, retransmission, PTO, and handshake confirmation semantics

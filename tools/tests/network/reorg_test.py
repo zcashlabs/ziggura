@@ -56,7 +56,7 @@ def exercise(binary, root, profile, quic):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bin", type=Path, default=Path("zig-out/bin/zakura-zig"))
+    parser.add_argument("--bin", type=Path, default=Path("zig-out/bin/ziggura"))
     parser.add_argument("--modern", action="store_true")
     parser.add_argument("--quic", action="store_true")
     args = parser.parse_args()

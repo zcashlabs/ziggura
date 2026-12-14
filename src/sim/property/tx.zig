@@ -9,7 +9,7 @@
 //! Provenance:
 //! - Wire formats: Zcash Protocol Specification §7.1–§7.4, ZIP 225 (v5), ZIP 229 (v6), MIT.
 //! - PRNG: `seed.Random` (SplitMix64, Steele et al. 2014, public domain / CC0).
-//! - Clean-room Zig implementation for `zakura-zig`. Zero heap allocation in hot paths.
+//! - Clean-room Zig implementation for `ziggura`. Zero heap allocation in hot paths.
 
 const std = @import("std");
 const assert = std.debug.assert;

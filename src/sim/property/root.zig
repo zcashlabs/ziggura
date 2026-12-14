@@ -11,7 +11,7 @@
 //! - PRNG: `seed.Random` (SplitMix64, Steele et al. 2014, public domain / CC0).
 //! - Shrinking strategy: bounded delta-debugging range removal + argument simplification
 //!   preserving exact `FailureClass` (Zeller & Hildebrandt 2002).
-//! - Clean-room Zig implementation for `zakura-zig`. Zero wall-clock reads; one startup
+//! - Clean-room Zig implementation for `ziggura`. Zero wall-clock reads; one startup
 //!   workspace allocation per `run` call, zero allocations in hot paths.
 
 const std = @import("std");

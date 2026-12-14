@@ -23,7 +23,7 @@
 //! Provenance & licenses:
 //! - Loopback Initial admission, anti-amplification, and single-peer serving flow adapted from
 //!   local `src/daemon/udp/serve.zig`, `src/quic/listener.zig`, `src/quic/transport.zig`, and
-//!   `src/p2p/v2/link/root.zig` (zakura-zig).
+//!   `src/p2p/v2/link/root.zig` (ziggura).
 //! - QUIC v1 connection close, idle expiry, and Initial packet sizing follow IETF RFC 9000
 //!   (May 2021, IETF Trust Legal Provisions / Simplified BSD License).
 //! - Zakura `p2p-v2/5` control close codes and sync semantics follow `zakura-quic` v3.0.0 and

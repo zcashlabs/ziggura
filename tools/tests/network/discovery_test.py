@@ -91,7 +91,7 @@ def exercise(binary, chain):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bin", type=Path, default=Path("zig-out/bin/zakura-zig"))
+    parser.add_argument("--bin", type=Path, default=Path("zig-out/bin/ziggura"))
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="zig-discovery-") as work:
         exercise(args.bin.resolve(strict=True), Path(work) / "chain")

@@ -20,7 +20,7 @@
 //!     with zero copies and exact pointer identity (`slice.ptr == backing.ptr + start`).
 //!
 //! Provenance & licensing:
-//!   - Original clean-room Zig implementation for `zakura-zig`. Block body size limit
+//!   - Original clean-room Zig implementation for `ziggura`. Block body size limit
 //!     `codec.max_block` (2,000,000 bytes) follows the Zcash Protocol Specification §7.1
 //!     (Electric Coin Company, CC-BY-SA-4.0 / Zcash ZIPs MIT).
 

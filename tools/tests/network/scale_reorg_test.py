@@ -97,7 +97,7 @@ def exercise(binary, root, source, count, quic):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bin", type=Path, default=Path("zig-out/bin/zakura-zig"))
+    parser.add_argument("--bin", type=Path, default=Path("zig-out/bin/ziggura"))
     parser.add_argument("--quic", action="store_true")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--source", type=Path, help="copy an idle private Regtest journal")

@@ -102,7 +102,7 @@ fn cookie_file(dir: std.fs.Dir, auth: *rpc.Cookie, buf: *[64]u8) ![]const u8 {
     auth.init(seed);
     var suffix: [12]u8 = undefined;
     std.crypto.random.bytes(&suffix);
-    const path = try std.fmt.bufPrint(buf, ".zakura-rpc-{s}", .{
+    const path = try std.fmt.bufPrint(buf, ".ziggura-rpc-{s}", .{
         std.fmt.bytesToHex(suffix, .lower),
     });
     const file = try dir.createFile(path, .{ .exclusive = true, .mode = 0o600 });

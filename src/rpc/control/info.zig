@@ -21,7 +21,7 @@ const map_json_error = types.map_json_error;
 
 /// Software version metadata matching `src/cli/root.zig` and `src/rpc/query/root.zig`.
 pub const client_version: u64 = 10_000;
-pub const client_subversion = "/zakura-zig:0.1.0/";
+pub const client_subversion = "/ziggura:0.1.0/";
 pub const protocol_version: u32 = peer.local_version;
 
 /// Verified live mempool telemetry (`getmempoolinfo`).

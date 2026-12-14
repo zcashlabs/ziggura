@@ -3,4 +3,4 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 LAB = ROOT / ".lab"
-BINARY = ROOT / "zig-out/bin/zakura-zig"
+BINARY = ROOT / "zig-out/bin/ziggura"

@@ -18,7 +18,7 @@
 //!   `src/p2p/propagation/block.zig`,
 //!   `src/wire/propagation/wire.zig`, `src/p2p/propagation/seeds.zig`,
 //!   `src/wire/propagation/commitment.zig` (MIT OR Apache-2.0).
-//! - Clean-room Zig test suite for `zakura-zig`. Zero sockets, zero wall-clock reads.
+//! - Clean-room Zig test suite for `ziggura`. Zero sockets, zero wall-clock reads.
 
 const std = @import("std");
 const testing = std.testing;

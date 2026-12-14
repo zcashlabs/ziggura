@@ -17,7 +17,7 @@
 //! - BLAKE2b-256 integrity hashing follows IETF RFC 7693 (November 2015, IETF Trust /
 //!   Simplified BSD License) via Zig standard library `std.crypto.hash.blake2.Blake2b256`.
 //! - Network enum and `NodeId` semantics match `src/chain/rules.zig` and `src/quic/tls/auth.zig`
-//!   (zakura-zig).
+//!   (ziggura).
 
 const std = @import("std");
 const assert = std.debug.assert;

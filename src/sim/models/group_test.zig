@@ -5,7 +5,7 @@
 //! Provenance & licenses:
 //! - Mainnet blocks 1..9 (`src/testdata/main-*.bin`), modern Regtest NU7/NU8 fixture
 //!   (`src/testdata/regtest/regtest-nu8.bin`), and runtime `fixtures/nu7.zref` via
-//!   `src/audit/reference.zig`: local `zakura-zig` test vectors.
+//!   `src/audit/reference.zig`: local `ziggura` test vectors.
 
 const std = @import("std");
 const assert = std.debug.assert;

@@ -218,7 +218,7 @@ def exercise(binary, ref, root, quic, rows):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bin", type=Path, default=ROOT / "zig-out/bin/zakura-zig")
+    parser.add_argument("--bin", type=Path, default=ROOT / "zig-out/bin/ziggura")
     parser.add_argument("--zakurad", type=Path, required=True)
     parser.add_argument("--quic", action="store_true", help="use QUIC and let Zig mine block 102")
     args = parser.parse_args()

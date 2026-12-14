@@ -27,7 +27,7 @@
 //!     (IETF Trust Legal Provisions / Simplified BSD License).
 //!   - Wire framing uses `quic_wire_frame.zig` / `quic_wire_varint.zig`; inbound reassembly
 //!     uses `reassembly.zig`; deterministic test schedules use `seed.zig` (SplitMix64,
-//!     Steele et al. 2014, public domain / CC0). Clean-room Zig implementation for `zakura-zig`.
+//!     Steele et al. 2014, public domain / CC0). Clean-room Zig implementation for `ziggura`.
 
 const std = @import("std");
 const assert = std.debug.assert;

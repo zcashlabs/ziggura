@@ -19,9 +19,9 @@ pub const Binding = struct {
     journal_id: journal.JournalId,
 
     fn name(self: Binding, dst: *[64]u8) ![:0]const u8 {
-        const path = try std.fmt.bufPrintZ(dst, ".zakura-node-{x}.key", .{&self.journal_id});
+        const path = try std.fmt.bufPrintZ(dst, ".ziggura-node-{x}.key", .{&self.journal_id});
         assert(self.journal_id.len == 16);
-        assert(path.len == 49);
+        assert(path.len == 50);
         return path;
     }
 
@@ -81,7 +81,7 @@ fn install(dir: Dir, path: [:0]const u8, binding: Binding, random: std.Random) !
     var nonce: [16]u8 = undefined;
     random.bytes(&nonce);
     var buf: [64]u8 = undefined;
-    const temp = try std.fmt.bufPrintZ(&buf, ".zakura-key-{x}.tmp", .{&nonce});
+    const temp = try std.fmt.bufPrintZ(&buf, ".ziggura-key-{x}.tmp", .{&nonce});
     assert(!std.mem.eql(u8, temp, path));
     const file = try dir.createFile(temp, .{ .exclusive = true, .mode = 0o600 });
     defer file.close();

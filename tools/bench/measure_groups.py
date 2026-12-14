@@ -70,7 +70,7 @@ def exercise(binary, root, blocks, group, trials):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bin", type=Path, default=Path("zig-out/bin/zakura-zig"))
+    parser.add_argument("--bin", type=Path, default=Path("zig-out/bin/ziggura"))
     parser.add_argument("--blocks", type=int, default=4096)
     parser.add_argument("--group", type=int, default=128)
     parser.add_argument("--trials", type=int, choices=range(2, 13, 2), default=6)

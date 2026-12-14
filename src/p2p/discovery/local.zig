@@ -49,7 +49,7 @@ const seq_seal_domain = "ZakuraDiscSeqV01";
 const seq_header_bytes: usize = 8 + 4 + 32;
 const seq_payload_bytes: usize = seq_header_bytes + 8;
 pub const seq_file_bytes: usize = seq_payload_bytes + 32;
-pub const seq_filename_len: usize = 17 + 64 + 4;
+pub const seq_filename_len: usize = 18 + 64 + 4;
 const SeqRecord = [seq_file_bytes]u8;
 
 comptime {
@@ -60,7 +60,7 @@ comptime {
     assert(seq_magic.len == 8);
     assert(seq_seal_domain.len == 16);
     assert(seq_file_bytes == 84);
-    assert(seq_filename_len == 85);
+    assert(seq_filename_len == 86);
 }
 
 /// Explicit fail-closed error set for local discovery record lifecycle and sequence storage.
@@ -292,9 +292,9 @@ pub fn is_record_fresh(expires: u64, now_seconds: u64, lead_secs: u64) bool {
     return expires > threshold;
 }
 
-/// Formats the node-specific sequence filename `.zakura-disc-seq-<64-hex-node-id>.dat`.
+/// Formats the node-specific sequence filename `.ziggura-disc-seq-<64-hex-node-id>.dat`.
 pub fn sequence_filename(node_id: [32]u8, dst: *[96]u8) [:0]const u8 {
-    const path = std.fmt.bufPrintZ(dst, ".zakura-disc-seq-{x}.dat", .{&node_id}) catch unreachable;
+    const path = std.fmt.bufPrintZ(dst, ".ziggura-disc-seq-{x}.dat", .{&node_id}) catch unreachable;
     assert(path.len == seq_filename_len);
     assert(!std.mem.endsWith(u8, path, ".key"));
     return path;
@@ -440,7 +440,7 @@ fn store_sequence(
     var nonce: [16]u8 = undefined;
     random.bytes(&nonce);
     var tmp_buf: [64]u8 = undefined;
-    const temp = std.fmt.bufPrintZ(&tmp_buf, ".zakura-disc-seq-{x}.tmp", .{&nonce}) catch
+    const temp = std.fmt.bufPrintZ(&tmp_buf, ".ziggura-disc-seq-{x}.tmp", .{&nonce}) catch
         unreachable;
     assert(!std.mem.eql(u8, temp, path));
 

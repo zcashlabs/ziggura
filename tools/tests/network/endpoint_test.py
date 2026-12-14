@@ -127,7 +127,7 @@ def failover(binary, root, source):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bin", type=Path, default=Path("zig-out/bin/zakura-zig"))
+    parser.add_argument("--bin", type=Path, default=Path("zig-out/bin/ziggura"))
     binary = parser.parse_args().bin.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="zig-endpoint-") as directory:
         root = Path(directory)
