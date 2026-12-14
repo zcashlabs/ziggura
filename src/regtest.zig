@@ -37,6 +37,7 @@ pub const Error = c.Error || funding.Error || difficulty.Error || txpool.Error |
     TimestampLimit,
     InvalidPayout,
     BlockTooLarge,
+    UnsupportedBpCommitment,
 };
 
 pub const Params = struct {
@@ -44,6 +45,9 @@ pub const Params = struct {
     tag: u64,
     payout: []const u8 = &.{0x51},
     seconds: ?u32 = null,
+    /// Optional already-computed 32-byte BPv1 commitment hash `C` appended as one
+    /// zero-value canonical `OP_RETURN` output on modern NU7/NU8 coinbases only.
+    bp_commitment: ?[32]u8 = null,
 };
 
 /// Regtest serialized header size: 140 base bytes + 1 compact len + 36 solution bytes.
@@ -192,6 +196,7 @@ fn coinbase_v4(height: u32, amount: u64, params: Params, dst: []u8) Error![]cons
 
 pub fn candidate(parent: *const ledger.State, params: Params, out: []u8) Error![]const u8 {
     if (parent.chain.network != .regtest) return error.PrivateNetworkOnly;
+    if (params.bp_commitment != null) return error.UnsupportedBpCommitment;
     if (parent.chain.height >= funding.subsidy.max_height) return error.HeightOutOfRange;
     const height = parent.chain.height + 1;
     const subsidy = try funding.scheduled_subsidy(.regtest, height);
@@ -245,6 +250,7 @@ pub fn template(
     dst: []u8,
 ) Error![]const u8 {
     if (parent.chain.network != .regtest) return error.PrivateNetworkOnly;
+    if (params.bp_commitment != null) return error.UnsupportedBpCommitment;
     if (parent.chain.height >= funding.subsidy.max_height) return error.HeightOutOfRange;
     if (params.payout.len == 0 or params.payout.len > 64) return error.InvalidPayout;
 

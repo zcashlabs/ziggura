@@ -34,6 +34,7 @@ const txpool = @import("txpool.zig");
 const v7 = @import("v7.zig");
 const v7_bridge = @import("v7_bridge.zig");
 const modern_regtest = @import("modern_regtest.zig");
+const bp_commitment = @import("bp_commitment.zig");
 const regtest = @import("regtest.zig");
 
 const max_coinbase_bytes: u32 = 512;
@@ -190,6 +191,9 @@ fn prepare_block_context(
     const height = parent.chain.height + 1;
     const active = try modern_regtest.epoch(profile, height);
     if (!active.at_least(.nu6_3)) return error.InvalidConfig;
+    if (params.bp_commitment != null and !active.at_least(.nu7)) {
+        return error.UnsupportedBpCommitment;
+    }
     const parent_reserve = try resolve_parent_reserve(profile, parent);
     const reward = try modern_regtest.split(profile, height, parent_reserve);
     const spacing = try modern_regtest.target_spacing_s(profile, height);
@@ -545,8 +549,9 @@ fn encode_v6_coinbase(
     try w.int(u8, 8);
     try w.int(u64, params.tag);
     try w.int(u32, 0xffff_ffff);
-    // Transparent outputs: miner payout + any NU6.1 lockbox disbursement outputs.
-    try w.compact(1 + disb.len);
+    // Transparent outputs: miner payout, any NU6.1 disbursements, then optional BPv1 output.
+    const has_bp = params.bp_commitment != null;
+    try w.compact(1 + disb.len + @as(usize, @intFromBool(has_bp)));
     try w.int(u64, miner_amount);
     try w.compact(params.payout.len);
     try w.put(params.payout);
@@ -555,6 +560,12 @@ fn encode_v6_coinbase(
         try w.int(u64, item.amount);
         try w.compact(s.len);
         try w.put(s);
+    }
+    if (params.bp_commitment) |commit_hash| {
+        const bp_script = bp_commitment.commitment_script(commit_hash);
+        try w.int(u64, 0);
+        try w.compact(bp_script.len);
+        try w.put(&bp_script);
     }
     // Empty Sapling (spends=0, outputs=0), Orchard (0), Ironwood (0).
     try w.put(&.{ 0, 0, 0, 0 });
@@ -592,12 +603,13 @@ fn encode_v7_coinbase(
     const cb_delta: i64 = @intCast(cb_delta_i128);
     assert(-@as(i128, miner_amount) + cb_delta_i128 + @as(i128, gross_fees) == 0);
 
-    var trans_buf: [256]u8 = undefined;
+    var trans_buf: [320]u8 = undefined;
     const trans_bytes = try encode_v7_transparent(
         &trans_buf,
         miner_amount,
         params.payout,
         disb,
+        params.bp_commitment,
     );
     var cb_buf: [128]u8 = undefined;
     const cb_bytes = try encode_v7_coinbase_bundle(&cb_buf, height, block_subsidy, params.tag);
@@ -665,9 +677,10 @@ fn encode_v7_transparent(
     miner_amount: u64,
     payout: []const u8,
     disb: []const modern_regtest.LockboxDisbursement,
+    bp_commit: ?[32]u8,
 ) regtest.Error![]const u8 {
     assert(payout.len > 0 and payout.len <= 64);
-    const out_count: usize = 1 + disb.len;
+    const out_count: usize = 1 + disb.len + @as(usize, @intFromBool(bp_commit != null));
     var w: c.Writer = .{ .bytes = buf };
     try w.compact(0); // legacy inputs
     try w.compact(out_count);
@@ -679,6 +692,12 @@ fn encode_v7_transparent(
         try w.int(u64, item.amount);
         try w.compact(s.len);
         try w.put(s);
+    }
+    if (bp_commit) |commit_hash| {
+        const bp_script = bp_commitment.commitment_script(commit_hash);
+        try w.int(u64, 0);
+        try w.compact(bp_script.len);
+        try w.put(&bp_script);
     }
     try w.compact(0); // pq inputs
     try w.compact(0); // pq outputs

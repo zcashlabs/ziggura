@@ -24,6 +24,8 @@ const txpool = @import("txpool.zig");
 const v7 = @import("v7.zig");
 const v7_bridge = @import("v7_bridge.zig");
 const modern_regtest = @import("modern_regtest.zig");
+const bp_profile = @import("bp_profile.zig");
+const bp_commitment = @import("bp_commitment.zig");
 const regtest = @import("regtest.zig");
 
 const SmallPoolMem = txpool.Memory(.{
@@ -762,4 +764,256 @@ test "modern_template with real fixtures/nu7.zref txs respects branch/budget and
     try testing.expectEqual(@as(u32, 1), parsed_nu8.count);
     try lwork.prepare(&index, &state, &parsed_nu8, std.math.maxInt(u32));
     try testing.expectEqual(@as(u32, 1), lwork.stats.transactions);
+}
+
+fn verify_two_pass_bp_template(
+    index: *idx.Index,
+    parent: *ledger.State,
+    pending: *const txpool.Pool,
+    lwork: *ledger.Workspace,
+    rwork: *regtest.Workspace,
+    active: rules.Epoch,
+    base_params: regtest.Params,
+    expected_txs: u32,
+) !void {
+    assert(active.at_least(.nu7));
+    assert(base_params.bp_commitment == null);
+
+    var buf1: [16_384]u8 = undefined;
+    var buf2: [16_384]u8 = undefined;
+    var p1 = base_params;
+    p1.bp_commitment = @splat(0);
+    const raw1 = try regtest.modern_template(parent, p1, pending, rwork, &buf1);
+    const blk1 = try block.Parsed.parse(raw1, .regtest);
+
+    var pwork1: bp_commitment.PathWorkspace = undefined;
+    const paths1 = try bp_commitment.coinbase_paths(&blk1, &pwork1);
+    const body1 = blk1.transactions[paths1.coinbase.len..];
+    const fields: bp_commitment.CommitmentFields = .{
+        .chain_id = bp_commitment.chain_id(.regtest),
+        .coding = try bp_profile.derive(body1.len, blk1.count),
+        .part_root = @splat(0xab),
+        .proposer_node = @splat(0xcd),
+    };
+    const commit = bp_commitment.commit_hash(fields);
+
+    var p2 = base_params;
+    p2.bp_commitment = commit;
+    const raw2 = try regtest.modern_template(parent, p2, pending, rwork, &buf2);
+    const blk2 = try block.Parsed.parse(raw2, .regtest);
+    var pwork2: bp_commitment.PathWorkspace = undefined;
+    const paths2 = try bp_commitment.coinbase_paths(&blk2, &pwork2);
+    const body2 = blk2.transactions[paths2.coinbase.len..];
+
+    // Exact two-pass determinism: identical tx_count, body bytes B', coinbase length, and paths.
+    try testing.expectEqual(expected_txs, blk1.count);
+    try testing.expectEqual(blk1.count, blk2.count);
+    try testing.expectEqual(paths1.coinbase.len, paths2.coinbase.len);
+    try testing.expectEqualSlices(u8, body1, body2);
+    try testing.expectEqualSlices(c.Hash, paths1.txid_siblings, paths2.txid_siblings);
+    try testing.expectEqualSlices(c.Hash, paths1.auth_siblings, paths2.auth_siblings);
+
+    // Verify BPv1 commitment (check-2..check-5) and production ledger acceptance.
+    const binding: bp_commitment.CoinbaseBinding = .{
+        .coinbase = paths2.coinbase,
+        .txid_siblings = paths2.txid_siblings,
+        .auth_siblings = paths2.auth_siblings,
+        .light_client_root = parent.tree.root() orelse c.zero,
+    };
+    const dec = try bp_commitment.verify_commitment_active(active, &blk2.header, &binding, fields);
+    const expected_ver: u32 = if (active.at_least(.nu8)) 7 else 6;
+    try testing.expectEqual(expected_ver, dec.version());
+    try lwork.prepare(index, parent, &blk2, std.math.maxInt(u32));
+    try testing.expectEqual(expected_txs, lwork.stats.transactions);
+    index.publish(blk2.header.hash);
+    parent.* = lwork.next;
+}
+
+test "two-pass BPv1 modern_template is body-deterministic and ledger-valid in NU7 v6 and NU8 v7" {
+    const pool_mem = try testing.allocator.create(SmallPoolMem);
+    defer testing.allocator.destroy(pool_mem);
+    const idx_mem = try testing.allocator.create(SmallIdxMem);
+    defer testing.allocator.destroy(idx_mem);
+    const lwork = try testing.allocator.create(ledger.Workspace);
+    defer testing.allocator.destroy(lwork);
+    const rwork = try testing.allocator.create(regtest.Workspace);
+    defer testing.allocator.destroy(rwork);
+    lwork.init();
+
+    const chain = try headers.Chain.init(.regtest);
+    var index = idx_mem.init(chain.tip);
+    var parent = try ledger.State.init_profile(.regtest, &index, true);
+    const now = std.math.maxInt(u32);
+    try advance_modern_chain(&index, &parent, lwork, rwork, 1, now);
+
+    // 1. NU7 v6 (height 2) with 2 mempool txs.
+    const seed1: c.Hash = @splat(0x41);
+    try index.begin(index.stamp);
+    try index.insert(idx.outpoint(seed1, 0), .{
+        .amount = 100_000,
+        .height = 1,
+        .coinbase = false,
+        .script = &.{0x51},
+    });
+    index.publish(parent.chain.tip);
+    parent.balances[0] += 100_000;
+
+    var pool = pool_mem.init();
+    var tx_buf: [512]u8 = undefined;
+    const raw_a = try build_legacy_spend(&tx_buf, .{
+        .version = 6,
+        .branch = rules.Epoch.nu7.branch(),
+        .prev_hash = seed1,
+        .out_value = 89_000,
+    });
+    const id_a = try pool.insert_bytes(raw_a, .{ .fee = 11_000 }, 2);
+    const raw_b = try build_legacy_spend(&tx_buf, .{
+        .version = 6,
+        .branch = rules.Epoch.nu7.branch(),
+        .prev_hash = id_a.txid,
+        .out_value = 79_000,
+    });
+    _ = try pool.insert_bytes(raw_b, .{ .fee = 10_000 }, 2);
+
+    try verify_two_pass_bp_template(
+        &index,
+        &parent,
+        &pool,
+        lwork,
+        rwork,
+        .nu7,
+        .{ .nonce = 202, .tag = 77 },
+        3,
+    );
+
+    // 2. NU8 v7 (height 25) with v7 + v6 mempool txs and NSM burn.
+    try advance_modern_chain(&index, &parent, lwork, rwork, 24, now);
+    const seed2: c.Hash = @splat(0x42);
+    try index.begin(index.stamp);
+    try index.insert(idx.outpoint(seed2, 0), .{
+        .amount = 200_000,
+        .height = 1,
+        .coinbase = false,
+        .script = &.{0x51},
+    });
+    index.publish(parent.chain.tip);
+    parent.balances[0] += 200_000;
+
+    var pool8 = pool_mem.init();
+    const raw_v7 = try build_v7_spend(&tx_buf, .{
+        .prev_hash = seed2,
+        .legacy_out = 180_000,
+        .fee = 12_000,
+        .burn = 8_000,
+    });
+    const id_v7 = try pool8.insert_bytes(raw_v7, .{ .fee = 12_000 }, 25);
+    const raw_v6 = try build_legacy_spend(&tx_buf, .{
+        .version = 6,
+        .branch = rules.Epoch.nu8.branch(),
+        .prev_hash = id_v7.txid,
+        .out_value = 170_000,
+    });
+    _ = try pool8.insert_bytes(raw_v6, .{ .fee = 10_000 }, 25);
+
+    try verify_two_pass_bp_template(
+        &index,
+        &parent,
+        &pool8,
+        lwork,
+        rwork,
+        .nu8,
+        .{ .nonce = 250, .tag = 99 },
+        3,
+    );
+}
+
+test "bp_commitment appends after height-1 disbursement, passes node.Trial, and rejects pre-NU7" {
+    const mem = try testing.allocator.create(node.Trial.Memory);
+    defer testing.allocator.destroy(mem);
+    const pool_mem = try testing.allocator.create(SmallPoolMem);
+    defer testing.allocator.destroy(pool_mem);
+    const rwork = try testing.allocator.create(regtest.Workspace);
+    defer testing.allocator.destroy(rwork);
+
+    var a: [65536]u8 = undefined;
+    var b: [65536]u8 = undefined;
+    var disk = journal.FaultStore.init(&a, &b);
+    var host: node.Trial = undefined;
+    const now = std.math.maxInt(u32);
+    try host.open_profile(mem, &disk, .regtest, @splat(0x72), now, true);
+
+    // Height 1 (NU7): coinbase has payout, height-1 disbursement, then BPv1 OP_RETURN (+46B).
+    const coding0 = try bp_profile.derive(0, 1);
+    const fields1: bp_commitment.CommitmentFields = .{
+        .chain_id = bp_commitment.chain_id(.regtest),
+        .coding = coding0,
+        .part_root = @splat(0x12),
+        .proposer_node = @splat(0x34),
+    };
+    const commit1 = bp_commitment.commit_hash(fields1);
+    var raw_null: [1024]u8 = undefined;
+    var raw_bp: [1024]u8 = undefined;
+    const blk_null = try regtest.modern_candidate(
+        &host.head,
+        .{ .nonce = 1, .tag = 1 },
+        rwork,
+        &raw_null,
+    );
+    const blk_bp = try regtest.modern_candidate(
+        &host.head,
+        .{ .nonce = 1, .tag = 1, .bp_commitment = commit1 },
+        rwork,
+        &raw_bp,
+    );
+    try testing.expectEqual(blk_null.len + 46, blk_bp.len);
+
+    const parsed1 = try block.Parsed.parse(blk_bp, .regtest);
+    var pwork: bp_commitment.PathWorkspace = undefined;
+    const paths1 = try bp_commitment.coinbase_paths(&parsed1, &pwork);
+    const cb1 = try tx.Tx.decode(paths1.coinbase);
+    try testing.expectEqual(@as(u32, 3), cb1.output_count);
+    var out_r = try c.Reader.init(cb1.outputs);
+    _ = try tx.Output.read(&out_r); // miner payout
+    _ = try tx.Output.read(&out_r); // height-1 disbursement
+    const bp_out = try tx.Output.read(&out_r);
+    try testing.expectEqual(@as(i64, 0), bp_out.value);
+    try testing.expectEqualSlices(u8, &bp_commitment.commitment_script(commit1), bp_out.script);
+
+    const binding1: bp_commitment.CoinbaseBinding = .{
+        .coinbase = paths1.coinbase,
+        .txid_siblings = paths1.txid_siblings,
+        .auth_siblings = paths1.auth_siblings,
+        .light_client_root = host.head.tree.root() orelse c.zero,
+    };
+    _ = try bp_commitment.verify_commitment_active(.nu7, &parsed1.header, &binding1, fields1);
+    _ = try host.accept(blk_bp, now);
+
+    // Negative 1: ordinary Canopy Regtest candidate & template fail closed with bp_commitment.
+    const pool = pool_mem.init();
+    var ord_host: node.Trial = undefined;
+    var oa: [16384]u8 = undefined;
+    var ob: [16384]u8 = undefined;
+    var ord_disk = journal.FaultStore.init(&oa, &ob);
+    try ord_host.open(mem, &ord_disk, .regtest, @splat(0x73), now);
+    const bp_params: regtest.Params = .{ .nonce = 1, .tag = 1, .bp_commitment = commit1 };
+    try testing.expectError(
+        error.UnsupportedBpCommitment,
+        regtest.candidate(&ord_host.head, bp_params, &raw_bp),
+    );
+    try testing.expectError(
+        error.UnsupportedBpCommitment,
+        regtest.template(&ord_host.head, bp_params, &pool, rwork, &raw_bp),
+    );
+
+    // Negative 2: pre-NU7 height in a custom modern profile (nu6_3=1, nu7=5) fails closed.
+    var pre_nu7 = modern_regtest.Profile.phase7_default();
+    pre_nu7.nu7 = 5;
+    try testing.expectError(
+        error.UnsupportedBpCommitment,
+        regtest.modern_candidate_with(&pre_nu7, &ord_host.head, bp_params, rwork, &raw_bp),
+    );
+    try testing.expectError(
+        error.UnsupportedBpCommitment,
+        regtest.modern_template_with(&pre_nu7, &ord_host.head, bp_params, &pool, rwork, &raw_bp),
+    );
 }

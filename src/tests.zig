@@ -77,6 +77,9 @@ test {
     _ = @import("funding.zig");
     _ = @import("sigops.zig");
     _ = @import("pallas.zig");
+    _ = @import("bp_body.zig");
+    _ = @import("bp_commitment.zig");
+    _ = @import("bp_channels.zig");
     _ = @import("v2.zig");
     _ = @import("script.zig");
     _ = @import("jubjub.zig");
