@@ -75,7 +75,7 @@ pub const Epoch = enum(u8) {
 
 const public_main = [_]u32{
     0,         347_500,   419_200,   653_600,   903_000,   1_046_400, 1_687_104,
-    2_726_400, 3_146_400, 3_364_600, 3_428_143, 3_543_405,
+    2_726_400, 3_146_400, 3_364_600, 3_428_143, 3_543_405, 3_685_000,
 };
 const public_test = [_]u32{
     0,         207_500,   280_000,   584_000,   903_800,   1_028_500, 1_842_420,
@@ -251,7 +251,10 @@ test "all public epoch edges select the next height and the correct branch" {
     }
     try std.testing.expect(!epoch(.mainnet, 3_543_405).permits(4));
     try std.testing.expect(epoch(.mainnet, 3_543_404).permits(4));
-    try std.testing.expect(!epoch(.mainnet, 4_726_000).permits(7));
+    try std.testing.expect(!epoch(.mainnet, 3_684_999).permits(7));
+    try std.testing.expect(epoch(.mainnet, 3_685_000).permits(7));
+    try std.testing.expect(!epoch(.testnet, 4_725_999).permits(7));
+    try std.testing.expect(epoch(.testnet, 4_726_000).permits(7));
 }
 
 test "BIP34 minimal sequence at sign and small-integer boundaries" {

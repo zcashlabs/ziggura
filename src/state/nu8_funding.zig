@@ -6,9 +6,9 @@
 //! Scope:
 //! - Public networks only (`funding.Network.mainnet` / `.testnet`). Regtest is rejected
 //!   (`error.UnsupportedNetwork`; callers use `modern_regtest.zig` for Regtest).
-//! - Public Testnet activates NU8 at height `4_726_000` (branch `0x42e13092`). Mainnet
-//!   currently has no assigned NU8 activation height, so `settle(.mainnet, ...)` fails
-//!   closed (`error.Nu8NotActive`).
+//! - Public Mainnet activates NU8 at height `3_685_000` and Public Testnet activates NU8
+//!   at height `4_726_000` (branch `0x42e13092`, ZIP 280). Pre-NU8 heights fail closed
+//!   (`error.Nu8NotActive`).
 //! - On public Testnet, ZIP 218 moved the 3rd halving (and the Revision 2 funding stream
 //!   end) from `4_476_000` to `4_497_948`, which precedes Testnet NU8 (`4_726_000`). When
 //!   NU8 activates inside an active Revision 2 stream (`nu8_height < stream_end`), ZIP 1018
@@ -36,7 +36,9 @@ const pools = @import("pools.zig");
 const v7 = @import("../chain/root.zig").v7;
 const v7_bridge = @import("v7/bridge.zig");
 
-/// Public Testnet NU8 activation height (matching `rules.zig`, `v7.zig`, and `zakura-chain`).
+/// Public Mainnet NU8 activation height (ZIP 280, matching `rules.zig` and `zakura-chain`).
+pub const mainnet_nu8_height: u32 = 3_685_000;
+/// Public Testnet NU8 activation height (ZIP 280, matching `rules.zig` and `zakura-chain`).
 pub const testnet_nu8_height: u32 = 4_726_000;
 
 /// Explicit fail-closed error set for public NU8 coinbase and 7-pool settlement.
@@ -81,10 +83,12 @@ const LockboxTotals = struct {
 };
 
 comptime {
+    assert(mainnet_nu8_height == v7.nu8_mainnet_activation);
     assert(testnet_nu8_height == v7.nu8_testnet_activation);
+    assert(rules.epoch(.mainnet, mainnet_nu8_height - 1) == .nu7);
+    assert(rules.epoch(.mainnet, mainnet_nu8_height) == .nu8);
     assert(rules.epoch(.testnet, testnet_nu8_height - 1) == .nu7);
     assert(rules.epoch(.testnet, testnet_nu8_height) == .nu8);
-    assert(rules.epoch(.mainnet, testnet_nu8_height) == .nu7);
     assert(rules.Epoch.nu8.branch() == v7.nu8_branch_id);
     assert((subsidy.nu7_adjusted_height(.testnet, 4_476_000) catch unreachable) == 4_497_948);
     assert((subsidy.nu7_adjusted_height(.mainnet, 4_406_400) catch unreachable) == 6_132_390);
@@ -92,14 +96,15 @@ comptime {
     assert(v7.lockbox_deferred == 0 and v7.lockbox_fdldf == 1);
 }
 
-/// Returns the public NU8 activation height for `network`, or `null` if unassigned/unsupported.
+/// Returns the public NU8 activation height for `network`, or `null` if unsupported.
 pub fn nu8_activation(network: funding.Network) ?u32 {
     const start: ?u32 = switch (network) {
+        .mainnet => mainnet_nu8_height,
         .testnet => testnet_nu8_height,
-        .mainnet, .regtest => null,
+        .regtest => null,
     };
-    assert(start == null or start.? == testnet_nu8_height);
-    assert(network != .testnet or start != null);
+    assert((start == null) == (network == .regtest));
+    assert(network != .mainnet or start.? == mainnet_nu8_height);
     return start;
 }
 
@@ -108,8 +113,8 @@ pub fn is_active(network: funding.Network, height: u32) bool {
     if (network == .regtest) return false;
     const start = nu8_activation(network) orelse return false;
     const active = height >= start and height <= subsidy.max_height;
-    assert(!active or network == .testnet);
-    assert(!active or height >= testnet_nu8_height);
+    assert(!active or network != .regtest);
+    assert(!active or height >= start);
     return active;
 }
 
@@ -182,8 +187,8 @@ fn require_public_nu8(network: funding.Network, height: u32) Error!u32 {
     if (height == 0 or height > subsidy.max_height) return error.HeightOutOfRange;
     const start = nu8_activation(network) orelse return error.Nu8NotActive;
     if (height < start) return error.Nu8NotActive;
-    assert(network == .testnet);
-    assert(height >= testnet_nu8_height);
+    assert(network == .mainnet or network == .testnet);
+    assert(height >= start);
     return start;
 }
 

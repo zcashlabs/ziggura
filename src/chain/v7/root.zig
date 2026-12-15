@@ -1,4 +1,4 @@
-//! Standalone ZIP 248 / ZIP 280 / ZIP 273 v7 transaction support under draft NU8 parameters.
+//! Standalone ZIP 248 / ZIP 280 / ZIP 273 v7 transaction support under NU8 parameters.
 //! Zero-copy views over bounded codec.Reader bytes; keeps v7 semantics distinct from v5/v6.
 const std = @import("std");
 const assert = std.debug.assert;
@@ -8,11 +8,12 @@ const bundles_mod = @import("bundles.zig");
 const digest_mod = @import("digest.zig");
 const rules_mod = @import("rules.zig");
 
-// Draft NU8 / ZIP 248 / ZIP 280 / ZIP 273 protocol constants.
+// Finalized NU8 / ZIP 248 / ZIP 280 / ZIP 273 protocol constants.
 pub const tx_version = envelope_mod.tx_version;
 pub const header_word = envelope_mod.header_word;
 pub const version_group_id = envelope_mod.version_group_id;
 pub const nu8_branch_id = envelope_mod.nu8_branch_id;
+pub const nu8_mainnet_activation = envelope_mod.nu8_mainnet_activation;
 pub const nu8_testnet_activation = envelope_mod.nu8_testnet_activation;
 pub const header_len = envelope_mod.header_len;
 pub const max_bundle_id = envelope_mod.max_bundle_id;

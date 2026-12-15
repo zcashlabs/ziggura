@@ -703,7 +703,7 @@ test "getmempoolinfo and getnetworkinfo report real pool usage, peer counts, and
     const no = pn.obj();
     try testing.expectEqual(@as(i64, 10_000), no.get("version").?.integer);
     try testing.expectEqualStrings("/ziggura:0.1.0/", no.get("subversion").?.string);
-    try testing.expectEqual(@as(i64, 170_200), no.get("protocolversion").?.integer);
+    try testing.expectEqual(@as(i64, 170_210), no.get("protocolversion").?.integer);
     try testing.expectEqualStrings("0000000000000001", no.get("localservices").?.string);
     try testing.expectEqual(@as(i64, 3), no.get("connections").?.integer);
     try testing.expectEqual(@as(i64, 2), no.get("connections_in").?.integer);

@@ -8,6 +8,7 @@ pub const tx_version: u32 = 7;
 pub const header_word: u32 = 0x8000_0007;
 pub const version_group_id: u32 = 0x8787_a320;
 pub const nu8_branch_id: u32 = 0x42e1_3092;
+pub const nu8_mainnet_activation: u32 = 3_685_000;
 pub const nu8_testnet_activation: u32 = 4_726_000;
 pub const header_len: u32 = 16;
 

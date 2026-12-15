@@ -259,7 +259,8 @@ test "v7_admission epoch resolution: modern regtest, ordinary regtest, testnet, 
     try testing.expectEqual(rules.Epoch.nu8, try adm.resolve_epoch(.regtest, true, 25));
     try testing.expectEqual(rules.Epoch.nu7, try adm.resolve_epoch(.testnet, false, 4_725_999));
     try testing.expectEqual(rules.Epoch.nu8, try adm.resolve_epoch(.testnet, false, 4_726_000));
-    try testing.expectEqual(rules.Epoch.nu7, try adm.resolve_epoch(.mainnet, false, 5_000_000));
+    try testing.expectEqual(rules.Epoch.nu7, try adm.resolve_epoch(.mainnet, false, 3_684_999));
+    try testing.expectEqual(rules.Epoch.nu8, try adm.resolve_epoch(.mainnet, false, 3_685_000));
     try testing.expectError(error.InvalidModernProfile, adm.resolve_epoch(.mainnet, true, 25));
     try testing.expectError(error.InvalidModernProfile, adm.resolve_epoch(.testnet, true, 25));
 

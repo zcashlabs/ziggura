@@ -35,7 +35,7 @@ pub const inventory_items_max: u32 = 50_000;
 pub const locator_hashes_max: u32 = 101;
 pub const headers_count_max: u32 = 160;
 
-/// Zcash peer-to-peer protocol version milestones (ZIP 201, ZIP 239, ZIP 252, ZIP 253, ZIP 259).
+/// Zcash peer-to-peer protocol version milestones (ZIP 201, 204, 239, 252, 253, 259, 280).
 pub const protocol_version_min: u32 = 170_002;
 pub const protocol_version_wtx: u32 = 170_014;
 pub const protocol_version_nu5_testnet: u32 = 170_050;
@@ -44,6 +44,8 @@ pub const protocol_version_nu6_testnet: u32 = 170_110;
 pub const protocol_version_nu6_mainnet: u32 = 170_120;
 pub const protocol_version_nu7_testnet: u32 = 170_180;
 pub const protocol_version_nu7_mainnet: u32 = 170_190;
+pub const protocol_version_nu8_testnet: u32 = 170_200;
+pub const protocol_version_nu8_mainnet: u32 = 170_210;
 pub const protocol_version_max: u32 = std.math.maxInt(i32);
 
 /// Standard peer service flags advertised in `version` and `NetAddr`.
@@ -73,6 +75,8 @@ comptime {
     assert(protocol_version_min < protocol_version_wtx);
     assert(protocol_version_wtx < protocol_version_nu5_testnet);
     assert(protocol_version_nu7_testnet < protocol_version_nu7_mainnet);
+    assert(protocol_version_nu7_mainnet < protocol_version_nu8_testnet);
+    assert(protocol_version_nu8_testnet < protocol_version_nu8_mainnet);
 }
 
 /// Explicit operating error set for wire framing and payload parsing/serialization.

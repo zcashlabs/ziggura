@@ -302,6 +302,18 @@ pub const mainnet_epochs = [_]EpochSpec{
         .history_version = .v3,
         .provenance = .zip_spec,
     },
+    .{
+        .network = .mainnet,
+        .epoch = .nu8,
+        .activation_height = 3_685_000,
+        .branch_id = 0x42e1_3092,
+        .target_spacing_s = 25,
+        .averaging_window = 102,
+        .min_tx_version = 5,
+        .max_tx_version = 7,
+        .history_version = .v3,
+        .provenance = .zip_spec,
+    },
 };
 
 /// Independent Testnet activation schedule (Protocol Spec §7.6 + ZIPs 200..280).
@@ -714,10 +726,10 @@ pub const subsidy_boundaries = [_]SubsidyBoundary{
         .provenance = .zip_spec,
     },
     .{
-        .label = "main-6132389-pre-halving3",
+        .label = "main-3685000-nu8-activation",
         .network = .mainnet,
-        .height = 6_132_389,
-        .epoch = .nu7,
+        .height = 3_685_000,
+        .epoch = .nu8,
         .expected_subsidy = 52_083_333,
         .expected_miner = 41_666_668,
         .expected_founders = 0,
@@ -730,10 +742,26 @@ pub const subsidy_boundaries = [_]SubsidyBoundary{
         .provenance = .zip_spec,
     },
     .{
-        .label = "main-6132390-nu7-halving3",
+        .label = "main-6132389-pre-halving3",
+        .network = .mainnet,
+        .height = 6_132_389,
+        .epoch = .nu8,
+        .expected_subsidy = 52_083_333,
+        .expected_miner = 41_666_668,
+        .expected_founders = 0,
+        .expected_ecc = 0,
+        .expected_zf = 0,
+        .expected_mg = 4_166_666,
+        .expected_deferred_deposit = 6_249_999,
+        .expected_deferred_disbursement = 0,
+        .expected_stream_era = .nu6_1_zip1016,
+        .provenance = .zip_spec,
+    },
+    .{
+        .label = "main-6132390-nu8-halving3",
         .network = .mainnet,
         .height = 6_132_390,
-        .epoch = .nu7,
+        .epoch = .nu8,
         .expected_subsidy = 26_041_666,
         .expected_miner = 26_041_666,
         .expected_founders = 0,
@@ -1671,9 +1699,9 @@ pub const real_blocks = [_]RealBlockVector{
 };
 
 comptime {
-    assert(mainnet_epochs.len == 12);
+    assert(mainnet_epochs.len == 13);
     assert(testnet_epochs.len == 13);
-    assert(subsidy_boundaries.len == 31);
+    assert(subsidy_boundaries.len == 32);
     assert(real_blocks.len == 40);
 }
 

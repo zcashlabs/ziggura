@@ -39,6 +39,7 @@ pub const max_money: u64 = @intCast(codec.max_money);
 
 pub const mainnet_nu6_3_height: u32 = 3_428_143;
 pub const mainnet_fee_reduction_height: u32 = 3_590_000;
+pub const mainnet_nu8_height: u32 = 3_685_000;
 pub const testnet_nu6_3_height: u32 = 4_134_000;
 pub const testnet_fee_reduction_height: u32 = 4_465_026;
 pub const testnet_nu8_height: u32 = 4_726_000;
@@ -255,10 +256,13 @@ pub const TemplateBudget = struct {
 
 pub fn revision_for(network: rules.Network, next_height: u32) Revision {
     comptime assert(mainnet_nu6_3_height < mainnet_fee_reduction_height);
+    comptime assert(mainnet_fee_reduction_height < mainnet_nu8_height);
     comptime assert(testnet_nu6_3_height < testnet_fee_reduction_height);
     comptime assert(testnet_fee_reduction_height < testnet_nu8_height);
     return switch (network) {
-        .mainnet => if (next_height >= mainnet_fee_reduction_height)
+        .mainnet => if (next_height >= mainnet_nu8_height)
+            .rev3
+        else if (next_height >= mainnet_fee_reduction_height)
             .rev2
         else if (next_height >= mainnet_nu6_3_height)
             .rev1
@@ -654,6 +658,8 @@ test "revision and policy activation schedule edges across mainnet, testnet, and
         Revision.rev2,
         revision_for(.mainnet, mainnet_fee_reduction_height),
     );
+    try std.testing.expectEqual(Revision.rev2, revision_for(.mainnet, mainnet_nu8_height - 1));
+    try std.testing.expectEqual(Revision.rev3, revision_for(.mainnet, mainnet_nu8_height));
 
     try std.testing.expectEqual(Revision.rev0, revision_for(.testnet, testnet_nu6_3_height - 1));
     try std.testing.expectEqual(Revision.rev1, revision_for(.testnet, testnet_nu6_3_height));
@@ -679,6 +685,7 @@ test "revision and policy activation schedule edges across mainnet, testnet, and
     try std.testing.expectEqual(@as(u32, 4), policy_for(.mainnet, 3_543_405).weight_ratio_cap);
     try std.testing.expectEqual(@as(u64, 1_000), policy_for(.mainnet, 3_590_000).marginal_fee);
     try std.testing.expectEqual(@as(u32, 10), policy_for(.mainnet, 3_590_000).weight_ratio_cap);
+    try std.testing.expectEqual(@as(u32, 160), policy_for(.mainnet, 3_685_000).p2pkh_input_size);
     try std.testing.expectEqual(@as(u32, 160), policy_for(.testnet, 4_726_000).p2pkh_input_size);
 }
 

@@ -291,19 +291,35 @@ fn put_bundle(w: *c.Writer, bundle_type: u32, payload: []const u8) !void {
     assert(w.pos >= payload.len);
 }
 
-test "public NU8 activation gating rejects Regtest, Mainnet, and pre-NU8 Testnet" {
+test "public NU8 activation gating rejects Regtest and pre-NU8 heights, activates Mainnet 3685000" {
+    try testing.expectEqual(@as(?u32, 3_685_000), nu8.nu8_activation(.mainnet));
     try testing.expectEqual(@as(?u32, 4_726_000), nu8.nu8_activation(.testnet));
-    try testing.expectEqual(@as(?u32, null), nu8.nu8_activation(.mainnet));
     try testing.expectEqual(@as(?u32, null), nu8.nu8_activation(.regtest));
 
     try testing.expect(!nu8.is_active(.regtest, 4_726_000));
-    try testing.expect(!nu8.is_active(.mainnet, 4_726_000));
+    try testing.expect(!nu8.is_active(.mainnet, 3_684_999));
+    try testing.expect(nu8.is_active(.mainnet, 3_685_000));
+    try testing.expect(nu8.is_active(.mainnet, 6_132_390));
     try testing.expect(!nu8.is_active(.testnet, 0));
     try testing.expect(!nu8.is_active(.testnet, 4_497_948));
     try testing.expect(!nu8.is_active(.testnet, 4_725_999));
     try testing.expect(nu8.is_active(.testnet, 4_726_000));
     try testing.expect(nu8.is_active(.testnet, 7_305_222));
     try testing.expect(!nu8.is_active(.testnet, subsidy.max_height + 1));
+
+    // Mainnet NU8 activates inside Revision 2 streams: ZIP 1018 redirects Major Grants to FDLDF.
+    const main_nu8 = try nu8.split(.mainnet, 3_685_000, null);
+    try testing.expectEqual(@as(u64, 52_083_333), main_nu8.base.total_subsidy);
+    try testing.expectEqual(@as(u64, 41_666_668), main_nu8.base.miner);
+    try testing.expectEqual(@as(u64, 0), main_nu8.base.major_grants);
+    try testing.expectEqual(@as(u64, 6_249_999), main_nu8.base.deferred_deposit);
+    try testing.expectEqual(@as(u64, 4_166_666), main_nu8.fdldf_deposit);
+
+    const main_post = try nu8.split(.mainnet, 6_132_390, null);
+    try testing.expectEqual(@as(u64, 26_041_666), main_post.base.total_subsidy);
+    try testing.expectEqual(@as(u64, 26_041_666), main_post.base.miner);
+    try testing.expectEqual(@as(u64, 0), main_post.base.deferred_deposit);
+    try testing.expectEqual(@as(u64, 0), main_post.fdldf_deposit);
 
     var raw: [256]u8 = undefined;
     const cb = try build_legacy_coinbase(&raw, .{
@@ -321,7 +337,7 @@ test "public NU8 activation gating rejects Regtest, Mainnet, and pre-NU8 Testnet
     );
     try testing.expectError(
         error.Nu8NotActive,
-        nu8.settle(.mainnet, 4_726_000, &cb, 0, 0, null, prior, 0, &delta),
+        nu8.settle(.mainnet, 3_684_999, &cb, 0, 0, null, prior, 0, &delta),
     );
     try testing.expectError(
         error.Nu8NotActive,
@@ -336,7 +352,7 @@ test "public NU8 activation gating rejects Regtest, Mainnet, and pre-NU8 Testnet
         nu8.settle(.testnet, subsidy.max_height + 1, &cb, 0, 0, null, prior, 0, &delta),
     );
     try testing.expectError(error.UnsupportedNetwork, nu8.split(.regtest, 4_726_000, null));
-    try testing.expectError(error.Nu8NotActive, nu8.split(.mainnet, 4_726_000, null));
+    try testing.expectError(error.Nu8NotActive, nu8.split(.mainnet, 3_684_999, null));
     try testing.expectError(error.Nu8NotActive, nu8.split(.testnet, 4_725_999, null));
 }
 
