@@ -1,5 +1,6 @@
 //! Process adapters for sockets, clocks, identity files and the event loop.
 
+pub const ibd = @import("ibd.zig");
 pub const identity_store = @import("identity_store.zig");
 pub const rpc_client = @import("rpc_client.zig");
 pub const server = @import("server.zig");

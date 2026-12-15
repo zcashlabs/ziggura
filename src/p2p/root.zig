@@ -5,6 +5,7 @@ pub const discovery_local = @import("discovery/local.zig");
 pub const discovery_session = @import("discovery/session.zig");
 pub const driver = @import("legacy/driver.zig");
 pub const endpoint = @import("peers/endpoint.zig");
+pub const ibd = @import("ibd/root.zig");
 pub const peer = @import("legacy/peer.zig");
 pub const peer_book = @import("peers/book.zig");
 pub const peer_discovery = @import("legacy/discovery.zig");
@@ -29,6 +30,7 @@ test {
     _ = tx_relay;
     _ = peer_book;
     _ = endpoint;
+    _ = ibd;
     _ = @import("propagation/block.zig");
     _ = @import("propagation/channels.zig");
     _ = @import("propagation/mesh_test.zig");

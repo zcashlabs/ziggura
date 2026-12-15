@@ -26,6 +26,7 @@ pub const Operation = enum {
     load,
     dump,
     sync,
+    ibd,
     serve,
     mine,
     fill,
@@ -46,7 +47,9 @@ const Params = struct {
 };
 
 fn options(op: Operation, args: *std.process.ArgIterator) !Params {
-    if (op == .import or op == .mine or op == .load or op == .dump or op == .fill) return .{};
+    if (op == .import or op == .mine or op == .load or op == .dump or op == .fill or op == .ibd) {
+        return .{};
+    }
     if (op == .daemon) return .{ .listener = try daemon.Config.parse(args) };
     var params = Params{};
     if (op == .compare) params.other = args.next() orelse return error.MissingPath;
@@ -112,10 +115,10 @@ pub fn run(
         .import => try import_files(&host, args),
         .load, .dump => try handle_archive(&host, op, args),
         .mine, .fill => try production.mine(allocator, &host, args, op == .fill),
-        .sync => try networking.tcp(allocator, &host, .{ .sync = .{
-            .remote = params.remote.?,
-            .target = params.target,
-        } }),
+        .sync => try networking.tcp(allocator, &host, .{
+            .sync = .{ .remote = params.remote.?, .target = params.target },
+        }),
+        .ibd => try networking.ibd_run(allocator, &host, args),
         .serve => try networking.tcp(allocator, &host, .{ .serve = params.port }),
         .listen => {
             const s = try udp_serve.serve(&host, params.port, params.connections);
