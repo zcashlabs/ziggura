@@ -48,7 +48,7 @@ def exercise(binary: Path, root: Path) -> None:
         assert "coinbasetxn" in tmpl and tmpl["coinbasetxn"]["data"], tmpl
 
         miner = subprocess.run(
-            [binary, "miner", str(node.port), str(node.path), "1", "128"],
+            [binary, "--workers", "4", "miner", str(node.port), str(node.path), "1", "32"],
             capture_output=True, text=True, timeout=60,
         )
         if miner.returncode != 0:

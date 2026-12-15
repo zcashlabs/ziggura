@@ -378,13 +378,28 @@ pub fn solve_nonce(
     prefix: *const [header_prefix_bytes]u8,
     solutions: [][solution_bytes]u8,
 ) u32 {
+    return solve_nonce_stop(ws, prefix, solutions, null);
+}
+
+fn solve_nonce_stop(
+    ws: *Workspace,
+    prefix: *const [header_prefix_bytes]u8,
+    solutions: [][solution_bytes]u8,
+    stop: ?*const std.atomic.Value(bool),
+) u32 {
     assert(prefix.len == header_prefix_bytes);
     assert(solutions.len > 0 and solutions.len <= max_solutions_per_nonce);
     const base = init_blake2b(prefix);
     fill_round0(ws, &base);
     var round: u8 = 1;
     while (round <= 8) : (round += 1) {
+        if (stop) |flag| {
+            if (flag.load(.monotonic)) return 0;
+        }
         run_middle_round(ws, round);
+    }
+    if (stop) |flag| {
+        if (flag.load(.monotonic)) return 0;
     }
     const found = collect_round9(ws, prefix, solutions);
     assert(found <= solutions.len);
@@ -429,7 +444,7 @@ pub fn mine_header(
             if (flag.load(.monotonic)) break;
         }
         std.mem.writeInt(u64, header[108..116], nonce_lo, .little);
-        const count = solve_nonce(ws, header[0..header_prefix_bytes], &sols);
+        const count = solve_nonce_stop(ws, header[0..header_prefix_bytes], &sols, stop);
         checked_nonces += 1;
         for (0..count) |i| {
             checked_sols += 1;
