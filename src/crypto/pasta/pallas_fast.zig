@@ -21,51 +21,37 @@ const a: u128 = 0x49e69d1640a899538cb1279300000000;
 const c: u128 = 0x49e69d1640f049157fcae1c700000001;
 const b: u128 = a + c;
 
-// Precomputed 256-bit Babai rounding reciprocals for Pallas order q.
-const g1: u256 = 0x00000000000000000000000000000001279a745902a2654e32c49e4bffffffff;
-const g2: u256 = 0x000000000000000000000000000000024f34e8b2066389a431f0256800000003;
+// Precomputed 312-bit Babai rounding reciprocals for Pallas order q.
+// With shift S = 312, |g/2^S - a/q| <= 2^-313, so for all k < q < 2^255:
+// |eps_m|, |eps_n| <= 1/2 + q/2^313 < 1/2 + 2^-58, guaranteeing
+// |x|, |y| <= (1/2 + 2^-58) * (a + b) < 0.87 * 2^127 < 2^127 - 64.
+const babai_shift: u16 = 312;
+const g1: u256 = (@as(u512, a) * (@as(u512, 1) << babai_shift) + order / 2) / order;
+const g2: u256 = (@as(u512, b) * (@as(u512, 1) << babai_shift) + order / 2) / order;
 
 const fixed_odd_count: usize = 32; // width-7 wNAF: odd multiples 1, 3, ..., 63
 
 comptime {
     @setEvalBranchQuota(20_000);
     assert(@as(u256, a) * a + @as(u256, b) * c == order);
-    assert(g1 == (@as(u512, a) * (@as(u512, 1) << 256) + order / 2) / order);
-    assert(g2 == (@as(u512, b) * (@as(u512, 1) << 256) + order / 2) / order);
+    assert((g1 >> 192) == 0);
+    assert((g2 >> 192) == 0);
+    assert(order < (@as(u256, 1) << 255));
+    assert((@as(u256, a) + b) * 51 / 100 < (@as(u256, 1) << 127) - 64);
     assert(fixed_odd_count == 32);
 }
 
-inline fn mul_shift_256(k: [4]u64, comptime g: u256) u128 {
+inline fn mul_shift(k: u256, comptime g: u256) u128 {
     comptime {
         assert((g >> 192) == 0);
-        assert((g >> 128) <= 3);
+        assert(babai_shift == 312);
     }
-    const g0: u64 = @truncate(g);
-    const g1w: u64 = @truncate(g >> 64);
-    const g2w: u64 = @truncate(g >> 128);
-
-    const k0: u128 = k[0];
-    const k1: u128 = k[1];
-    const k2: u128 = k[2];
-    const k3: u128 = k[3];
-
-    const c0: u128 = k0 *% g0;
-    const c1: u128 = (c0 >> 64) +% k0 *% g1w +% k1 *% g0;
-    const c2a: u128 = (c1 >> 64) +% k0 *% g2w +% k1 *% g1w;
-    const c2b: u128 = @as(u128, @as(u64, @truncate(c2a))) +% k2 *% g0;
-    const carry2: u128 = (c2a >> 64) +% (c2b >> 64);
-
-    const c3a: u128 = carry2 +% k1 *% g2w +% k2 *% g1w;
-    const c3b: u128 = @as(u128, @as(u64, @truncate(c3a))) +% k3 *% g0;
-    const round_bit: u128 = @as(u64, @truncate(c3b)) >> 63;
-    const carry3: u128 = (c3a >> 64) +% (c3b >> 64) +% round_bit;
-
-    const c4: u128 = carry3 +% k2 *% g2w +% k3 *% g1w;
-    const c5: u128 = (c4 >> 64) +% k3 *% g2w;
-    return @as(u128, @as(u64, @truncate(c4))) | (@as(u128, @as(u64, @truncate(c5))) << 64);
+    const prod: u512 = @as(u512, k) * @as(u512, g);
+    const rounded: u512 = (prod + (@as(u512, 1) << (babai_shift - 1))) >> babai_shift;
+    return @intCast(rounded);
 }
 
-/// Division-free Pallas GLV split: returns `[x, y]` with `|x|, |y| < 2^127`
+/// Division-free Pallas GLV split: returns `[x, y]` with `|x|, |y| < 2^127 - 64`
 /// satisfying `x + y * lambda == k (mod q)`.
 pub inline fn split_limbs(limbs: [4]u64) [2]i128 {
     comptime {
@@ -76,21 +62,20 @@ pub inline fn split_limbs(limbs: [4]u64) [2]i128 {
         (@as(u256, limbs[1]) << 64) |
         (@as(u256, limbs[2]) << 128) |
         (@as(u256, limbs[3]) << 192);
-    const m: u128 = mul_shift_256(limbs, g1);
-    const n: u128 = mul_shift_256(limbs, g2);
+    assert(k < order);
+    const m: u128 = mul_shift(k, g1);
+    const n: u128 = mul_shift(k, g2);
 
-    const sub_x: u256 = @as(u256, m) *% @as(u256, a) +% @as(u256, n) *% @as(u256, c);
-    const x: i128 = if (k < sub_x)
-        -@as(i128, @intCast(sub_x -% k))
-    else
-        @as(i128, @intCast(k -% sub_x));
+    const sub_x: u256 = @as(u256, m) * @as(u256, a) + @as(u256, n) * @as(u256, c);
+    const abs_x: u256 = if (k < sub_x) sub_x - k else k - sub_x;
+    assert(abs_x < (@as(u256, 1) << 127) - 64);
+    const x: i128 = if (k < sub_x) -@as(i128, @intCast(abs_x)) else @as(i128, @intCast(abs_x));
 
-    const na: u256 = @as(u256, n) *% @as(u256, a);
-    const mb: u256 = @as(u256, m) *% @as(u256, b);
-    const y: i128 = if (na < mb)
-        -@as(i128, @intCast(mb -% na))
-    else
-        @as(i128, @intCast(na -% mb));
+    const na: u256 = @as(u256, n) * @as(u256, a);
+    const mb: u256 = @as(u256, m) * @as(u256, b);
+    const abs_y: u256 = if (na < mb) mb - na else na - mb;
+    assert(abs_y < (@as(u256, 1) << 127) - 64);
+    const y: i128 = if (na < mb) -@as(i128, @intCast(abs_y)) else @as(i128, @intCast(abs_y));
     return .{ x, y };
 }
 
@@ -370,4 +355,38 @@ test "Pallas fast fixed-base mul and batch4 decode match reference" {
     var bad = enc;
     bad[0][31] = 0x80; // non-canonical identity
     try testing.expect(decode_batch4(bad) == null);
+}
+
+test "Pallas fast GLV split stays within 127-bit bounds on Babai boundary scalars" {
+    const boundary_scalars = [_]u256{
+        0x3f4f115e15a2ec7dab1f171685642e00757f151970f03a1d33deee54a8fb9de1,
+        0x3e63fd4f24043a1f43dd91db930bc38479c07a2688445425a33a16b3dfda6566,
+        0x3ecaa66160d9e0623c6a3635a27b67fd004fda373152d978c6d7accc6890a41f,
+        0x3f20d1a82903426cbf63deff44327a773823d36d701badbd9d2d2a63f7110a81,
+        0,
+        1,
+        order - 1,
+    };
+    const vk = Point.generator.to_affine();
+    for (boundary_scalars) |k| {
+        const limbs = [4]u64{
+            @truncate(k),
+            @truncate(k >> 64),
+            @truncate(k >> 128),
+            @truncate(k >> 192),
+        };
+        const sp = split_limbs(limbs);
+        const recomb = @as(i512, sp[0]) + @as(i512, sp[1]) * @as(i512, glv.lambda);
+        try testing.expectEqual(k, @as(u256, @intCast(@mod(recomb, @as(i512, order)))));
+        _ = recode_w7(sp[0]);
+        _ = recode_w7(sp[1]);
+        const fq = Fq.from_u256_comptime(0).add(Fq.from_bytes_wide(blk: {
+            var buf: [64]u8 = @splat(0);
+            std.mem.writeInt(u256, buf[0..32], k, .little);
+            break :blk buf;
+        }));
+        const fast = mul_fixed_and_vk(.spend, fq, vk, Fq.one);
+        const ref = Point.spend_auth_base.mul(fq).add(Point.generator);
+        try testing.expect(fast.eql(ref));
+    }
 }

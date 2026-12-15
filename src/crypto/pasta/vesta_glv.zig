@@ -24,17 +24,23 @@ const a: u128 = 0x49e69d1640f049157fcae1c700000000;
 const c: u128 = 0x49e69d1640a899538cb1279300000001;
 const b: u128 = a + c;
 
-// Precomputed 256-bit Babai rounding reciprocals: round(c * 2^256 / p), round(b * 2^256 / p).
-const g1: u256 = 0x00000000000000000000000000000001279a745902a2654e32c49e4c00000003;
-const g2: u256 = 0x000000000000000000000000000000024f34e8b2066389a431f0256800000003;
+// Precomputed 312-bit Babai rounding reciprocals: round(c * 2^312 / p), round(b * 2^312 / p).
+// With shift S = 312, |g/2^S - c/p| <= 2^-313, so for all k < p < 2^255:
+// |eps_m|, |eps_n| <= 1/2 + p/2^313 < 1/2 + 2^-58, guaranteeing
+// |x|, |y| <= (1/2 + 2^-58) * (c + b) < 0.87 * 2^127 < 2^127.
+const babai_shift: u16 = 312;
+const g1: u256 = (@as(u512, c) * (@as(u512, 1) << babai_shift) + order / 2) / order;
+const g2: u256 = (@as(u512, b) * (@as(u512, 1) << babai_shift) + order / 2) / order;
 
 comptime {
     @setEvalBranchQuota(20_000);
     assert((@as(u384, c) + @as(u384, b) * lambda_p_u256) % order == 0);
     assert((@as(u384, a) + order - (@as(u384, c) * lambda_p_u256) % order) % order == 0);
     assert(@as(u256, c) * c + @as(u256, a) * b == order);
-    assert(g1 == (@as(u512, c) * (@as(u512, 1) << 256) + order / 2) / order);
-    assert(g2 == (@as(u512, b) * (@as(u512, 1) << 256) + order / 2) / order);
+    assert((g1 >> 192) == 0);
+    assert((g2 >> 192) == 0);
+    assert(order < (@as(u256, 1) << 255));
+    assert((@as(u256, c) + b) * 51 / 100 < (@as(u256, 1) << 127));
     assert(beta_q.square().mul(beta_q).eql(Fq.one));
     assert(!beta_q.eql(Fq.one));
 }
@@ -57,39 +63,15 @@ inline fn limbs_to_u256(l: [4]u64) u256 {
         (@as(u256, l[3]) << 192);
 }
 
-/// Computes `round(k * g / 2^256)` for a 255-bit scalar `k` and 130-bit reciprocal `g`.
-inline fn mul_shift_256(k: [4]u64, comptime g: u256) u128 {
+/// Computes `round(k * g / 2^312)` for a 255-bit scalar `k` and 186-bit reciprocal `g`.
+inline fn mul_shift(k: u256, comptime g: u256) u128 {
     comptime {
         assert((g >> 192) == 0);
-        assert((g >> 128) <= 3);
+        assert(babai_shift == 312);
     }
-    const g0: u64 = @truncate(g);
-    const g1w: u64 = @truncate(g >> 64);
-    const g2w: u64 = @truncate(g >> 128);
-
-    // Exact 4x3 schoolbook multiply -> 7 limbs; only need bit 255 + limbs 4..5.
-    const k0: u128 = k[0];
-    const k1: u128 = k[1];
-    const k2: u128 = k[2];
-    const k3: u128 = k[3];
-
-    // Column 0..1 carry into column 2.
-    const c0: u128 = k0 *% g0;
-    const c1: u128 = (c0 >> 64) +% k0 *% g1w +% k1 *% g0;
-    const c2a: u128 = (c1 >> 64) +% k0 *% g2w +% k1 *% g1w;
-    const c2b: u128 = @as(u128, @as(u64, @truncate(c2a))) +% k2 *% g0;
-    const carry2: u128 = (c2a >> 64) +% (c2b >> 64);
-
-    // Column 3: rounding bit is bit 63 of col3.
-    const c3a: u128 = carry2 +% k1 *% g2w +% k2 *% g1w;
-    const c3b: u128 = @as(u128, @as(u64, @truncate(c3a))) +% k3 *% g0;
-    const round_bit: u128 = (@as(u64, @truncate(c3b)) >> 63);
-    const carry3: u128 = (c3a >> 64) +% (c3b >> 64) +% round_bit;
-
-    // Columns 4..5 give the rounded 128-bit quotient `m` (always < 2^128).
-    const c4: u128 = carry3 +% k2 *% g2w +% k3 *% g1w;
-    const c5: u128 = (c4 >> 64) +% k3 *% g2w;
-    return @as(u128, @as(u64, @truncate(c4))) | (@as(u128, @as(u64, @truncate(c5))) << 64);
+    const prod: u512 = @as(u512, k) * @as(u512, g);
+    const rounded: u512 = (prod + (@as(u512, 1) << (babai_shift - 1))) >> babai_shift;
+    return @intCast(rounded);
 }
 
 /// Decomposes canonical scalar limbs `k < p` into signed 127-bit halves `(lo, hi)`
@@ -100,19 +82,24 @@ pub inline fn split(limbs: [4]u64) Split {
         assert(c < (@as(u128, 1) << 127));
     }
     const k = limbs_to_u256(limbs);
-    const m: u128 = mul_shift_256(limbs, g1);
-    const n: u128 = mul_shift_256(limbs, g2);
+    assert(k < order);
+    const m: u128 = mul_shift(k, g1);
+    const n: u128 = mul_shift(k, g2);
 
     // x = k - m*c - n*a (exact in signed 256-bit arithmetic, |x| < 2^127).
-    const sub_x: u256 = @as(u256, m) *% @as(u256, c) +% @as(u256, n) *% @as(u256, a);
+    const sub_x: u256 = @as(u256, m) * @as(u256, c) + @as(u256, n) * @as(u256, a);
     const lo_neg = k < sub_x;
-    const abs_x: u128 = @truncate(if (lo_neg) sub_x -% k else k -% sub_x);
+    const abs_x_u256: u256 = if (lo_neg) sub_x - k else k - sub_x;
+    assert(abs_x_u256 < (@as(u256, 1) << 127));
+    const abs_x: u128 = @intCast(abs_x_u256);
 
     // y = n*c - m*b (exact in signed 256-bit arithmetic, |y| < 2^127).
-    const nc: u256 = @as(u256, n) *% @as(u256, c);
-    const mb: u256 = @as(u256, m) *% @as(u256, b);
+    const nc: u256 = @as(u256, n) * @as(u256, c);
+    const mb: u256 = @as(u256, m) * @as(u256, b);
     const hi_neg = nc < mb;
-    const abs_y: u128 = @truncate(if (hi_neg) mb -% nc else nc -% mb);
+    const abs_y_u256: u256 = if (hi_neg) mb - nc else nc - mb;
+    assert(abs_y_u256 < (@as(u256, 1) << 127));
+    const abs_y: u128 = @intCast(abs_y_u256);
 
     return .{
         .lo = .{ @truncate(abs_x), @truncate(abs_x >> 64) },
@@ -165,10 +152,24 @@ test "Vesta GLV split reconstructs scalars mod p with exact 127-bit bounds" {
 
     var prng = std.Random.DefaultPrng.init(0x5665_7374_6147_4c56);
     const edges = [_]u256{
-        0,                   1,             2,                         a,
-        b,                   c,             lambda_p_u256,             order - lambda_p_u256,
-        order / 2,           order / 2 + 1, (@as(u256, 1) << 128) - 1, @as(u256, 1) << 128,
-        @as(u256, 1) << 254, order - 2,     order - 1,
+        0,
+        1,
+        2,
+        a,
+        b,
+        c,
+        lambda_p_u256,
+        order - lambda_p_u256,
+        order / 2,
+        order / 2 + 1,
+        (@as(u256, 1) << 128) - 1,
+        @as(u256, 1) << 128,
+        @as(u256, 1) << 254,
+        order - 2,
+        order - 1,
+        0x3f0ac9d10c44d68f24ff7df1c39952c7ff7a83c22f8e383d144dba474bdab8b0,
+        0x3fbbbcca71b3fe1a7d4845dc879d665b92efeaa6a33e2c14e0fa9a68470878fc,
+        0x3f806de02e82778cf40150378f8c1344d9076e519668df9b45490d16c1b1be56,
     };
     for (0..4096) |i| {
         const k = if (i < edges.len) edges[i] else prng.random().int(u256) % order;
