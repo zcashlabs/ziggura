@@ -159,22 +159,13 @@ fn assemble_template_block(
     w.pos += pow.solution_bytes;
     assert(w.pos == equihash.header_bytes);
 
-    const txs_slice = find_txs_array(body);
+    const txs_slice = rpc_client.find_json_array(body, "transactions");
     const extra_count = count_tx_data(txs_slice);
     w.compact(1 + extra_count) catch return error.NoSpace;
     try append_hex_bytes(&w, tpl.coinbase_hex);
     try append_tx_array(&w, txs_slice);
     assert(w.pos > equihash.header_bytes);
     return dst[0..w.pos];
-}
-
-fn find_txs_array(body: []const u8) []const u8 {
-    const start_key = std.mem.indexOf(u8, body, "\"transactions\":[") orelse return "";
-    const start = start_key + "\"transactions\":[".len;
-    const end = std.mem.indexOfScalarPos(u8, body, start, ']') orelse return "";
-    assert(end >= start);
-    assert(end <= body.len);
-    return body[start..end];
 }
 
 fn count_tx_data(txs_slice: []const u8) u32 {
@@ -264,7 +255,8 @@ pub fn run(args: *std.process.ArgIterator) !void {
         );
         if (res.found) {
             const reply = try submit_solved(port, auth, raw, &buf);
-            mined += 1;
+            const accepted = std.mem.indexOf(u8, reply, "\"result\":null") != null;
+            if (accepted) mined += 1;
             try print("mined height {d} hash {s} nonces {d} sols {d} ms {d} rpc {s}\n", .{
                 tpl.height,
                 &c.display(res.hash),
@@ -273,7 +265,7 @@ pub fn run(args: *std.process.ArgIterator) !void {
                 elapsed.ms(),
                 reply,
             });
-            if (max_blocks > 0 and mined >= max_blocks) break;
+            if (accepted and max_blocks > 0 and mined >= max_blocks) break;
         }
     }
     assert(max_blocks == 0 or mined <= max_blocks);

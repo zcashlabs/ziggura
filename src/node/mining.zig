@@ -18,6 +18,8 @@ const difficulty = @import("../consensus/root.zig").difficulty;
 const funding = @import("../consensus/root.zig").funding;
 const pow = @import("../consensus/root.zig").pow;
 const sigops = @import("../consensus/root.zig").sigops;
+const block_tx = @import("../consensus/root.zig").block_transaction;
+const idx = @import("../state/root.zig").index;
 const ledger = @import("../state/root.zig").ledger;
 const nu8_funding = @import("../state/root.zig").nu8_funding;
 const v7_bridge = @import("../state/root.zig").v7_bridge;
@@ -28,11 +30,14 @@ pub const header_size: u32 = pow.header_prefix_bytes + 3 + pow.solution_bytes;
 pub const max_coinbase_bytes: u32 = 1024;
 const max_txs: u32 = (txpool.Limits{}).max_txs;
 const max_header_time_offset: u32 = 5_400; // 90 min MTP window (ZIP 205 / Consensus §7.5)
+const max_template_json_bytes: u64 = 2 * c.max_block + 56_000;
+const tx_json_overhead_bytes: u64 = 256;
 
 comptime {
     assert(header_size == 1487);
     assert(max_coinbase_bytes == 1024);
     assert(max_txs > 0);
+    assert(max_template_json_bytes > 2 * c.max_block);
 }
 
 pub const Error = c.Error || difficulty.Error || funding.Error || nu8_funding.Error ||
@@ -403,6 +408,7 @@ fn select_mempool(
     ctx: BlockCtx,
     probe_cb_len: usize,
     pending: *const txpool.Pool,
+    confirmed: ?*const idx.Index,
     work: *Workspace,
     max_dst: usize,
 ) Error!u64 {
@@ -411,6 +417,7 @@ fn select_mempool(
     const ordered = try pending.ordered_txids(&work.txids);
     const limit = @min(max_dst, c.max_block);
     var total_size: u64 = header_size + 5 + @max(probe_cb_len, max_coinbase_bytes);
+    var total_json: u64 = 4096 + @max(probe_cb_len, max_coinbase_bytes) * 2;
     var total_sigops: u32 = 0;
     var total_fees: u64 = 0;
     var unpaid_actions: u32 = 0;
@@ -419,8 +426,8 @@ fn select_mempool(
 
     for (ordered) |txid| {
         const entry = pending.get(txid) orelse continue;
-        const tx_ops = tx_eligible(ctx, entry, &shielded, total_sigops, total_size, limit) orelse
-            continue;
+        const json_cost = @as(u64, entry.raw.len) * 2 + tx_json_overhead_bytes;
+        if (total_json + json_cost > max_template_json_bytes) continue;
         if (!parents_selected(pending, txid, work.selected[0..work.selected_len])) continue;
         const next_fees = std.math.add(u64, total_fees, entry.fee) catch continue;
         if (next_fees > funding.subsidy.max_money) continue;
@@ -431,14 +438,28 @@ fn select_mempool(
             active_policy,
         ) catch continue;
         if (unpaid_actions + rep.unpaid_actions > active_policy.unpaid_action_limit) continue;
+        var next_shielded = shielded;
+        const tx_ops = tx_eligible(
+            ctx,
+            entry,
+            pending,
+            confirmed,
+            &next_shielded,
+            total_sigops,
+            total_size,
+            limit,
+        ) orelse continue;
+        shielded = next_shielded;
         unpaid_actions += rep.unpaid_actions;
         work.selected[work.selected_len] = txid;
         work.selected_len += 1;
         total_size += entry.raw.len;
+        total_json += json_cost;
         total_sigops += tx_ops;
         total_fees = next_fees;
     }
     assert(work.selected_len <= max_txs);
+    assert(total_json <= max_template_json_bytes);
     return total_fees;
 }
 
@@ -463,9 +484,84 @@ fn parents_selected(
     return true;
 }
 
+fn lookup_output_script(
+    prev_hash: c.Hash,
+    prev_index: u32,
+    pending: *const txpool.Pool,
+    confirmed: ?*const idx.Index,
+) ?[]const u8 {
+    if (confirmed) |index| {
+        const key = idx.outpoint(prev_hash, prev_index);
+        if (index.lookup(key, false)) |coin| {
+            assert(coin.amount >= 0);
+            return coin.script;
+        } else |_| {}
+    }
+    const parent = pending.get(prev_hash) orelse return null;
+    const ltx = v7_bridge.LedgerTx.decode(parent.raw) catch return null;
+    const outputs = switch (ltx) {
+        .legacy => |*t| if (prev_index >= t.output_count) return null else t.outputs,
+        .v7 => |*t| if (prev_index >= t.view.transparent.output_count)
+            return null
+        else
+            t.view.transparent.outputs,
+    };
+    var reader = c.Reader.init(outputs) catch return null;
+    for (0..prev_index + 1) |i| {
+        const out = tx.Output.read(&reader) catch return null;
+        if (i == prev_index) {
+            assert(out.script.len <= c.max_block);
+            return out.script;
+        }
+    }
+    return null;
+}
+
+fn legacy_p2sh_sigops(
+    t: *const tx.Tx,
+    pending: *const txpool.Pool,
+    confirmed: ?*const idx.Index,
+) ?u32 {
+    if (t.input_count == 0 or t.is_coinbase()) return 0;
+    var total: u32 = 0;
+    var reader = c.Reader.init(t.inputs) catch return null;
+    for (0..t.input_count) |_| {
+        const inp = tx.Input.read(&reader) catch return null;
+        const lock = lookup_output_script(inp.prev.hash, inp.prev.index, pending, confirmed) orelse
+            return null;
+        const n = sigops.p2sh(inp.script, lock) catch return null;
+        total = sigops.checked_add(total, n) catch return null;
+    }
+    assert(reader.left() == 0);
+    assert(total <= sigops.max_block * 2);
+    return total;
+}
+
+fn v7_p2sh_sigops(
+    t: *const v7_bridge.V7Tx,
+    pending: *const txpool.Pool,
+    confirmed: ?*const idx.Index,
+) ?u32 {
+    if (t.view.transparent.input_count == 0) return 0;
+    var total: u32 = 0;
+    var iter = t.legacy_input_iter() catch return null;
+    var seen: u32 = 0;
+    while (iter.next() catch return null) |inp| : (seen += 1) {
+        const lock = lookup_output_script(inp.prev.hash, inp.prev.index, pending, confirmed) orelse
+            return null;
+        const n = sigops.p2sh(inp.script_sig, lock) catch return null;
+        total = sigops.checked_add(total, n) catch return null;
+    }
+    assert(seen == t.view.transparent.input_count);
+    assert(total <= sigops.max_block * 2);
+    return total;
+}
+
 fn tx_eligible(
     ctx: BlockCtx,
     entry: txpool.EntryView,
+    pending: *const txpool.Pool,
+    confirmed: ?*const idx.Index,
     budget: *rules.Budget,
     total_sigops: u32,
     total_size: u64,
@@ -482,7 +578,9 @@ fn tx_eligible(
             {
                 return null;
             }
-            tx_ops = sigops.legacy(t) catch return null;
+            const base_ops = sigops.legacy(t) catch return null;
+            const p2sh_ops = legacy_p2sh_sigops(t, pending, confirmed) orelse return null;
+            tx_ops = sigops.checked_add(base_ops, p2sh_ops) catch return null;
             if (total_sigops + tx_ops > sigops.max_block) return null;
             rules.transaction_rules(t, ctx.active, ctx.height, ctx.time, false) catch return null;
             var next_budget = budget.*;
@@ -493,6 +591,12 @@ fn tx_eligible(
             if (!ctx.active.permits(v7.tx_version)) return null;
             v7.check_nu8(&t.view) catch return null;
             v7.check_block_context(&t.view, ctx.height, ctx.time, false) catch return null;
+            const leg_ops = block_tx.v7_legacy_sigops(&t.view) catch return null;
+            const pq_ops = block_tx.v7_pq_sigops(&t.view) catch return null;
+            const p2sh_ops = v7_p2sh_sigops(t, pending, confirmed) orelse return null;
+            const base_ops = sigops.checked_add(leg_ops, pq_ops) catch return null;
+            tx_ops = sigops.checked_add(base_ops, p2sh_ops) catch return null;
+            if (total_sigops + tx_ops > sigops.max_block) return null;
             const s = t.view.sapling.spend_count + t.view.sapling.output_count;
             const o = t.view.orchard.count;
             const i = t.view.ironwood.count;
@@ -588,13 +692,14 @@ pub fn candidate(
     tag: u64,
     nonce: [32]u8,
     pending: ?*const txpool.Pool,
+    confirmed: ?*const idx.Index,
     work: *Workspace,
     dst: []u8,
 ) Error![]const u8 {
     const ctx = try prepare_context(parent, now);
     const probe = try encode_coinbase(ctx, payout, 0, parent.reserve, tag, work);
     const fees: u64 = if (pending) |pool|
-        try select_mempool(ctx, probe.bytes.len, pool, work, dst.len)
+        try select_mempool(ctx, probe.bytes.len, pool, confirmed, work, dst.len)
     else blk: {
         work.selected_len = 0;
         break :blk 0;
@@ -728,6 +833,7 @@ test "node/mining: end-to-end Testnet block 1 candidate -> Equihash(200,9) -> Tr
         7,
         [_]u8{0} ** 32,
         null,
+        &trial.index,
         work,
         raw_buf,
     );

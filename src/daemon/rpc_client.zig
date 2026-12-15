@@ -47,6 +47,19 @@ pub fn post(
     assert(basic_auth.len > 0);
     const stream = std.net.tcpConnectToAddress(net.address(port)) catch return error.ConnectFailed;
     defer stream.close();
+    const timeout = std.posix.timeval{ .sec = 15, .usec = 0 };
+    std.posix.setsockopt(
+        stream.handle,
+        std.posix.SOL.SOCKET,
+        std.posix.SO.RCVTIMEO,
+        std.mem.asBytes(&timeout),
+    ) catch {};
+    std.posix.setsockopt(
+        stream.handle,
+        std.posix.SOL.SOCKET,
+        std.posix.SO.SNDTIMEO,
+        std.mem.asBytes(&timeout),
+    ) catch {};
 
     var hdr_buf: [512]u8 = undefined;
     const req_hdr = std.fmt.bufPrint(
@@ -81,6 +94,43 @@ fn parse_http_body(raw: []const u8) Error![]const u8 {
     return body;
 }
 
+/// Extracts the inner slice of a JSON array `"<key>":[...]`, handling nested arrays and strings.
+pub fn find_json_array(body: []const u8, key: []const u8) []const u8 {
+    assert(key.len > 0 and key.len <= 64);
+    var needle_buf: [72]u8 = undefined;
+    const needle = std.fmt.bufPrint(&needle_buf, "\"{s}\":[", .{key}) catch return "";
+    const start_key = std.mem.indexOf(u8, body, needle) orelse return "";
+    const start = start_key + needle.len;
+    var depth: u32 = 1;
+    var in_str = false;
+    var escaped = false;
+    var pos = start;
+    while (pos < body.len and depth > 0) : (pos += 1) {
+        const ch = body[pos];
+        if (in_str) {
+            if (escaped) {
+                escaped = false;
+            } else if (ch == '\\') {
+                escaped = true;
+            } else if (ch == '"') {
+                in_str = false;
+            }
+            continue;
+        }
+        if (ch == '"') {
+            in_str = true;
+        } else if (ch == '[') {
+            depth += 1;
+        } else if (ch == ']') {
+            depth -= 1;
+            if (depth == 0) break;
+        }
+    }
+    if (depth != 0) return "";
+    assert(pos >= start and pos <= body.len);
+    return body[start..pos];
+}
+
 test "rpc_client: cookie Basic auth encoding and HTTP 200 response parsing" {
     const testing = std.testing;
     var tmp = testing.tmpDir(.{});
@@ -99,4 +149,16 @@ test "rpc_client: cookie Basic auth encoding and HTTP 200 response parsing" {
     try testing.expectEqualStrings("{\"result\":{}}", try parse_http_body(ok));
     const err_resp = "HTTP/1.1 500 Internal Server Error\r\n\r\n{}";
     try testing.expectError(error.HttpStatusError, parse_http_body(err_resp));
+
+    const gbt =
+        "{\"result\":{\"transactions\":[" ++
+        "{\"data\":\"0102\",\"depends\":[]}," ++
+        "{\"data\":\"0304\",\"depends\":[1]}," ++
+        "{\"data\":\"0506\",\"depends\":[1,2]}" ++
+        "],\"bits\":\"2007ffff\"}}";
+    const arr = find_json_array(gbt, "transactions");
+    try testing.expect(std.mem.indexOf(u8, arr, "\"0102\"") != null);
+    try testing.expect(std.mem.indexOf(u8, arr, "\"0304\"") != null);
+    try testing.expect(std.mem.indexOf(u8, arr, "\"0506\"") != null);
+    try testing.expect(std.mem.indexOf(u8, arr, "2007ffff") == null);
 }

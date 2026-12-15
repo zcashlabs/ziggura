@@ -293,6 +293,7 @@ pub fn Service(comptime Host: type) type {
                     self.salt,
                     nonce,
                     pool,
+                    &h.index,
                     &mem.public_assembly,
                     &mem.raw,
                 );

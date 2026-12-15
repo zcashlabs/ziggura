@@ -143,6 +143,7 @@ fn mine_public(
             tag,
             nonce,
             null,
+            &host.index,
             work,
             raw_buf,
         );
