@@ -103,11 +103,22 @@ test "p2p/ibd: multi-peer out-of-order pipelining, stall hedge, disconnect, and 
     const win: []types.WindowSlot = &eng.window;
     for (0..4) |s| try handshake_peer(eng, @intCast(s), total, 100, arena);
 
-    // 1. Lowest-RTT peer requests getblocks; deliver all 200 hashes in one inv.
+    // 1. Lowest-RTT peer requests getblocks; inject an unsolicited tip gossip inv first and
+    // verify it cannot poison discovered_height or our locator!
     const out = try testing.allocator.alloc(u8, 12 * 1024);
     defer testing.allocator.free(out);
+    const tip_gossip = [_]wire.InventoryItem{.{ .block = c.sha256d("live-tip-4747859") }};
+    var gossip_buf: [64]u8 = undefined;
+    const gossip_payload = try wire.write_inventory(&gossip_buf, &tip_gossip, .{});
+    try testing.expect(eng.on_frame(1, make_frame("inv", gossip_payload), 190, arena) == .none);
+    try testing.expectEqual(@as(u32, 0), eng.discovered_height);
     const loc_msg = (try eng.next_outbound(0, 200, out)).?;
     try testing.expectEqualStrings("getblocks", loc_msg.command);
+    // Also verify a 1-block gossip inv arriving on the locator peer itself while far behind tip
+    // is ignored and keeps locator_peer intact until the real 500-hash reply arrives.
+    try testing.expect(eng.on_frame(0, make_frame("inv", gossip_payload), 210, arena) == .none);
+    try testing.expectEqual(@as(u32, 0), eng.discovered_height);
+    try testing.expectEqual(@as(u8, 0), eng.locator_peer);
     const inv_items = try testing.allocator.alloc(wire.InventoryItem, total);
     defer testing.allocator.free(inv_items);
     for (0..total) |i| inv_items[i] = .{ .block = hashes[i + 1] };

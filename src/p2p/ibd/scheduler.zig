@@ -234,8 +234,12 @@ pub const Engine = struct {
             return true;
         }
         if (n_blocks == 501) n_blocks = 500; // Strip zcashd trailing hash.
-        if (self.locator_peer != slot) {
-            if (n_blocks <= 2) _ = self.append_discovered(hashes[0..n_blocks], slot);
+        // Ignore unsolicited gossip `inv` (e.g. live tip announcements during historical IBD)
+        // so a tip hash can never poison our historical locator queue!
+        if (self.locator_peer != slot) return true;
+        // Also ignore 1-block tip adverts that arrived on the locator peer while we are far
+        // behind the advertised tip (`getblocks` returns 500 hashes during historical IBD).
+        if (n_blocks == 1 and self.discovered_height +| 20 < self.best_remote_height) {
             return true;
         }
         self.locator_peer = t.no_peer;
@@ -821,6 +825,7 @@ pub const Engine = struct {
         if (self.ready_peer_count == 0) return false;
         if (self.discovered_height > self.committed_height) return false;
         if (self.locator_peer != t.no_peer) return false;
+        if (self.committed_height +| 10 < self.best_remote_height) return false;
         for (&self.peers) |*p| {
             if (p.is_ready() and !p.caught_up) return false;
         }
