@@ -249,7 +249,7 @@ test "state_checkpoint: 1-bit tamper in header, state, index, scripts, or traile
     };
     const state_off: u64 = checkpoint.header_bytes;
     const index_off: u64 = state_off + @sizeOf(@TypeOf(writer.head));
-    const script_off: u64 = file_len - checkpoint.checksum_bytes - 1;
+    const undo_tail_off: u64 = file_len - checkpoint.checksum_bytes - 1;
     const trailer_off: u64 = file_len - 1;
 
     const tamper_offsets = [_]u64{
@@ -257,16 +257,18 @@ test "state_checkpoint: 1-bit tamper in header, state, index, scripts, or traile
         8, // format_version
         12, // network
         16, // modern
+        17, // provenance
         20, // journal_id
         36, // tip_height
         40, // tip_hash
         80, // committed_tail
         128, // layout_hash
+        176, // undo_frames
         state_off + 16, // ledger.State payload
         index_off + 2, // sparse cell slot
         index_off + 4 + 37, // sparse cell tag byte (illegal enum or flip)
         index_off + 12, // sparse cell key payload
-        script_off, // scripts payload
+        undo_tail_off, // undo window payload
         trailer_off, // BLAKE2b checksum trailer
     };
 
@@ -436,9 +438,11 @@ test "state_checkpoint: subtree entries round-trip and detect corruption" {
     try checkpoint.save(
         tmp.dir,
         binding,
+        .full,
         &writer.head,
         &writer.memory.subtrees,
         &writer.index,
+        &writer.memory.banks[writer.side].undo,
         id_a,
         0,
     );
@@ -446,15 +450,18 @@ test "state_checkpoint: subtree entries round-trip and detect corruption" {
     var loaded_head: @TypeOf(writer.head) = undefined;
     var loaded_index: @TypeOf(writer.index) = undefined;
     mem.subtrees.reset();
-    try checkpoint.load(
+    const prov = try checkpoint.load(
         tmp.dir,
         binding,
+        false,
         &loaded_head,
         &mem.subtrees,
         &mem.banks[1].index,
         &loaded_index,
+        &mem.banks[1].undo,
         0,
     );
+    try testing.expectEqual(checkpoint.Provenance.full, prov);
     try testing.expectEqual(@as(u32, 1), mem.subtrees.counts[0]);
     try testing.expectEqual(@as(u32, 2), mem.subtrees.entries[0][0].end_height);
     try testing.expectEqual(@as(u8, 0x07), mem.subtrees.entries[0][0].root[0]);
@@ -469,11 +476,168 @@ test "state_checkpoint: subtree entries round-trip and detect corruption" {
         checkpoint.load(
             tmp.dir,
             binding,
+            false,
             &loaded_head,
             &mem.subtrees,
             &mem.banks[1].index,
             &loaded_index,
+            &mem.banks[1].undo,
             0,
         ),
     );
+}
+
+test "state_checkpoint: restored undo window serves recent fork without genesis replay" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const mem_a = try testing.allocator.create(Trial.Memory);
+    defer testing.allocator.destroy(mem_a);
+    const mem_b = try testing.allocator.create(Trial.Memory);
+    defer testing.allocator.destroy(mem_b);
+
+    var vol: [65536]u8 = undefined;
+    var stab: [65536]u8 = undefined;
+    var disk = journal.FaultStore.init(&vol, &stab);
+
+    var writer: Trial = undefined;
+    try open_trial(&writer, mem_a, &disk, id_a, tmp.dir);
+    for (reg_blocks[0..5]) |blk| _ = try writer.accept(blk, never);
+    try testing.expectEqual(@as(u32, 5), writer.memory.banks[writer.side].undo.retained_blocks());
+    try writer.save_checkpoint();
+
+    // Reopen into fresh memory and verify recent fork hits undo cache with zero replays.
+    var restored: Trial = undefined;
+    try open_trial(&restored, mem_b, &disk, id_b, tmp.dir);
+    try testing.expect(restored.checkpoint_restored);
+    try testing.expectEqual(
+        @as(u32, 5),
+        restored.memory.banks[restored.side].undo.retained_blocks(),
+    );
+    const lease = try restored.open_fork(3, never);
+    try testing.expectEqual(@as(u64, 1), restored.fork_cache_hits);
+    try testing.expectEqual(@as(u64, 0), restored.fork_replays);
+    try testing.expectEqual(@as(u32, 3), restored.memory.candidate.head.chain.height);
+    try testing.expect(restored.cancel_fork(lease));
+
+    // Continuing after restart preserves contiguous undo capture across new blocks.
+    _ = try restored.accept(reg_blocks[5], never);
+    try testing.expectEqual(
+        @as(u32, 6),
+        restored.memory.banks[restored.side].undo.retained_blocks(),
+    );
+    const lease2 = try restored.open_fork(4, never);
+    try testing.expectEqual(@as(u64, 2), restored.fork_cache_hits);
+    try testing.expectEqual(@as(u64, 0), restored.fork_replays);
+    try testing.expect(restored.cancel_fork(lease2));
+}
+
+test "state_checkpoint: fast_sync provenance rejected by full session and verify bypasses snap" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const mem = try testing.allocator.create(MappedSmall.Memory);
+    defer testing.allocator.destroy(mem);
+
+    const log_file = try tmp.dir.createFile("main.log", .{ .read = true, .mode = 0o600 });
+    defer log_file.close();
+    const map = try p.mmap(
+        null,
+        1024 * 1024,
+        p.PROT.READ,
+        .{ .TYPE = .SHARED },
+        log_file.handle,
+        0,
+    );
+    defer p.munmap(map);
+
+    var writer: MappedSmall = undefined;
+    try writer.open_with_checkpoint(
+        mem,
+        journal.FileStore.init(log_file),
+        .mainnet,
+        id_a,
+        never,
+        false,
+        map,
+        null,
+        true,
+        tmp.dir,
+    );
+    for (main_blocks) |blk| _ = try writer.accept(blk, never);
+    const want_digest = try compute_digest(&writer);
+    // Persist with explicit fast_sync provenance to simulate a checkpointed fast-sync tip.
+    writer.provenance = .fast_sync;
+    try writer.save_checkpoint();
+
+    // Fast-sync session accepts fast_sync snapshot and preserves its provenance tag.
+    var fast_node: MappedSmall = undefined;
+    try fast_node.open_with_checkpoint(
+        mem,
+        journal.FileStore.init(log_file),
+        .mainnet,
+        id_b,
+        never,
+        false,
+        map,
+        null,
+        true,
+        tmp.dir,
+    );
+    try testing.expect(fast_node.checkpoint_restored);
+    try testing.expectEqual(checkpoint.Provenance.fast_sync, fast_node.provenance);
+    try testing.expectEqual(want_digest, try compute_digest(&fast_node));
+
+    // Non-fast-sync session must reject fast_sync snapshot and fall back to full replay.
+    var full_node: MappedSmall = undefined;
+    try full_node.open_with_checkpoint(
+        mem,
+        journal.FileStore.init(log_file),
+        .mainnet,
+        id_b,
+        never,
+        false,
+        map,
+        null,
+        false,
+        tmp.dir,
+    );
+    try testing.expect(!full_node.checkpoint_restored);
+    try testing.expectEqual(checkpoint.Provenance.full, full_node.provenance);
+    try testing.expectEqual(want_digest, try compute_digest(&full_node));
+
+    // Upgrading to a full checkpoint preserves .full provenance even under fast_sync,
+    // while checkpoint_dir == null (used by CLI verify) never restores any snapshot.
+    try full_node.save_checkpoint();
+    var fast_full: MappedSmall = undefined;
+    try fast_full.open_with_checkpoint(
+        mem,
+        journal.FileStore.init(log_file),
+        .mainnet,
+        id_b,
+        never,
+        false,
+        map,
+        null,
+        true,
+        tmp.dir,
+    );
+    try testing.expect(fast_full.checkpoint_restored);
+    try testing.expectEqual(checkpoint.Provenance.full, fast_full.provenance);
+
+    var verify_node: MappedSmall = undefined;
+    try verify_node.open_with_checkpoint(
+        mem,
+        journal.FileStore.init(log_file),
+        .mainnet,
+        id_b,
+        never,
+        false,
+        map,
+        null,
+        false,
+        null,
+    );
+    try testing.expect(!verify_node.checkpoint_restored);
+    try testing.expectEqual(want_digest, try compute_digest(&verify_node));
 }

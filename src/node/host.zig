@@ -115,6 +115,8 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
         checkpoint_saved: bool,
         checkpoint_restored: bool,
         checkpoint_seq: u64,
+        provenance: checkpoint.Provenance,
+        pending_skip_auth: bool,
 
         pub fn open(
             self: *Self,
@@ -245,6 +247,8 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             self.checkpoint_saved = false;
             self.checkpoint_restored = false;
             self.checkpoint_seq = 0;
+            self.provenance = .full;
+            self.pending_skip_auth = false;
             memory.work.init();
             memory.work.workers = workers;
             memory.checkpoint_window.reset();
@@ -293,12 +297,15 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             assert(tip.has_genesis);
             assert(tip.height == self.catalog.height);
             const binding = self.checkpoint_binding(tip);
+            const bank = &self.memory.banks[self.side];
             try checkpoint.save(
                 dir,
                 binding,
+                self.provenance,
                 &self.head,
                 &self.memory.subtrees,
                 &self.index,
+                &bank.undo,
                 self.session,
                 self.checkpoint_seq,
             );
@@ -425,18 +432,22 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             assert(self.stopped and !self.competing);
             const dir = self.checkpoint_dir orelse return false;
             const binding = self.checkpoint_binding(tip);
-            checkpoint.load(
+            const prov = checkpoint.load(
                 dir,
                 binding,
+                self.fast_sync,
                 &self.head,
                 &self.memory.subtrees,
                 &bank.index,
                 &self.index,
+                &bank.undo,
                 generation,
             ) catch return false;
             self.rebuild_catalog(bank, tip) catch return false;
-            bank.undo.reset();
+            self.provenance = prov;
+            self.pending_skip_auth = false;
             assert(self.catalog.height == tip.height);
+            assert(self.fast_sync or self.provenance == .full);
             return true;
         }
 
@@ -444,6 +455,8 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             self.stopped = true;
             self.checkpoint_restored = false;
             self.checkpoint_saved = false;
+            self.provenance = .full;
+            self.pending_skip_auth = false;
             const mem = self.memory;
             self.side = 0;
             self.competing = false;
@@ -478,6 +491,8 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
                 return;
             }
             mem.subtrees.reset();
+            self.provenance = .full;
+            self.pending_skip_auth = false;
             self.catalog = try self.start_catalog(bank);
             if (!std.mem.eql(u8, &first.meta.hash, &self.catalog.tip())) return error.WrongGenesis;
             bank.undo.reset();
@@ -592,6 +607,7 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
                 self.buffers(bank),
                 skip_auth,
             );
+            self.pending_skip_auth = skip_auth;
             assert(self.index.state == .preparing);
         }
 
@@ -612,6 +628,8 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             const bank = &self.memory.banks[self.side];
             branch.after_publish(&self.head, &self.index, self.buffers(bank));
             self.head = work.next;
+            if (self.pending_skip_auth) self.provenance = .fast_sync;
+            self.pending_skip_auth = false;
             assert(self.index.state != .preparing);
         }
 
@@ -705,7 +723,7 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             // Join even on a failed read or ledger error. No journal mutation
             // and no rollback may reuse draft memory until every worker returns.
             if (workers) |pool| try pool.finish();
-            try result;
+            const skipped = try result;
             var records: [journal.replacement_max]journal.Replacement = undefined;
             const blocks = try draft.replacement(self.head.chain.work, &records);
             var offsets: [journal.replacement_max]u64 = undefined;
@@ -713,6 +731,7 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             if (self.mapping != null) try draft.catalog.check_staging(bodies);
             try self.log.append_group(blocks);
             self.finish_records(draft, bodies);
+            if (skipped) self.provenance = .fast_sync;
             return @intCast(blocks.len);
         }
 
@@ -722,12 +741,13 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             first: []const u8,
             limit: u32,
             now: u64,
-        ) !void {
+        ) !bool {
             assert(self.stopped and !self.competing);
             assert(limit >= 2 and limit <= journal.replacement_max);
             const mem = self.memory;
             const draft = &mem.candidate;
             const bank = &mem.banks[self.side];
+            var skipped = false;
             for (0..limit) |i| {
                 const bytes = if (i == 0) first else try source.next(
                     &draft.head,
@@ -744,9 +764,11 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
                     self.buffers(bank),
                     skip_auth,
                 );
+                if (skip_auth) skipped = true;
                 assert(draft.catalog.height == draft.base + i + 1);
                 mem.subtrees.stage(@intCast(i + 1), &draft.head.notes.completed);
             }
+            return skipped;
         }
 
         // All fallible catalog validation must precede the durable decision.

@@ -90,6 +90,11 @@ pub const OpenFiles = struct {
     }
 };
 
+pub const Options = struct {
+    fast_sync: bool = false,
+    checkpoint: bool = true,
+};
+
 pub fn attach(
     host: *node.Production,
     path: []const u8,
@@ -99,7 +104,7 @@ pub fn attach(
     workers: ?*batch.Pool,
 ) !OpenFiles {
     assert(path.len > 0);
-    const result = try attach_configured(host, path, create, network, modern, workers, false);
+    const result = try attach_configured(host, path, create, network, modern, workers, .{});
     assert(!host.fast_sync);
     return result;
 }
@@ -111,7 +116,7 @@ pub fn attach_configured(
     network: rules.Network,
     modern: bool,
     workers: ?*batch.Pool,
-    fast_sync: bool,
+    opts: Options,
 ) !OpenFiles {
     var dir = try std.fs.cwd().openDir(std.fs.path.dirname(path) orelse ".", .{ .iterate = true });
     errdefer dir.close();
@@ -131,8 +136,8 @@ pub fn attach_configured(
         modern,
         storage.mapping,
         workers,
-        fast_sync,
-        dir,
+        opts.fast_sync,
+        if (opts.checkpoint) dir else null,
     );
     assert(!host.stopped);
     assert(host.network == network and host.modern == modern);

@@ -41,7 +41,7 @@ pub const production_limit: u32 = 1 << 18;
 pub const trial_limit: u32 = 2048;
 
 /// Private `index.Write` element type extracted without modifying `src/state/index/root.zig`.
-const Write = std.meta.Elem(@FieldType(idx.Index, "writes"));
+pub const Write = std.meta.Elem(@FieldType(idx.Index, "writes"));
 
 comptime {
     assert(depth_max == 100);
@@ -52,7 +52,7 @@ comptime {
     assert(@FieldType(Write, "slot") == u32);
 }
 
-const FrameMeta = struct {
+pub const FrameMeta = struct {
     prior_height: u32 = 0,
     child_height: u32 = 0,
     prior_stamp: idx.Stamp = .{ .generation = 0, .tip = c.zero },
@@ -151,6 +151,32 @@ pub fn Window(comptime limit: u32) type {
             assert(self.frame_len <= depth_max);
             assert(self.write_len <= limit);
             return self.write_len;
+        }
+
+        /// Returns the physical ring slot for logical offset `0..frame_len`.
+        pub fn logical_slot(self: *const Self, offset: u32) u32 {
+            assert(self.frame_head < depth_max);
+            assert(offset < self.frame_len);
+            return self.slot_at(offset);
+        }
+
+        /// Validates a deserialized undo ring against `(source, selected)` before use.
+        pub fn validate_restored(
+            self: *const Self,
+            source: *const idx.Index,
+            selected: *const ledger.State,
+        ) bool {
+            assert(source.table.len > 0);
+            if (self.frame_len > depth_max or self.write_len > limit) return false;
+            if (self.frame_head >= depth_max or self.write_head >= limit) return false;
+            if (self.frame_len == 0) return self.write_len == 0;
+            if (!self.verify_retained_chain(source, selected)) return false;
+            for (0..self.frame_len) |i| {
+                const slot = self.slot_at(@intCast(i));
+                self.states[slot].check_context() catch return false;
+            }
+            assert(self.frame_len <= depth_max);
+            return true;
         }
 
         fn slot_at(self: *const Self, offset: u32) u32 {

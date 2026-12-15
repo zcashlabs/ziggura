@@ -28,6 +28,7 @@ const ledger = @import("../state/root.zig").ledger;
 const pools = @import("../state/root.zig").pools;
 const subtrees = @import("../state/root.zig").subtree_index;
 const journal = @import("../storage/root.zig").journal;
+const window = @import("undo_window.zig");
 
 const Dir = std.fs.Dir;
 const File = std.fs.File;
@@ -36,11 +37,16 @@ const CellTag = @FieldType(Cell, "tag");
 const CellValue = @FieldType(Cell, "value");
 
 pub const magic = [8]u8{ 'Z', 'I', 'G', 'S', 'N', 'A', 'P', '1' };
-pub const format_version: u32 = 1;
+pub const format_version: u32 = 2;
 pub const header_bytes: u32 = 192;
 pub const checksum_bytes: u32 = 32;
 pub const sparse_entry_bytes: u32 = @sizeOf(u32) + @sizeOf(Cell);
 pub const filename_len: usize = 52;
+
+pub const Provenance = enum(u8) {
+    full = 0,
+    fast_sync = 1,
+};
 
 const checksum_personal: [16]u8 = "ZakuraStateSnp01".*;
 const layout_personal: [16]u8 = "ZakuraSnapLay001".*;
@@ -82,6 +88,7 @@ pub const Binding = struct {
 
 pub const Header = struct {
     binding: Binding,
+    provenance: Provenance,
     cells: u32,
     non_empty: u32,
     live: u32,
@@ -90,6 +97,10 @@ pub const Header = struct {
     state_bytes: u32,
     cell_bytes: u32,
     subtree_entry_bytes: u32,
+    undo_frames: u32,
+    undo_writes: u32,
+    frame_meta_bytes: u32,
+    write_entry_bytes: u32,
     layout_hash: [32]u8,
 };
 
@@ -110,7 +121,7 @@ comptime {
 
 fn assert_plain_data_roots() void {
     comptime {
-        var queue: [128]type = undefined;
+        var queue: [256]type = undefined;
         var head: usize = 0;
         var tail: usize = 0;
         queue[tail] = ledger.State;
@@ -119,7 +130,11 @@ fn assert_plain_data_roots() void {
         tail += 1;
         queue[tail] = subtrees.Entry;
         tail += 1;
-        for (0..256) |_| {
+        queue[tail] = window.FrameMeta;
+        tail += 1;
+        queue[tail] = window.Write;
+        tail += 1;
+        for (0..512) |_| {
             if (head == tail) break;
             const T = queue[head];
             head += 1;
@@ -263,6 +278,9 @@ pub fn layout_fingerprint() [32]u8 {
     hash_type_layout(&hasher, Cell);
     hash_type_layout(&hasher, CellValue);
     hash_type_layout(&hasher, CellTag);
+    hash_type_layout(&hasher, idx.Stamp);
+    hash_type_layout(&hasher, window.FrameMeta);
+    hash_type_layout(&hasher, window.Write);
     var out: [32]u8 = undefined;
     hasher.final(&out);
     assert(out.len == 32);
@@ -278,11 +296,29 @@ pub fn expected_file_size(header: *const Header) ?u64 {
         @as(u64, header.subtree_counts[2]);
     const sub_bytes = std.math.mul(u64, sub_total, header.subtree_entry_bytes) catch return null;
     const cell_bytes = std.math.mul(u64, header.non_empty, sparse_entry_bytes) catch return null;
+    const undo_meta_bytes = std.math.mul(
+        u64,
+        header.undo_frames,
+        header.frame_meta_bytes,
+    ) catch return null;
+    const undo_state_bytes = std.math.mul(
+        u64,
+        header.undo_frames,
+        header.state_bytes,
+    ) catch return null;
+    const undo_write_bytes = std.math.mul(
+        u64,
+        header.undo_writes,
+        header.write_entry_bytes,
+    ) catch return null;
     var total: u64 = header_bytes;
     total = std.math.add(u64, total, header.state_bytes) catch return null;
     total = std.math.add(u64, total, sub_bytes) catch return null;
     total = std.math.add(u64, total, cell_bytes) catch return null;
     total = std.math.add(u64, total, header.used) catch return null;
+    total = std.math.add(u64, total, undo_meta_bytes) catch return null;
+    total = std.math.add(u64, total, undo_state_bytes) catch return null;
+    total = std.math.add(u64, total, undo_write_bytes) catch return null;
     total = std.math.add(u64, total, checksum_bytes) catch return null;
     return total;
 }
@@ -294,7 +330,8 @@ fn encode_header(header: *const Header, out: *[header_bytes]u8) void {
     w.int(u32, format_version) catch unreachable;
     w.int(u32, network_code(header.binding.network)) catch unreachable;
     w.int(u8, @intFromBool(header.binding.modern)) catch unreachable;
-    w.put(&[_]u8{ 0, 0, 0 }) catch unreachable;
+    w.int(u8, @intFromEnum(header.provenance)) catch unreachable;
+    w.put(&[_]u8{ 0, 0 }) catch unreachable;
     w.put(&header.binding.journal_id) catch unreachable;
     w.int(u32, header.binding.tip_height) catch unreachable;
     w.put(&header.binding.tip_hash) catch unreachable;
@@ -311,12 +348,15 @@ fn encode_header(header: *const Header, out: *[header_bytes]u8) void {
     w.put(&header.layout_hash) catch unreachable;
     w.int(u64, header.binding.record_count) catch unreachable;
     w.int(u64, header.binding.journal_generation) catch unreachable;
-    w.put(&[_]u8{0} ** 16) catch unreachable;
+    w.int(u32, header.undo_frames) catch unreachable;
+    w.int(u32, header.undo_writes) catch unreachable;
+    w.int(u32, header.frame_meta_bytes) catch unreachable;
+    w.int(u32, header.write_entry_bytes) catch unreachable;
     assert(w.pos == header_bytes);
     assert(std.mem.eql(u8, out[0..8], &magic));
 }
 
-fn decode_header(raw: *const [header_bytes]u8, want: Binding) Error!Header {
+fn decode_header(raw: *const [header_bytes]u8, want: Binding, allow_fast_sync: bool) Error!Header {
     var r = c.Reader.init(raw) catch return error.CorruptSnapshot;
     const raw_magic = r.fixed(8) catch return error.CorruptSnapshot;
     if (!std.mem.eql(u8, raw_magic, &magic)) return error.SnapshotMagic;
@@ -324,8 +364,15 @@ fn decode_header(raw: *const [header_bytes]u8, want: Binding) Error!Header {
     if (version != format_version) return error.SnapshotVersion;
     const net_code = r.int(u32) catch return error.CorruptSnapshot;
     const modern_byte = r.int(u8) catch return error.CorruptSnapshot;
-    const pad0 = r.fixed(3) catch return error.CorruptSnapshot;
-    if (pad0[0] != 0 or pad0[1] != 0 or pad0[2] != 0) return error.CorruptSnapshot;
+    const prov_byte = r.int(u8) catch return error.CorruptSnapshot;
+    const pad0 = r.fixed(2) catch return error.CorruptSnapshot;
+    if (pad0[0] != 0 or pad0[1] != 0) return error.CorruptSnapshot;
+    const provenance: Provenance = switch (prov_byte) {
+        0 => .full,
+        1 => .fast_sync,
+        else => return error.CorruptSnapshot,
+    };
+    if (provenance == .fast_sync and !allow_fast_sync) return error.SnapshotBinding;
     if (net_code != network_code(want.network) or modern_byte != @intFromBool(want.modern)) {
         return error.SnapshotBinding;
     }
@@ -342,13 +389,13 @@ fn decode_header(raw: *const [header_bytes]u8, want: Binding) Error!Header {
     {
         return error.SnapshotBinding;
     }
-    const header = try decode_header_tail(&r, want);
+    const header = try decode_header_tail(&r, want, provenance);
     assert(r.pos == header_bytes);
     assert(header.binding.tip_height == want.tip_height);
     return header;
 }
 
-fn decode_header_tail(r: *c.Reader, want: Binding) Error!Header {
+fn decode_header_tail(r: *c.Reader, want: Binding, provenance: Provenance) Error!Header {
     const cells = r.int(u32) catch return error.CorruptSnapshot;
     const non_empty = r.int(u32) catch return error.CorruptSnapshot;
     const live = r.int(u32) catch return error.CorruptSnapshot;
@@ -364,10 +411,10 @@ fn decode_header_tail(r: *c.Reader, want: Binding) Error!Header {
     const layout_hash = r.fixed(32) catch return error.CorruptSnapshot;
     const record_count = r.int(u64) catch return error.CorruptSnapshot;
     const journal_gen = r.int(u64) catch return error.CorruptSnapshot;
-    const reserved = r.fixed(16) catch return error.CorruptSnapshot;
-    for (reserved) |byte| {
-        if (byte != 0) return error.CorruptSnapshot;
-    }
+    const undo_frames = r.int(u32) catch return error.CorruptSnapshot;
+    const undo_writes = r.int(u32) catch return error.CorruptSnapshot;
+    const frame_meta_bytes = r.int(u32) catch return error.CorruptSnapshot;
+    const write_entry_bytes = r.int(u32) catch return error.CorruptSnapshot;
     if (record_count != want.record_count or journal_gen != want.journal_generation) {
         return error.SnapshotBinding;
     }
@@ -375,15 +422,21 @@ fn decode_header_tail(r: *c.Reader, want: Binding) Error!Header {
     if (state_bytes != @sizeOf(ledger.State) or
         cell_bytes != @sizeOf(Cell) or
         sub_bytes != @sizeOf(subtrees.Entry) or
+        frame_meta_bytes != @sizeOf(window.FrameMeta) or
+        write_entry_bytes != @sizeOf(window.Write) or
         !std.mem.eql(u8, layout_hash, &want_layout))
     {
         return error.LayoutMismatch;
     }
     if (non_empty > cells or live > non_empty) return error.CorruptSnapshot;
+    if (undo_frames > window.depth_max or (undo_frames == 0 and undo_writes != 0)) {
+        return error.CorruptSnapshot;
+    }
     assert(r.pos == header_bytes);
     assert(live <= non_empty);
     return .{
         .binding = want,
+        .provenance = provenance,
         .cells = cells,
         .non_empty = non_empty,
         .live = live,
@@ -392,6 +445,10 @@ fn decode_header_tail(r: *c.Reader, want: Binding) Error!Header {
         .state_bytes = state_bytes,
         .cell_bytes = cell_bytes,
         .subtree_entry_bytes = sub_bytes,
+        .undo_frames = undo_frames,
+        .undo_writes = undo_writes,
+        .frame_meta_bytes = frame_meta_bytes,
+        .write_entry_bytes = write_entry_bytes,
         .layout_hash = layout_hash.*,
     };
 }
@@ -539,12 +596,84 @@ fn verify_trailer(file: File, hasher: *c.Blake) Error!void {
     assert(trailing == 0);
 }
 
+fn write_undo_window(file: File, hasher: *c.Blake, undo: anytype) Error!void {
+    const frames = undo.retained_blocks();
+    const total_writes = undo.retained_writes();
+    assert(frames <= window.depth_max);
+    assert(total_writes <= undo.writes.len);
+    if (frames == 0) {
+        assert(total_writes == 0);
+        return;
+    }
+    var write_offset: u32 = 0;
+    for (0..frames) |i| {
+        const slot = undo.logical_slot(@intCast(i));
+        var meta = undo.meta[slot];
+        meta.write_start = write_offset;
+        write_offset += meta.write_count;
+        try write_and_hash(file, hasher, std.mem.asBytes(&meta));
+    }
+    assert(write_offset == total_writes);
+    for (0..frames) |i| {
+        const slot = undo.logical_slot(@intCast(i));
+        try write_and_hash(file, hasher, std.mem.asBytes(&undo.states[slot]));
+    }
+    const cap = undo.writes.len;
+    for (0..frames) |i| {
+        const slot = undo.logical_slot(@intCast(i));
+        const meta = &undo.meta[slot];
+        if (meta.write_count == 0) continue;
+        const start: usize = @intCast(meta.write_start);
+        const count: usize = @intCast(meta.write_count);
+        const first = @min(count, cap - start);
+        try write_and_hash(file, hasher, std.mem.sliceAsBytes(undo.writes[start..][0..first]));
+        if (first < count) {
+            const rest = count - first;
+            try write_and_hash(file, hasher, std.mem.sliceAsBytes(undo.writes[0..rest]));
+        }
+    }
+}
+
+fn read_undo_window(
+    file: File,
+    hasher: *c.Blake,
+    dst_undo: anytype,
+    frames: u32,
+    writes: u32,
+) Error!void {
+    assert(frames <= window.depth_max);
+    assert(writes <= dst_undo.writes.len);
+    dst_undo.reset();
+    if (frames == 0) {
+        assert(writes == 0);
+        return;
+    }
+    try read_and_hash(file, hasher, std.mem.sliceAsBytes(dst_undo.meta[0..frames]));
+    for (0..frames) |i| {
+        try read_and_hash(file, hasher, std.mem.asBytes(&dst_undo.states[i]));
+    }
+    const write_bytes = std.mem.sliceAsBytes(dst_undo.writes[0..writes]);
+    var offset: usize = 0;
+    while (offset < write_bytes.len) {
+        const end = @min(write_bytes.len, offset + script_chunk_bytes);
+        try read_and_hash(file, hasher, write_bytes[offset..end]);
+        offset = end;
+    }
+    dst_undo.frame_head = 0;
+    dst_undo.frame_len = frames;
+    dst_undo.write_head = 0;
+    dst_undo.write_len = writes;
+    assert(dst_undo.frame_len == frames);
+    assert(dst_undo.write_len == writes);
+}
+
 fn write_payload(
     file: File,
     header: *const Header,
     head: *const ledger.State,
     subtree_store: anytype,
     index: *const idx.Index,
+    undo: anytype,
 ) Error!void {
     var header_raw: [header_bytes]u8 = undefined;
     encode_header(header, &header_raw);
@@ -559,6 +688,7 @@ fn write_payload(
     }
     try write_sparse_table(file, &hasher, index.table, header.non_empty);
     try write_scripts_stream(file, &hasher, index.scripts[0..header.used]);
+    try write_undo_window(file, &hasher, undo);
     var digest: [checksum_bytes]u8 = undefined;
     hasher.final(&digest);
     file.writeAll(&digest) catch return error.SnapshotIo;
@@ -569,9 +699,11 @@ fn write_payload(
 pub fn save(
     dir: Dir,
     binding: Binding,
+    provenance: Provenance,
     head: *const ledger.State,
     subtree_store: anytype,
     index: *const idx.Index,
+    undo: anytype,
     session: journal.JournalId,
     save_seq: u64,
 ) Error!void {
@@ -589,8 +721,14 @@ pub fn save(
     }
     const non_empty = count_non_empty(index.table);
     if (index.live > non_empty) return error.CorruptSnapshot;
+    const undo_frames = undo.retained_blocks();
+    const undo_writes = undo.retained_writes();
+    if (undo_frames > window.depth_max or undo_writes > undo.writes.len) {
+        return error.CorruptSnapshot;
+    }
     const header: Header = .{
         .binding = binding,
+        .provenance = provenance,
         .cells = @intCast(index.table.len),
         .non_empty = non_empty,
         .live = index.live,
@@ -599,6 +737,10 @@ pub fn save(
         .state_bytes = @sizeOf(ledger.State),
         .cell_bytes = @sizeOf(Cell),
         .subtree_entry_bytes = @sizeOf(subtrees.Entry),
+        .undo_frames = undo_frames,
+        .undo_writes = undo_writes,
+        .frame_meta_bytes = @sizeOf(window.FrameMeta),
+        .write_entry_bytes = @sizeOf(window.Write),
         .layout_hash = layout_fingerprint(),
     };
     const want_size = expected_file_size(&header) orelse return error.CorruptSnapshot;
@@ -613,7 +755,7 @@ pub fn save(
     defer file.close();
     errdefer dir.deleteFileZ(temp) catch {};
 
-    try write_payload(file, &header, head, subtree_store, index);
+    try write_payload(file, &header, head, subtree_store, index, undo);
     _ = try check_file_stat(file, want_size);
     file.sync() catch return error.SnapshotIo;
     p.renameatZ(dir.fd, temp, dir.fd, path) catch return error.SnapshotIo;
@@ -657,17 +799,41 @@ fn open_snapshot_file(dir: Dir, path: [:0]const u8) Error!File {
     return file;
 }
 
+fn finalize_loaded_index(
+    loaded: *idx.Index,
+    header: *const Header,
+    generation: u64,
+) Error!void {
+    const next_gen = std.math.add(u64, generation, 1 + @as(u64, header.binding.tip_height)) catch
+        return error.CorruptSnapshot;
+    loaded.live = header.live;
+    loaded.used = header.used;
+    loaded.stamp = .{ .generation = next_gen, .tip = header.binding.tip_hash };
+    loaded.state = .idle;
+    loaded.changed = 0;
+    loaded.pending_live = header.live;
+    loaded.pending_used = header.used;
+    loaded.prior = loaded.stamp;
+    loaded.prior_live = header.live;
+    loaded.prior_used = header.used;
+    loaded.usage = null;
+    assert(loaded.live == header.live);
+    assert(loaded.used == header.used);
+}
+
 /// Fail-closed load of an authenticated snapshot matching `binding`.
 /// On ANY error, caller must discard partially populated buffers and replay from genesis.
 pub fn load(
     dir: Dir,
     binding: Binding,
+    allow_fast_sync: bool,
     dst_head: *ledger.State,
     dst_subtrees: anytype,
     backing: anytype,
     dst_index: *idx.Index,
+    dst_undo: anytype,
     generation: u64,
-) Error!void {
+) Error!Provenance {
     var path_buf: [64]u8 = undefined;
     const path = filename(binding.journal_id, &path_buf);
     const file = try open_snapshot_file(dir, path);
@@ -677,10 +843,11 @@ pub fn load(
     var header_raw: [header_bytes]u8 = undefined;
     var hasher = c.hash_init(checksum_personal);
     try read_and_hash(file, &hasher, &header_raw);
-    const header = try decode_header(&header_raw, binding);
+    const header = try decode_header(&header_raw, binding, allow_fast_sync);
     const max_cells: u32 = @intCast(backing.table.len);
     if (!resize.is_valid_cells(header.cells, max_cells)) return error.IndexCapacity;
     if (header.used > backing.scripts.len) return error.ScriptCapacity;
+    if (header.undo_writes > dst_undo.writes.len) return error.CorruptSnapshot;
     for (0..3) |pool_idx| {
         if (header.subtree_counts[pool_idx] > dst_subtrees.entries[pool_idx].len) {
             return error.SubtreeMismatch;
@@ -701,26 +868,16 @@ pub fn load(
     var loaded = try resize.init_prefix(backing, binding.tip_hash, header.cells);
     const present = try read_sparse_table(file, &hasher, loaded.table, header.non_empty);
     try read_scripts_stream(file, &hasher, loaded.scripts[0..header.used]);
+    try read_undo_window(file, &hasher, dst_undo, header.undo_frames, header.undo_writes);
     try verify_trailer(file, &hasher);
     if (present != header.live) return error.CorruptSnapshot;
     try validate_restored_state(binding, dst_head, dst_subtrees);
-
-    const next_gen = std.math.add(u64, generation, 1 + @as(u64, binding.tip_height)) catch
-        return error.CorruptSnapshot;
-    loaded.live = header.live;
-    loaded.used = header.used;
-    loaded.stamp = .{ .generation = next_gen, .tip = binding.tip_hash };
-    loaded.state = .idle;
-    loaded.changed = 0;
-    loaded.pending_live = header.live;
-    loaded.pending_used = header.used;
-    loaded.prior = loaded.stamp;
-    loaded.prior_live = header.live;
-    loaded.prior_used = header.used;
-    loaded.usage = null;
+    try finalize_loaded_index(&loaded, &header, generation);
+    if (!dst_undo.validate_restored(&loaded, dst_head)) return error.CorruptSnapshot;
     dst_index.* = loaded;
     assert(dst_index.live == header.live);
     assert(dst_index.used == header.used);
+    return header.provenance;
 }
 
 /// Best-effort removal of a stale snapshot sidecar (e.g. after rollback).
