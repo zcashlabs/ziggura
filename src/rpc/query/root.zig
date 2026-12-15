@@ -90,6 +90,7 @@ const mainnet_upgrades = [_]UpgradeSpec{
     upgrade_spec(.nu6_2, "NU6.2", 3_364_600),
     upgrade_spec(.nu6_3, "NU6.3", 3_428_143),
     upgrade_spec(.nu7, "NU7", 3_543_405),
+    upgrade_spec(.nu8, "NU8", 3_685_000),
 };
 
 const testnet_upgrades = [_]UpgradeSpec{
@@ -1048,7 +1049,7 @@ test "Mainnet node.Trial verifies PoW chain, genesis tx, and honest non-synced p
     try testing.expectEqual(@as(u32, 6), bi.estimated_height);
     try testing.expectEqual(@as(u32, 0), bi.consensus.chain_tip);
     try testing.expectEqual(@as(u32, 0), bi.consensus.next_block);
-    try testing.expectEqual(@as(usize, 11), bi.upgrades.len);
+    try testing.expectEqual(@as(usize, 12), bi.upgrades.len);
     for (bi.upgrades) |u| try testing.expectEqual(rpc.UpgradeStatus.pending, u.status);
     _ = try expect_reply_encodes_valid_json(info_rep, &json_buf);
 

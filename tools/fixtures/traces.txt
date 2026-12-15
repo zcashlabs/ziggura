@@ -1,6 +1,6 @@
 $ simulate 1 4
 Seed 1 cases 4 blocks 60 injected failures 4 restarts 8
-Checked 176 frames in 1885 fragments. Transcript 9c8dbfeba89c76de4ba38ccdab7916bd2788ca6914a7cc318bb33f9afdae1056
+Checked 176 frames in 1885 fragments. Transcript 0ffaa02c326fea8d3e7fee5a8e27b7b7a7595b04a539f1b06a7964b00c164637
 Index model published 1626 rejected 2470 reversed 422. Digest 7ea60a9a2d9586d6bc141cbef04795eb2a8f0747dcdfd059e743fce46f2546a3
 $ powercut 1 64
 Seed 1 steps 64 faults 19 restarts 23 rollbacks 9 short I/O steps 24
@@ -48,7 +48,7 @@ Sent 586 dropped 291 reordered 128 duplicated 39 probes 0
 Digest 5879bc3cf96f5281eee08df54111e95a094b8a55924ac768520c0d861701acee
 $ simulate 18446744073709551614 4
 Seed 18446744073709551614 cases 4 blocks 108 injected failures 3 restarts 7
-Checked 264 frames in 2970 fragments. Transcript d9f3a0fcd3c8fcb82d4bbea916ebe48c5798768e8aa57c5cad1d4b1f6a47090d
+Checked 264 frames in 2970 fragments. Transcript 00f3e324bc7b84b1102de9f5ab3350e7b33a15f43cb5a7a816e7d869ee14d21b
 Index model published 1648 rejected 2448 reversed 403. Digest 1e2501b3fa62e1ab2335219c7f45dbbc776a9ee5e780957f6d89bb3b123000a8
 $ powercut 18446744073709551614 64
 Seed 18446744073709551614 steps 64 faults 29 restarts 32 rollbacks 7 short I/O steps 31

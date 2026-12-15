@@ -578,11 +578,41 @@ test "public Testnet NU8 settlement accepts v6 and v7 coinbases and ZIP 1018 FDL
     try testing.expectEqual(@as(u64, seed.balance + 6_000), settled.reserve.?.balance);
     try testing.expectEqual(@as(i64, 0), settled.fdldf);
 
-    // 2. Mainnet NU8 is unassigned -> must fail closed with error.Nu8NotActive.
+    // 2. Mainnet pre-NU8 (3,684,999) fails closed; Mainnet NU8 (3,685,000) redirects Major Grants
+    //    to the FDLDF lockbox while keeping Deferred lockbox and miner outputs exact.
     try testing.expectError(
         error.Nu8NotActive,
-        nu8_funding.settle(.mainnet, h, &ltx, fees, 0, seed, prior, 0, &delta),
+        nu8_funding.settle(.mainnet, 3_684_999, &ltx, fees, 0, seed, prior, 0, &delta),
     );
+    const mh: u32 = 3_685_000;
+    const m_seed = funding.ReserveState.seed(.mainnet);
+    const m_v7_bytes = try ev.build_v7_nu8_coinbase(
+        mh,
+        52_083_333,
+        fees,
+        6_249_999,
+        4_166_666,
+        miner_script.slice(),
+        &.{},
+        &buf,
+    );
+    const m_ltx = try v7_bridge.LedgerTx.decode(m_v7_bytes);
+    var m_delta = pools.Delta{};
+    m_delta.amounts[0] = @as(i128, 41_666_668 + 4_000) - @as(i128, fees);
+    const m_settled = try nu8_funding.settle(
+        .mainnet,
+        mh,
+        &m_ltx,
+        fees,
+        0,
+        m_seed,
+        prior,
+        0,
+        &m_delta,
+    );
+    try testing.expectEqual(@as(i64, 50_000 + 6_249_999), m_settled.balances[5]);
+    try testing.expectEqual(@as(i64, 4_166_666), m_settled.fdldf);
+    try testing.expectEqual(@as(u64, m_seed.balance + 6_000), m_settled.reserve.?.balance);
 }
 
 test "runtime fixtures/nu7.zref 401-block Mainnet NU6.3 to NU7 differential audit" {

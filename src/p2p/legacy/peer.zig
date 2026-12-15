@@ -6,7 +6,7 @@ const c = @import("../../common/root.zig").codec;
 const rules = @import("../../chain/root.zig").rules;
 const wire = @import("../../wire/root.zig").legacy;
 
-pub const local_version: u32 = 170_200;
+pub const local_version: u32 = wire.protocol_version_nu8_mainnet;
 pub const handshake_ms: u64 = 10_000;
 pub const heartbeat_ms: u64 = 30_000;
 pub const pong_ms: u64 = 15_000;
@@ -127,9 +127,16 @@ pub const Session = struct {
 
     pub fn init(config: Config) Session {
         assert(config.nonce != 0);
+        const nu8_active = rules.epoch(config.network, config.height).at_least(.nu8);
         const minimum: u32 = switch (config.network) {
-            .mainnet => wire.protocol_version_nu7_mainnet,
-            .testnet => wire.protocol_version_nu7_testnet,
+            .mainnet => if (nu8_active)
+                wire.protocol_version_nu8_mainnet
+            else
+                wire.protocol_version_nu7_mainnet,
+            .testnet => if (nu8_active)
+                wire.protocol_version_nu8_testnet
+            else
+                wire.protocol_version_nu7_testnet,
             .regtest => wire.protocol_version_min,
         };
         assert(minimum <= local_version);
