@@ -32,6 +32,8 @@ pub const Engine = struct {
     last_commit_ms: u64 = 0,
     avg_block_bytes: u32 = 4_096,
     ready_peer_count: u8 = 0,
+    next_peer_gen: u32 = 1,
+    buffered_bytes: u64 = 0,
     peers: [t.max_peers]t.PeerSlot = [_]t.PeerSlot{.{}} ** t.max_peers,
     hashes: []c.Hash = &.{},
     window: [t.window_size]t.WindowSlot = [_]t.WindowSlot{.{}} ** t.window_size,
@@ -61,6 +63,8 @@ pub const Engine = struct {
         self.last_commit_ms = 0;
         self.avg_block_bytes = 4_096;
         self.ready_peer_count = 0;
+        self.next_peer_gen = 1;
+        self.buffered_bytes = 0;
         self.hashes = arena.hashes;
         const peers: []t.PeerSlot = &self.peers;
         for (peers) |*p| p.reset();
@@ -87,6 +91,9 @@ pub const Engine = struct {
         if (p.active) return error.PeerAlreadyActive;
         p.reset();
         p.active = true;
+        self.next_peer_gen +%= 1;
+        if (self.next_peer_gen == 0) self.next_peer_gen = 1;
+        p.gen = self.next_peer_gen;
         p.session = peer.Session.init(.{
             .network = self.network,
             .nonce = nonce | 1,
@@ -108,12 +115,26 @@ pub const Engine = struct {
         const peers: []t.PeerSlot = &self.peers;
         const p = &peers[slot];
         if (!p.active) return;
-        if (p.session.phase == .ready and self.ready_peer_count > 0) self.ready_peer_count -= 1;
+        if (p.counted_ready) {
+            assert(self.ready_peer_count > 0);
+            self.ready_peer_count -= 1;
+        }
         if (self.locator_peer == slot) self.locator_peer = t.no_peer;
         self.release_peer_slots(slot, now_ms);
         p.reset();
+        self.recompute_best_remote_height();
         self.stats.disconnects +|= 1;
         assert(!p.active);
+    }
+
+    fn recompute_best_remote_height(self: *Engine) void {
+        var best: u32 = self.committed_height;
+        const peers: []const t.PeerSlot = &self.peers;
+        for (peers) |*p| {
+            if (p.is_ready() and p.remote_height > best) best = p.remote_height;
+        }
+        self.best_remote_height = best;
+        assert(self.best_remote_height >= self.committed_height);
     }
 
     fn release_peer_slots(self: *Engine, slot: u8, now_ms: u64) void {
@@ -162,7 +183,10 @@ pub const Engine = struct {
                 if (p.remote_height > self.best_remote_height) {
                     self.best_remote_height = p.remote_height;
                 }
-                self.ready_peer_count += 1;
+                if (!p.counted_ready) {
+                    p.counted_ready = true;
+                    self.ready_peer_count += 1;
+                }
                 assert(self.ready_peer_count <= t.max_peers);
                 return .none;
             },
@@ -399,13 +423,20 @@ pub const Engine = struct {
         }
         const ws = &self.window[item.height & t.window_mask];
         if (ws.height == item.height and ws.state != .ready) {
+            const is_head = (item.height == self.committed_height + 1);
+            if (!is_head and self.buffered_bytes + payload.len > t.max_buffered_bytes) {
+                self.return_slot_from_peer(item.height, slot);
+                return true;
+            }
             const dst = arena.slice_mut(item.height);
             @memcpy(dst[0..payload.len], payload);
             ws.body_len = @intCast(payload.len);
             ws.supplier_peer = slot;
+            ws.supplier_gen = p.gen;
             ws.primary_peer = t.no_peer;
             ws.hedge_peer = t.no_peer;
             ws.state = .ready;
+            self.buffered_bytes += payload.len;
             self.stats.downloaded_blocks +|= 1;
             self.stats.downloaded_bytes +|= payload.len;
         }
@@ -418,7 +449,9 @@ pub const Engine = struct {
         assert(keep_height <= self.discovered_height);
         var h = keep_height + 1;
         while (h <= self.window_filled_height) : (h += 1) {
-            self.window[h & t.window_mask].reset();
+            const ws = &self.window[h & t.window_mask];
+            if (ws.state == .ready) self.buffered_bytes -|= ws.body_len;
+            ws.reset();
         }
         self.window_filled_height = @min(self.window_filled_height, keep_height);
         self.discovered_height = keep_height;
@@ -444,17 +477,33 @@ pub const Engine = struct {
         if (count > items_buf.len) return false;
         const items = wire.read_inventory(payload, items_buf[0..count], p.session.limits) catch
             return false;
-        p.last_progress_ms = now_ms;
+        var matched = false;
+        var rollback_to: ?u32 = null;
         for (items) |item| {
             const hash = switch (item) {
                 .block => |h| h,
                 else => continue,
             };
             const idx = p.find_in_flight(&hash) orelse continue;
+            matched = true;
             const removed = p.remove_in_flight_at(idx);
             self.return_slot_from_peer(removed.height, slot);
+            if (removed.height > self.committed_height and
+                removed.height <= self.window_filled_height)
+            {
+                const ws = &self.window[removed.height & t.window_mask];
+                if (ws.height == removed.height) {
+                    ws.notfound_count +|= 1;
+                    if (ws.notfound_count >= t.max_notfound_rollbacks) {
+                        const keep = removed.height - 1;
+                        rollback_to = if (rollback_to) |prev| @min(prev, keep) else keep;
+                    }
+                }
+            }
             if (removed.height +| 5_000 < p.remote_height) p.strikes +|= 1;
         }
+        if (matched) p.last_progress_ms = now_ms;
+        if (rollback_to) |keep| self.rollback_discovered(keep);
         assert(p.in_flight_len <= t.max_in_flight_per_peer);
         return p.strikes < t.max_strikes;
     }
@@ -784,7 +833,9 @@ pub const Engine = struct {
         assert(self.committed_height + count <= self.window_filled_height);
         for (0..count) |i| {
             const h = self.committed_height + 1 + @as(u32, @intCast(i));
-            self.window[h & t.window_mask].reset();
+            const ws = &self.window[h & t.window_mask];
+            if (ws.state == .ready) self.buffered_bytes -|= ws.body_len;
+            ws.reset();
         }
         self.committed_height += count;
         self.committed_tip = new_tip;
@@ -795,24 +846,55 @@ pub const Engine = struct {
         assert(self.committed_height <= self.discovered_height);
     }
 
-    /// Returns the peer slot that supplied invalid block `bad_height`, clears all uncommitted
-    /// blocks from that peer back to `.pending`, and disconnects it.
+    /// Pre-parses the next `count` ready block bodies and returns the first malformed height,
+    /// catching corrupted payloads before `host.append_offline` can trigger a journal replay.
+    pub fn first_malformed_in_group(
+        self: *const Engine,
+        arena: *const t.Arena,
+        count: u32,
+    ) ?u32 {
+        assert(count > 0 and count <= t.group_max);
+        const base = self.committed_height;
+        const win: []const t.WindowSlot = &self.window;
+        for (0..count) |i| {
+            const h = base + 1 + @as(u32, @intCast(i));
+            const ws = &win[h & t.window_mask];
+            assert(ws.state == .ready and ws.height == h);
+            const raw = arena.slice_const(h, ws.body_len);
+            _ = block.Parsed.parse(raw, self.network) catch return h;
+        }
+        return null;
+    }
+
+    /// Quarantines invalid block `bad_height`, rolls back the discovered chain to `bad_height - 1`,
+    /// clears uncommitted blocks from the supplier (matched by generation), and returns the slot to
+    /// ban only if the original supplier still occupies it.
     pub fn quarantine_bad_block(self: *Engine, bad_height: u32, now_ms: u64) ?u8 {
         assert(bad_height > self.committed_height);
         assert(bad_height <= self.window_filled_height);
-        const bad_slot = &self.window[bad_height & t.window_mask];
+        const win: []t.WindowSlot = &self.window;
+        const bad_slot = &win[bad_height & t.window_mask];
         const culprit = bad_slot.supplier_peer;
+        const culprit_gen = bad_slot.supplier_gen;
         var h = self.committed_height + 1;
-        while (h <= self.window_filled_height) : (h += 1) {
-            const ws = &self.window[h & t.window_mask];
-            if (ws.state == .ready and (ws.supplier_peer == culprit or h == bad_height)) {
+        while (h < bad_height) : (h += 1) {
+            const ws = &win[h & t.window_mask];
+            if (ws.state == .ready and
+                ws.supplier_peer == culprit and ws.supplier_gen == culprit_gen)
+            {
+                self.buffered_bytes -|= ws.body_len;
                 ws.state = .pending;
                 ws.body_len = 0;
                 ws.supplier_peer = t.no_peer;
+                ws.supplier_gen = 0;
                 ws.retries +|= 1;
             }
         }
-        if (culprit != t.no_peer and culprit < t.max_peers) {
+        self.rollback_discovered(bad_height - 1);
+        const peers: []const t.PeerSlot = &self.peers;
+        if (culprit != t.no_peer and culprit < t.max_peers and
+            peers[culprit].active and peers[culprit].gen == culprit_gen)
+        {
             self.on_disconnect(culprit, now_ms);
             self.stats.bans +|= 1;
             return culprit;
@@ -822,6 +904,7 @@ pub const Engine = struct {
 
     pub fn is_complete(self: *const Engine) bool {
         if (self.committed_height >= self.target_height) return true;
+        if (self.target_height != std.math.maxInt(u32)) return false;
         if (self.ready_peer_count == 0) return false;
         if (self.discovered_height > self.committed_height) return false;
         if (self.locator_peer != t.no_peer) return false;

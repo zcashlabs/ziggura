@@ -36,6 +36,8 @@ pub const partial_drain_ms: u64 = 250;
 pub const locator_refill_threshold: u32 = 16_384;
 pub const max_locator_hashes: u32 = 32;
 pub const max_strikes: u8 = 3;
+pub const max_notfound_rollbacks: u8 = 3;
+pub const max_buffered_bytes: u64 = 256 * 1024 * 1024;
 
 comptime {
     assert(std.math.isPowerOfTwo(window_size));
@@ -120,9 +122,11 @@ pub const WindowSlot = struct {
     primary_peer: u8 = no_peer,
     hedge_peer: u8 = no_peer,
     supplier_peer: u8 = no_peer,
+    supplier_gen: u32 = 0,
     assigned_ms: u64 = 0,
     hedge_ms: u64 = 0,
     retries: u8 = 0,
+    notfound_count: u8 = 0,
 
     pub fn reset(self: *WindowSlot) void {
         self.* = .{};
@@ -144,6 +148,8 @@ pub const InFlightItem = struct {
 
 pub const PeerSlot = struct {
     active: bool = false,
+    counted_ready: bool = false,
+    gen: u32 = 0,
     session: peer.Session = undefined,
     remote_height: u32 = 0,
     locator_mode: LocatorMode = .blocks,
@@ -164,6 +170,8 @@ pub const PeerSlot = struct {
 
     pub fn reset(self: *PeerSlot) void {
         self.active = false;
+        self.counted_ready = false;
+        self.gen = 0;
         self.remote_height = 0;
         self.locator_mode = .blocks;
         self.locator_pending = false;
@@ -185,7 +193,7 @@ pub const PeerSlot = struct {
 
     pub fn is_ready(self: *const PeerSlot) bool {
         assert(self.in_flight_len <= max_in_flight_per_peer);
-        return self.active and self.session.phase == .ready;
+        return self.active and self.counted_ready and self.session.phase == .ready;
     }
 
     pub fn find_in_flight(self: *const PeerSlot, hash: *const c.Hash) ?u8 {

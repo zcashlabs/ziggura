@@ -20,6 +20,8 @@ const tcp = @import("tcp.zig");
 const Host = node.Production;
 const max_peers = ibd.max_peers;
 const max_book: u16 = 512;
+const max_addrs_per_peer: u16 = 32;
+const connect_timeout_ms: u64 = 5_000;
 const tx_cap: u32 = 64 * 1024;
 const dial_cooldown_ms: u64 = 120_000;
 const report_interval_ms: u64 = 2_000;
@@ -67,6 +69,8 @@ const BookEntry = struct {
 const Conn = struct {
     fd: p.socket_t = invalid_fd,
     connecting: bool = false,
+    connect_started_ms: u64 = 0,
+    addrs_ingested: u16 = 0,
     book_idx: u16 = 0,
     addr: net.Address = undefined,
     decoder: peer.Decoder = undefined,
@@ -109,6 +113,8 @@ const Conn = struct {
             self.fd = invalid_fd;
         }
         self.connecting = false;
+        self.connect_started_ms = 0;
+        self.addrs_ingested = 0;
         self.tx_head = 0;
         self.tx_tail = 0;
         assert(!self.is_open());
@@ -192,16 +198,25 @@ const Runner = struct {
         assert(self.book_len <= max_book);
     }
 
-    fn ingest_addr_payload(self: *Runner, payload: []const u8, network: rules.Network) void {
-        assert(network != .regtest);
+    fn ingest_addr_payload(
+        self: *Runner,
+        slot: u8,
+        payload: []const u8,
+        network: rules.Network,
+    ) void {
+        assert(network != .regtest and slot < max_peers);
+        const cn = &self.conns[slot];
+        if (cn.addrs_ingested >= max_addrs_per_peer) return;
         var cursor = discovery.read_addr_header(payload) catch return;
         const limit = @min(cursor.total, 128);
         for (0..limit) |_| {
+            if (cn.addrs_ingested >= max_addrs_per_peer) break;
             const entry = cursor.next() orelse break;
             if (entry.endpoint.port == 0) continue;
             if (!discovery.is_publicly_routable(entry.endpoint.ip)) continue;
-            const addr = endpoint_to_net_addr(entry.endpoint);
-            self.add_peer_addr(addr);
+            const before = self.book_len;
+            self.add_peer_addr(endpoint_to_net_addr(entry.endpoint));
+            if (self.book_len > before) cn.addrs_ingested += 1;
         }
         assert(self.book_len <= max_book);
     }
@@ -236,6 +251,8 @@ const Runner = struct {
         const cn = &self.conns[slot];
         cn.fd = remote.fd;
         cn.connecting = remote.connecting;
+        cn.connect_started_ms = now_ms;
+        cn.addrs_ingested = 0;
         cn.book_idx = book_idx;
         cn.addr = entry.addr;
         cn.tx_head = 0;
@@ -288,6 +305,10 @@ const Runner = struct {
         for (0..max_peers) |s| {
             const cn = &self.conns[s];
             if (!cn.is_open()) continue;
+            if (cn.connecting and now_ms >= cn.connect_started_ms + connect_timeout_ms) {
+                self.drop_conn(@intCast(s), now_ms, false);
+                continue;
+            }
             var ev: i16 = if (cn.connecting) p.POLL.OUT else p.POLL.IN;
             if (!cn.connecting and cn.pending_tx() > 0) ev |= p.POLL.OUT;
             fds[nfds] = .{ .fd = cn.fd, .events = ev, .revents = 0 };
@@ -399,7 +420,9 @@ const Runner = struct {
                     }
                 },
                 .addr_payload => |ap| {
-                    if (self.engine.crawl_peers) self.ingest_addr_payload(ap, self.engine.network);
+                    if (self.engine.crawl_peers) {
+                        self.ingest_addr_payload(slot, ap, self.engine.network);
+                    }
                 },
                 .disconnect => {
                     self.drop_conn(slot, now_ms, false);
@@ -457,8 +480,15 @@ const Runner = struct {
                     hashes[0..count],
                 ) catch {};
             }
+            if (self.engine.first_malformed_in_group(arena, count)) |bad_h| {
+                if (self.engine.quarantine_bad_block(bad_h, t0)) |bad_slot| {
+                    self.drop_conn(bad_slot, t0, true);
+                }
+                break;
+            }
             var src = self.engine.group_source(arena, count);
-            const added = host.append_offline(&src, count, now_sec) catch {
+            const added = host.append_offline(&src, count, now_sec) catch |err| {
+                if (is_storage_fault(host, err)) return err;
                 try self.isolate_group(host, arena, count, tcp.elapsed_ms(timer), now_sec);
                 break;
             };
@@ -487,7 +517,8 @@ const Runner = struct {
             const ws = &self.engine.window[h & ibd.types.window_mask];
             assert(ws.state == .ready and ws.height == h);
             const raw = arena.slice_const(h, ws.body_len);
-            _ = host.accept(raw, now_sec) catch {
+            _ = host.accept(raw, now_sec) catch |err| {
+                if (is_storage_fault(host, err)) return err;
                 if (self.engine.quarantine_bad_block(h, now_ms)) |bad_slot| {
                     self.drop_conn(bad_slot, now_ms, true);
                 }
@@ -495,6 +526,20 @@ const Runner = struct {
             };
             self.engine.mark_committed(1, host.catalog.tip(), now_ms);
         }
+    }
+
+    fn is_storage_fault(host: *const Host, err: anyerror) bool {
+        if (host.stopped or host.log.is_poisoned()) return true;
+        return switch (err) {
+            error.RecoveryRequired,
+            error.CatalogFull,
+            error.Full,
+            error.NoSpace,
+            error.Io,
+            error.Unexpected,
+            => true,
+            else => false,
+        };
     }
 
     fn maybe_report(self: *Runner, now_ms: u64) void {

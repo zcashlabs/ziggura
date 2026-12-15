@@ -153,7 +153,7 @@ test "p2p/ibd: multi-peer out-of-order pipelining, stall hedge, disconnect, and 
     eng.on_disconnect(2, now_hedge + 10);
     try testing.expect(!peers[2].active);
 
-    // 5. Quarantine a bad block from peer 1 -> clears peer 1's blocks and disconnects peer 1.
+    // 5. Quarantine a bad block from peer 1 -> clears peer 1's blocks, rolls back bad_h, bans 1.
     const bad_h: u32 = peers[1].in_flight[0].height;
     try testing.expect(eng.on_frame(
         1,
@@ -164,6 +164,7 @@ test "p2p/ibd: multi-peer out-of-order pipelining, stall hedge, disconnect, and 
     const banned = eng.quarantine_bad_block(bad_h, now_hedge + 30);
     try testing.expectEqual(@as(?u8, 1), banned);
     try testing.expect(!peers[1].active);
+    try testing.expectEqual(bad_h - 1, eng.discovered_height);
 
     // 6. Reconnect peer 2 and drain all 200 blocks cleanly in grouped commits (160 + 40).
     try handshake_peer(eng, 2, total, now_hedge + 40, arena);
@@ -173,7 +174,13 @@ test "p2p/ibd: multi-peer out-of-order pipelining, stall hedge, disconnect, and 
     for (0..1000) |_| {
         if (eng.is_complete()) break;
         for ([_]u8{ 0, 2, 3 }) |s| {
-            _ = try eng.next_outbound(s, now_ms, out);
+            if (try eng.next_outbound(s, now_ms, out)) |msg| {
+                if (std.mem.eql(u8, msg.command, "getblocks")) {
+                    try testing.expect(
+                        eng.on_frame(s, make_frame("inv", inv_payload), now_ms + 2, arena) == .none,
+                    );
+                }
+            }
             while (peers[s].in_flight_len > 0) {
                 const h = peers[s].in_flight[0].height;
                 const raw = blocks_buf[h][0..lens[h]];
@@ -198,4 +205,71 @@ test "p2p/ibd: multi-peer out-of-order pipelining, stall hedge, disconnect, and 
     try testing.expect(eng.is_complete());
     try testing.expectEqual(total, eng.committed_height);
     try testing.expectEqualSlices(u8, &hashes[total], &eng.committed_tip);
+}
+
+test "p2p/ibd: ready_peer_count, ABA supplier gen, stale height, and notfound rollback" {
+    const eng = try testing.allocator.create(Engine);
+    defer testing.allocator.destroy(eng);
+    var arena_val = try Arena.map();
+    defer arena_val.unmap();
+    const arena = &arena_val;
+
+    const gen_hash = c.sha256d("genesis-v12-regression");
+    eng.init(.regtest, 0, gen_hash, gen_hash, null, false, arena);
+    const peers: []types.PeerSlot = &eng.peers;
+    const out = try testing.allocator.alloc(u8, 8 * 1024);
+    defer testing.allocator.free(out);
+
+    // 1. Stale forged height shrinks when the claiming peer disconnects.
+    try handshake_peer(eng, 0, 999_999, 100, arena);
+    try handshake_peer(eng, 1, 1, 100, arena);
+    try testing.expectEqual(@as(u8, 2), eng.ready_peer_count);
+    try testing.expectEqual(@as(u32, 999_999), eng.best_remote_height);
+    eng.on_disconnect(0, 150);
+    try testing.expectEqual(@as(u8, 1), eng.ready_peer_count);
+    try testing.expectEqual(@as(u32, 1), eng.best_remote_height);
+
+    // 2. Reused slot generation prevents banning an innocent replacement peer.
+    var blk_buf: [256]u8 = undefined;
+    const b1 = make_synthetic_block(gen_hash, 1, &blk_buf);
+    const inv1 = [_]wire.InventoryItem{.{ .block = b1.hash }};
+    var inv_buf: [64]u8 = undefined;
+    const inv_payload = try wire.write_inventory(&inv_buf, &inv1, .{});
+    try handshake_peer(eng, 0, 1, 200, arena);
+    _ = try eng.next_outbound(0, 210, out); // getblocks
+    try testing.expect(eng.on_frame(0, make_frame("inv", inv_payload), 220, arena) == .none);
+    try testing.expectEqual(@as(u32, 1), eng.discovered_height);
+    _ = try eng.next_outbound(0, 230, out); // getdata(b1)
+    try testing.expect(eng.on_frame(0, make_frame("block", b1.raw), 240, arena) == .none);
+    eng.on_disconnect(0, 250);
+    try handshake_peer(eng, 0, 1, 260, arena); // Innocent new peer reuses slot 0.
+    const banned = eng.quarantine_bad_block(1, 270);
+    try testing.expectEqual(@as(?u8, null), banned);
+    try testing.expect(peers[0].is_ready());
+    try testing.expectEqual(@as(u32, 0), eng.discovered_height);
+
+    // 3. Unrelated notfound does not refresh last_progress_ms; repeated notfound rolls back.
+    const bogus = [_]wire.InventoryItem{.{ .block = c.sha256d("unavailable-hash") }};
+    const bogus_payload = try wire.write_inventory(&inv_buf, &bogus, .{});
+    _ = try eng.next_outbound(0, 300, out); // getblocks
+    try testing.expect(eng.on_frame(0, make_frame("inv", bogus_payload), 310, arena) == .none);
+    try testing.expectEqual(@as(u32, 1), eng.discovered_height);
+    const prev_prog = peers[1].last_progress_ms;
+    const unrelated = [_]wire.InventoryItem{.{ .block = c.sha256d("unrelated") }};
+    var unrel_buf: [64]u8 = undefined;
+    const unrel_payload = try wire.write_inventory(&unrel_buf, &unrelated, .{});
+    try testing.expect(eng.on_frame(1, make_frame("notfound", unrel_payload), 999, arena) == .none);
+    try testing.expectEqual(prev_prog, peers[1].last_progress_ms);
+    for (0..types.max_notfound_rollbacks) |k| {
+        const ts: u64 = 1_050 + @as(u64, @intCast(k)) * 50;
+        var msg = (try eng.next_outbound(1, ts, out)).?;
+        if (std.mem.eql(u8, msg.command, "getblocks")) {
+            msg = (try eng.next_outbound(1, ts + 1, out)).?;
+        }
+        try testing.expectEqualStrings("getdata", msg.command);
+        try testing.expect(
+            eng.on_frame(1, make_frame("notfound", bogus_payload), ts + 10, arena) == .none,
+        );
+    }
+    try testing.expectEqual(@as(u32, 0), eng.discovered_height);
 }
