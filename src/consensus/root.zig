@@ -6,6 +6,7 @@ pub const block = @import("block.zig");
 pub const block_transaction = @import("block_transaction.zig");
 pub const checkpoints = @import("checkpoints.zig");
 pub const difficulty = @import("difficulty.zig");
+pub const equihash_solver = @import("equihash_solver.zig");
 pub const funding = @import("rewards/funding.zig");
 pub const groth16 = @import("proofs/groth16.zig");
 pub const headers = @import("headers.zig");
@@ -29,6 +30,7 @@ test {
     _ = bctv14;
     _ = checkpoints;
     _ = @import("checkpoints_proptest_test.zig");
+    _ = equihash_solver;
     _ = funding;
     _ = sprout;
     _ = sprout_ed25519;

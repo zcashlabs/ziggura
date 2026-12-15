@@ -148,7 +148,7 @@ pub const Workspace = struct {
         assert(!owner.host.stopped);
         const buf = &owner.memory.raw;
         switch (call.*) {
-            .getblocktemplate, .getmininginfo => return self.template(owner, call),
+            .getblocktemplate, .getmininginfo => return self.template(owner, call, now),
             .getpeerinfo => return .{ .value = .{ .peer_info = peers } },
             .getrawmempool => |p| {
                 const view = self.pool.report(&owner.pending.pool, p.verbose) catch |err|
@@ -321,20 +321,23 @@ pub const Workspace = struct {
         };
     }
 
-    fn template(self: *Workspace, owner: anytype, call: *const rpc.Call) Response {
+    fn template(self: *Workspace, owner: anytype, call: *const rpc.Call, now: u32) Response {
         const parent = &owner.host.head;
-        if (parent.chain.network != .regtest) return reject(.method_not_found, "Regtest only");
         assert(owner.pending.stamp.same(owner.host.index.stamp));
         const pool = &owner.pending.pool;
         if (call.* == .getmininginfo) {
-            const info = mining.reply_mining_info(parent, pool, &self.response_json) catch |err|
-                return .{ .failure = mining.to_rpc_error(err) };
+            const info = mining.reply_mining_info_at(
+                parent,
+                pool,
+                now,
+                &self.response_json,
+            ) catch |err| return .{ .failure = mining.to_rpc_error(err) };
             return .{ .value = info };
         }
         assert(call.* == .getblocktemplate);
         const request = mining.parse_template_request(call.getblocktemplate) catch |err|
             return .{ .failure = mining.to_rpc_error(err) };
-        const raw = owner.candidate() catch |err| return reject(.database, @errorName(err));
+        const raw = owner.candidate_at(now) catch |err| return reject(.database, @errorName(err));
         const result = mining.encode_with_request(
             parent,
             raw,

@@ -27,6 +27,8 @@ const difficulty = @import("../../consensus/root.zig").difficulty;
 const sigops = @import("../../consensus/root.zig").sigops;
 const funding = @import("../../consensus/root.zig").funding;
 const ledger = @import("../../state/root.zig").ledger;
+const nu8_funding = @import("../../state/root.zig").nu8_funding;
+const v7_bridge = @import("../../state/root.zig").v7_bridge;
 const txpool = @import("../../mempool/root.zig").pool;
 const modern_regtest = @import("../../state/root.zig").modern_regtest;
 const block_tx = @import("../../consensus/root.zig").block_transaction;
@@ -97,6 +99,7 @@ const SubsidySummary = struct {
     split: funding.Split,
     fees: funding.FeeSplit,
     coinbase_value: u64,
+    fdldf_deposit: u64 = 0,
     include_nu6_1_disb: bool,
 };
 
@@ -178,11 +181,11 @@ pub fn encode_with_request(
     dst: []u8,
 ) Error![]const u8 {
     try validate_request(req);
-    try check_private_parent(parent);
+    try check_parent(parent);
     if (candidate.len == 0) return error.InvalidCandidate;
     if (candidate.len > c.max_block) return error.BlockTooLarge;
 
-    const parsed = parse_candidate_block(candidate) catch |err| return err;
+    const parsed = parse_candidate_block(candidate, parent.chain.network) catch |err| return err;
     const non_cb_count = parsed.count - 1;
     if (non_cb_count > max_template_txs) return error.TooManyTransactions;
 
@@ -235,6 +238,19 @@ pub fn reply_mining_info(
     return .{ .mining_info = out };
 }
 
+/// Encodes `getmininginfo` at explicit wall time `now` and wraps as `rpc.Reply.mining_info`.
+pub fn reply_mining_info_at(
+    parent: *const ledger.State,
+    pending: *const txpool.Pool,
+    now: ?u32,
+    dst: []u8,
+) Error!rpc.Reply {
+    const out = try info_with_meta_at(parent, pending, .{}, now, dst);
+    assert(out.len >= 2);
+    assert(out[0] == '{');
+    return .{ .mining_info = out };
+}
+
 /// Encodes `getmininginfo` with explicit caller-known last-template size and transaction count.
 pub fn info_with_meta(
     parent: *const ledger.State,
@@ -242,14 +258,32 @@ pub fn info_with_meta(
     meta: MiningInfoMeta,
     dst: []u8,
 ) Error![]const u8 {
-    try check_private_parent(parent);
+    assert(meta.current_block_size <= c.max_block or meta.current_block_size > c.max_block);
+    assert(dst.len > 0);
+    return info_with_meta_at(parent, pending, meta, null, dst);
+}
+
+/// Encodes `getmininginfo` with explicit last-template metadata and optional wall time `now`.
+pub fn info_with_meta_at(
+    parent: *const ledger.State,
+    pending: *const txpool.Pool,
+    meta: MiningInfoMeta,
+    now: ?u32,
+    dst: []u8,
+) Error![]const u8 {
+    try check_parent(parent);
     if (meta.current_block_size > c.max_block) return error.BlockTooLarge;
     if (meta.current_block_tx > max_template_txs) return error.TooManyTransactions;
 
-    const diff = try @import("../difficulty.zig").next(&parent.chain, null);
+    const diff = try @import("../difficulty.zig").next(&parent.chain, now);
     const next_height = parent.chain.height + 1;
     const active_next = parent.epoch(next_height);
-    const next_bits = difficulty.pow_limit_bits(.regtest);
+    const dnet: difficulty.Network = @enumFromInt(@intFromEnum(parent.chain.network));
+    const history = parent.chain.samples[0..parent.chain.count];
+    const mtp = difficulty.median_time_past(next_height, history) catch 0;
+    const sample_time = @max(now orelse history[0].time, mtp +| 1);
+    const next_bits = difficulty.expected_bits(dnet, next_height, sample_time, history) catch
+        difficulty.pow_limit_bits(dnet);
     const next_target = pow.decode_target(next_bits) catch return error.InvalidTarget;
     const solps = try estimate_network_solps(&parent.chain);
 
@@ -343,8 +377,7 @@ pub fn to_http_status(err: Error) rpc.HttpStatus {
 // Parent & Candidate Validation
 // =============================================================================
 
-fn check_private_parent(parent: *const ledger.State) Error!void {
-    if (parent.chain.network != .regtest) return error.PrivateNetworkOnly;
+fn check_parent(parent: *const ledger.State) Error!void {
     if (parent.chain.count == 0 or parent.chain.count > difficulty.need_history) {
         return error.MissingParentState;
     }
@@ -352,14 +385,14 @@ fn check_private_parent(parent: *const ledger.State) Error!void {
     if (parent.reserve) |r| {
         if (r.balance > funding.subsidy.max_money) return error.SupplyOverflow;
     }
-    assert(parent.chain.network == .regtest);
     assert(parent.chain.count >= 1);
+    assert(parent.chain.height < funding.subsidy.max_height);
 }
 
-fn parse_candidate_block(candidate: []const u8) Error!block.Parsed {
+fn parse_candidate_block(candidate: []const u8, network: rules.Network) Error!block.Parsed {
     assert(candidate.len > 0);
     assert(candidate.len <= c.max_block);
-    return block.Parsed.parse(candidate, .regtest) catch |err| switch (err) {
+    return block.Parsed.parse(candidate, network) catch |err| switch (err) {
         error.BadHeaderVersion => error.BadHeaderVersion,
         error.WrongSolution => error.WrongSolution,
         error.EmptyBlock => error.EmptyBlock,
@@ -372,31 +405,33 @@ fn validate_header_and_roots(
     parent: *const ledger.State,
     parsed: *const block.Parsed,
 ) Error!ValidatedHeader {
+    const net = parent.chain.network;
+    const dnet: difficulty.Network = @enumFromInt(@intFromEnum(net));
     const next_height = parent.chain.height + 1;
     const active = parent.epoch(next_height);
     const hdr = &parsed.header;
     if (!std.mem.eql(u8, &hdr.parent, &parent.chain.tip)) return error.WrongParent;
 
     const history = parent.chain.samples[0..parent.chain.count];
-    const expected_bits = difficulty.expected_bits(.regtest, next_height, hdr.time, history) catch
+    const expected_bits = difficulty.expected_bits(dnet, next_height, hdr.time, history) catch
         return error.MissingParentState;
     if (hdr.bits != expected_bits) return error.WrongDifficulty;
     const target = pow.decode_target(hdr.bits) catch return error.InvalidTarget;
-    if (target > difficulty.pow_limit(.regtest)) return error.InvalidTarget;
+    if (target > difficulty.pow_limit(dnet)) return error.InvalidTarget;
     const block_work = pow.work(target);
     _ = std.math.add(u256, parent.chain.work, block_work) catch return error.SupplyOverflow;
 
-    const time_bounds = try check_candidate_time(next_height, hdr.time, history);
+    const time_bounds = try check_candidate_time(dnet, next_height, hdr.time, history);
     const report = parsed.inspect_active(
-        .{ .network = .regtest, .height = next_height },
+        .{ .network = net, .height = next_height },
         active,
     ) catch |err| return map_block_error(err);
 
     const chain_history_root = parent.tree.root() orelse c.zero;
     if (active.at_least(.nu5)) {
         report.check_commitment(hdr, chain_history_root) catch return error.WrongCommitment;
-    } else if (!std.mem.eql(u8, &chain_history_root, &hdr.commitment)) {
-        return error.WrongCommitment;
+    } else if (active.at_least(.heartwood)) {
+        if (!std.mem.eql(u8, &chain_history_root, &hdr.commitment)) return error.WrongCommitment;
     }
 
     var r = c.Reader.init(parsed.transactions) catch return error.InvalidCandidate;
@@ -437,6 +472,7 @@ const TimeBounds = struct {
 };
 
 fn check_candidate_time(
+    dnet: difficulty.Network,
     next_height: u32,
     block_time: u32,
     history: []const difficulty.Sample,
@@ -444,7 +480,7 @@ fn check_candidate_time(
     const mtp = difficulty.median_time_past(next_height, history) catch
         return error.MissingParentState;
     if (mtp == std.math.maxInt(u32)) return error.TimeNotGreaterThanMedian;
-    difficulty.check_consensus_time(.regtest, next_height, block_time, history) catch |err| {
+    difficulty.check_consensus_time(dnet, next_height, block_time, history) catch |err| {
         return switch (err) {
             error.TimeNotGreaterThanMedian => error.TimeNotGreaterThanMedian,
             error.TimeExceedsMaxSinceMedian => error.TimeExceedsMaxSinceMedian,
@@ -454,7 +490,7 @@ fn check_candidate_time(
     const mintime: u32 = mtp + 1;
     const raw_max: u64 = @as(u64, mtp) + difficulty.max_time_since_median_seconds;
     const bounded_max: u32 = @intCast(@min(raw_max, std.math.maxInt(u32)));
-    const maxtime: u32 = if (next_height >= difficulty.regtest_max_time_start_height)
+    const maxtime: u32 = if (next_height >= difficulty.max_time_start_height(dnet))
         bounded_max
     else
         @max(block_time, bounded_max);
@@ -581,6 +617,38 @@ fn verify_tx_parents(
     assert(parents.len <= max_depends_per_tx);
 }
 
+fn validate_public_nu8_coinbase(
+    fnet: funding.Network,
+    next_height: u32,
+    cb: *const block_tx.BlockTx,
+    total_fees: u64,
+    other_burns: u64,
+    parent_reserve: ?funding.ReserveState,
+) Error!SubsidySummary {
+    const ltx = v7_bridge.LedgerTx.decode(cb.raw_bytes()) catch return error.InvalidCoinbase;
+    const sp = nu8_funding.validate_coinbase(
+        fnet,
+        next_height,
+        &ltx,
+        total_fees,
+        other_burns,
+        parent_reserve,
+    ) catch return error.InvalidCoinbase;
+    const fee_part = funding.subsidy.fee_split(fnet, next_height, total_fees) catch
+        return error.InvalidCoinbase;
+    const miner_out = std.math.add(u64, sp.base.miner, fee_part.miner) catch
+        return error.SupplyOverflow;
+    assert(sp.base.major_grants == 0);
+    assert(miner_out <= funding.subsidy.max_money);
+    return .{
+        .split = sp.base,
+        .fees = fee_part,
+        .coinbase_value = miner_out,
+        .fdldf_deposit = sp.fdldf_deposit,
+        .include_nu6_1_disb = false,
+    };
+}
+
 fn validate_coinbase_subsidy(
     parent: *const ledger.State,
     next_height: u32,
@@ -590,10 +658,21 @@ fn validate_coinbase_subsidy(
     other_burns: u64,
 ) Error!SubsidySummary {
     if (!parent.modern) {
+        const fnet: funding.Network = @enumFromInt(@intFromEnum(parent.chain.network));
+        if (parent.chain.network != .regtest and parent.epoch(next_height).at_least(.nu8)) {
+            return validate_public_nu8_coinbase(
+                fnet,
+                next_height,
+                cb,
+                total_fees,
+                other_burns,
+                parent.reserve,
+            );
+        }
         if (cb.* != .legacy) return error.UnsupportedVersion;
         if (other_burns != 0) return error.InvalidCoinbase;
         const rep = funding.validate_coinbase(
-            .regtest,
+            fnet,
             next_height,
             &cb.legacy,
             total_fees,
@@ -886,10 +965,11 @@ fn write_subsidy_object(w: *json.Writer, sub: *const SubsidySummary) json.Error!
     try w.put_raw("[]");
     try w.put_key("lockboxdisbursements", false);
     try write_lockbox_disbursements(w, sub.include_nu6_1_disb);
+    const lockbox_total = s.deferred_deposit + sub.fdldf_deposit;
     try w.put_key("fundingstreamstotal", false);
     try w.put_zat_as_zec(@intCast(streams_total));
     try w.put_key("lockboxtotal", false);
-    try w.put_zat_as_zec(@intCast(s.deferred_deposit));
+    try w.put_zat_as_zec(@intCast(lockbox_total));
     try w.put_key("totalblocksubsidy", false);
     try w.put_zat_as_zec(@intCast(s.total_subsidy));
     try write_subsidy_zats(w, sub, streams_total);
@@ -912,7 +992,7 @@ fn write_subsidy_zats(
     try w.put_key("fundingstreamstotalZat", false);
     try w.put_int(u64, streams_total);
     try w.put_key("lockboxtotalZat", false);
-    try w.put_int(u64, s.deferred_deposit);
+    try w.put_int(u64, s.deferred_deposit + sub.fdldf_deposit);
     try w.put_key("totalblocksubsidyZat", false);
     try w.put_int(u64, s.total_subsidy);
     try w.put_key("feeminerZat", false);
@@ -973,7 +1053,12 @@ fn write_mining_info_json(
     try w.put_key("pooledtx", false);
     try w.put_int(u32, pending.count);
     try w.put_key("chain", false);
-    try w.put_string("regtest");
+    const chain_name: []const u8 = switch (parent.chain.network) {
+        .mainnet => "main",
+        .testnet => "test",
+        .regtest => "regtest",
+    };
+    try w.put_string(chain_name);
     try w.put_key("generate", false);
     try w.put_bool(false);
     try w.put_key("genproclimit", false);

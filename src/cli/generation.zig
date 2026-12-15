@@ -1,12 +1,23 @@
-//! Construct reproducible Regtest blocks and submit them through the node.
+//! Construct reproducible Regtest blocks or mine public Testnet/Mainnet Equihash blocks.
 const std = @import("std");
+const p = std.posix;
 const assert = std.debug.assert;
 const c = @import("../common/root.zig").codec;
+const equihash = @import("../consensus/root.zig").equihash_solver;
+const pow = @import("../consensus/root.zig").pow;
 const node = @import("../node/root.zig").host;
+const node_mining = @import("../node/root.zig").mining;
 const regtest = @import("../node/root.zig").regtest;
 const transport = @import("../daemon/root.zig").tcp;
 const print = @import("io.zig").print;
 const group_limit = @import("io.zig").group_limit;
+const session = @import("session.zig");
+
+const reserve_flags: p.MAP = blk: {
+    var flags: p.MAP = .{ .TYPE = .PRIVATE, .ANONYMOUS = true };
+    if (@hasField(p.MAP, "NORESERVE")) flags.NORESERVE = true;
+    break :blk flags;
+};
 
 const Generated = struct {
     random: @import("../common/root.zig").seed.Random,
@@ -37,7 +48,10 @@ pub fn mine(
     args: *std.process.ArgIterator,
     quiet: bool,
 ) !void {
-    if (host.network != .regtest) return error.PrivateNetworkOnly;
+    if (host.network != .regtest) {
+        if (quiet) return error.PrivateNetworkOnly;
+        return mine_public(allocator, host, args);
+    }
     const blocks = args.next() orelse return error.MissingCount;
     const start = args.next() orelse return error.MissingSeed;
     const limit = if (quiet) try group_limit(args) else 1;
@@ -74,4 +88,80 @@ pub fn mine(
         if (done == count) break;
     }
     assert(host.catalog.height == before + count);
+}
+
+fn parse_public_payout(
+    network: @import("../chain/root.zig").rules.Network,
+    args: *std.process.ArgIterator,
+) !node_mining.Payout {
+    const flag = args.next() orelse return error.MissingAddress;
+    const value = args.next() orelse return error.MissingAddress;
+    if (std.mem.eql(u8, flag, "--miner-address")) {
+        return node_mining.parse_payout(network, value, null);
+    }
+    if (std.mem.eql(u8, flag, "--miner-pq-lock")) {
+        return node_mining.parse_payout(network, null, value);
+    }
+    return error.InvalidArguments;
+}
+
+fn mine_public(
+    allocator: std.mem.Allocator,
+    host: *node.Production,
+    args: *std.process.ArgIterator,
+) !void {
+    const payout = try parse_public_payout(host.network, args);
+    const count = if (args.next()) |s| try std.fmt.parseUnsigned(u32, s, 10) else 1;
+    const max_nonces = if (args.next()) |s| try std.fmt.parseUnsigned(u32, s, 10) else 256;
+    if (args.next() != null or count == 0 or max_nonces == 0) return error.InvalidArguments;
+
+    const ws_arena = try p.mmap(
+        null,
+        @sizeOf(equihash.Workspace),
+        p.PROT.READ | p.PROT.WRITE,
+        reserve_flags,
+        -1,
+        0,
+    );
+    defer p.munmap(ws_arena);
+    const ws: *equihash.Workspace = @ptrCast(@alignCast(ws_arena.ptr));
+    const work = try allocator.create(node_mining.Workspace);
+    defer allocator.destroy(work);
+    const raw_buf = try allocator.alloc(u8, c.max_block);
+    defer allocator.free(raw_buf);
+
+    var mined: u32 = 0;
+    for (0..count) |_| {
+        const now: u32 = @intCast(try transport.seconds());
+        var nonce: [32]u8 = undefined;
+        session.entropy.bytes(&nonce);
+        const tag = session.entropy.int(u64);
+        const raw = try node_mining.candidate(
+            &host.head,
+            payout,
+            now,
+            tag,
+            nonce,
+            null,
+            work,
+            raw_buf,
+        );
+        const bits = std.mem.readInt(u32, raw[104..108], .little);
+        const target = try pow.decode_target(bits);
+        const res = equihash.mine_header(
+            ws,
+            raw_buf[0..equihash.header_bytes],
+            target,
+            max_nonces,
+            null,
+        );
+        if (!res.found) return error.MiningLimitReached;
+        _ = try host.accept(raw, try transport.seconds());
+        mined += 1;
+        try print("mined {d} {s} nonces {d} solutions {d}\n", .{
+            host.catalog.height, &c.display(res.hash), res.nonces_checked, res.solutions_checked,
+        });
+    }
+    assert(mined == count);
+    assert(!host.stopped);
 }

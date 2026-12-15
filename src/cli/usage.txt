@@ -24,7 +24,7 @@ ziggura 0.1.0-dev    local research node
   simulate SEED [CASES]            replay selected network and crash cases
   powercut SEED [STEPS]            test reordered, short and failed disk operations
   daemon NETWORK LOG PORT RPC_PORT [DURATION_MS [TCP_PEER [QUIC_ID@PEER ...]]]
-    options after TCP_PEER          --discover and --propagate (modern only for BPv1)
+    options after TCP_PEER          --discover, --propagate, --miner-address ADDR, --miner-pq-lock HEX
   init NETWORK LOG                 create a new chain at genesis
   status NETWORK LOG               reopen and verify the selected chain
   import NETWORK LOG BLOCK...      verify and commit from raw block files
@@ -36,6 +36,8 @@ ziggura 0.1.0-dev    local research node
   serve NETWORK LOG PORT           serve one loopback peer (0 selects a port)
   fill regtest LOG COUNT SEED [GROUP]  build a private scale test, up to 1,048,576
   mine regtest LOG COUNT SEED      append reproducible private blocks and print hex
+  mine testnet|mainnet LOG (--miner-address ADDR | --miner-pq-lock HEX) [COUNT [MAX_NONCES]]
+  miner RPC_PORT COOKIE [MAX_BLOCKS [NONCES_PER_TEMPLATE]]  live Equihash(200,9) RPC miner
 
 NETWORK is mainnet, testnet, regtest or modern (Regtest NU7 at 1, NU8 at 25).
 GROUP commits 1..160 verified blocks together on disk. Default is 1. Use 160 for bulk load.

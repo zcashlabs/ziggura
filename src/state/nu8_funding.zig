@@ -148,6 +148,35 @@ pub fn advance_reserve(
     return transition;
 }
 
+/// Pure validation of a public NU8 coinbase (v5/v6 or v7) without mutating pool deltas.
+pub fn validate_coinbase(
+    network: funding.Network,
+    height: u32,
+    coinbase: *const v7_bridge.LedgerTx,
+    fees: u64,
+    other_burns: u64,
+    parent_reserve: ?funding.ReserveState,
+) Error!Split {
+    const start = try require_public_nu8(network, height);
+    if (fees > subsidy.max_money or other_burns > subsidy.max_money) return error.InvalidAmount;
+    const reward = try split_with_activation(network, height, start, parent_reserve);
+    const fee_part = try subsidy.fee_split(network, height, fees);
+    const coinbase_burn: u64 = switch (coinbase.*) {
+        .legacy => |*cb| blk: {
+            try validate_legacy_coinbase(height, cb, reward, fee_part);
+            break :blk 0;
+        },
+        .v7 => |*cb| try validate_v7_coinbase(height, cb, reward, fee_part, fees),
+    };
+    const explicit_burn_u128: u128 = @as(u128, coinbase_burn) + @as(u128, other_burns);
+    if (explicit_burn_u128 > subsidy.max_money) return error.Overflow;
+    _ = try advance_reserve_at(network, height, fees, @intCast(explicit_burn_u128), parent_reserve);
+    assert(reward.base.major_grants == 0);
+    assert(reward.base.miner + reward.base.deferred_deposit + reward.fdldf_deposit ==
+        reward.base.total_subsidy);
+    return reward;
+}
+
 /// Validates an authorized public NU8 block's coinbase (v5/v6 or v7), ZIP 218/1018 lockbox
 /// deposits, ZIP 233/234/235 NSM reserve progression, and 7-pool monetary supply conservation.
 ///
