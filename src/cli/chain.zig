@@ -98,7 +98,7 @@ pub fn run(
         network,
         modern,
         workers,
-        fast_sync,
+        .{ .fast_sync = fast_sync, .checkpoint = op != .verify },
     );
     defer files.close();
     const dir = files.dir;
