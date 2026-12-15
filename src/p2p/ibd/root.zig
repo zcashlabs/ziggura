@@ -99,47 +99,51 @@ test "p2p/ibd: multi-peer out-of-order pipelining, stall hedge, disconnect, and 
     }
 
     eng.init(.regtest, 0, hashes[0], hashes[0], total, false, arena);
+    const peers: []types.PeerSlot = &eng.peers;
+    const win: []types.WindowSlot = &eng.window;
     for (0..4) |s| try handshake_peer(eng, @intCast(s), total, 100, arena);
 
     // 1. Lowest-RTT peer requests getblocks; deliver all 200 hashes in one inv.
-    var out: [12 * 1024]u8 = undefined;
-    const loc_msg = (try eng.next_outbound(0, 200, &out)).?;
+    const out = try testing.allocator.alloc(u8, 12 * 1024);
+    defer testing.allocator.free(out);
+    const loc_msg = (try eng.next_outbound(0, 200, out)).?;
     try testing.expectEqualStrings("getblocks", loc_msg.command);
-    var inv_items: [total]wire.InventoryItem = undefined;
+    const inv_items = try testing.allocator.alloc(wire.InventoryItem, total);
+    defer testing.allocator.free(inv_items);
     for (0..total) |i| inv_items[i] = .{ .block = hashes[i + 1] };
     const inv_buf = try testing.allocator.alloc(u8, total * 36 + 16);
     defer testing.allocator.free(inv_buf);
-    const inv_payload = try wire.write_inventory(inv_buf, &inv_items, .{});
+    const inv_payload = try wire.write_inventory(inv_buf, inv_items, .{});
     const inv_eff = eng.on_frame(0, make_frame("inv", inv_payload), 250, arena);
     try testing.expect(inv_eff == .none);
     try testing.expectEqual(total, eng.discovered_height);
 
     // 2. Dispatch probe batches across all 4 peers simultaneously.
     for (0..4) |s| {
-        const gd = try eng.next_outbound(@intCast(s), 300, &out);
+        const gd = try eng.next_outbound(@intCast(s), 300, out);
         try testing.expect(gd != null and std.mem.eql(u8, gd.?.command, "getdata"));
     }
     try testing.expect(eng.in_flight_total() >= 32);
 
     // 3. Peer 0 stalls on head slots -> Peer 1 proves itself, then hedges Peer 0 at hedge_stall_ms!
-    const p0_first_h = eng.peers[0].in_flight[0].height;
-    while (eng.peers[1].in_flight_len > 0) {
-        const h = eng.peers[1].in_flight[0].height;
+    const p0_first_h = peers[0].in_flight[0].height;
+    while (peers[1].in_flight_len > 0) {
+        const h = peers[1].in_flight[0].height;
         const raw = blocks_buf[h][0..lens[h]];
         try testing.expect(eng.on_frame(1, make_frame("block", raw), 400, arena) == .none);
     }
     const now_hedge: u64 = 300 + types.hedge_stall_ms + 50;
-    const hedge_msg = try eng.next_outbound(1, now_hedge, &out);
+    const hedge_msg = try eng.next_outbound(1, now_hedge, out);
     try testing.expect(hedge_msg != null);
     try testing.expect(eng.stats.hedges_issued > 0);
-    try testing.expectEqual(@as(u8, 1), eng.window[p0_first_h & types.window_mask].hedge_peer);
+    try testing.expectEqual(@as(u8, 1), win[p0_first_h & types.window_mask].hedge_peer);
 
     // 4. Disconnect peer 2 mid-flight -> its slots return to pending without losing others.
     eng.on_disconnect(2, now_hedge + 10);
-    try testing.expect(!eng.peers[2].active);
+    try testing.expect(!peers[2].active);
 
     // 5. Quarantine a bad block from peer 1 -> clears peer 1's blocks and disconnects peer 1.
-    const bad_h: u32 = eng.peers[1].in_flight[0].height;
+    const bad_h: u32 = peers[1].in_flight[0].height;
     try testing.expect(eng.on_frame(
         1,
         make_frame("block", blocks_buf[bad_h][0..lens[bad_h]]),
@@ -148,7 +152,7 @@ test "p2p/ibd: multi-peer out-of-order pipelining, stall hedge, disconnect, and 
     ) == .none);
     const banned = eng.quarantine_bad_block(bad_h, now_hedge + 30);
     try testing.expectEqual(@as(?u8, 1), banned);
-    try testing.expect(!eng.peers[1].active);
+    try testing.expect(!peers[1].active);
 
     // 6. Reconnect peer 2 and drain all 200 blocks cleanly in grouped commits (160 + 40).
     try handshake_peer(eng, 2, total, now_hedge + 40, arena);
@@ -158,9 +162,9 @@ test "p2p/ibd: multi-peer out-of-order pipelining, stall hedge, disconnect, and 
     for (0..1000) |_| {
         if (eng.is_complete()) break;
         for ([_]u8{ 0, 2, 3 }) |s| {
-            _ = try eng.next_outbound(s, now_ms, &out);
-            while (eng.peers[s].in_flight_len > 0) {
-                const h = eng.peers[s].in_flight[0].height;
+            _ = try eng.next_outbound(s, now_ms, out);
+            while (peers[s].in_flight_len > 0) {
+                const h = peers[s].in_flight[0].height;
                 const raw = blocks_buf[h][0..lens[h]];
                 const bf = make_frame("block", raw);
                 try testing.expect(eng.on_frame(s, bf, now_ms + 5, arena) == .none);
