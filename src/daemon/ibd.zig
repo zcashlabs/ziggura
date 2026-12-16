@@ -604,6 +604,21 @@ fn endpoint_to_net_addr(ep: discovery.Endpoint) net.Address {
     };
 }
 
+fn is_public_net_addr(addr: net.Address) bool {
+    const port = addr.getPort();
+    if (port == 0) return false;
+    if (addr.any.family == p.AF.INET) {
+        const octets: [4]u8 = std.mem.asBytes(&addr.in.sa.addr).*;
+        assert(octets.len == 4);
+        return discovery.is_publicly_routable(.{ .v4 = octets });
+    }
+    if (addr.any.family == p.AF.INET6) {
+        assert(addr.in6.sa.addr.len == 16);
+        return discovery.is_publicly_routable(.{ .v6 = addr.in6.sa.addr });
+    }
+    return false;
+}
+
 fn seed_from_dns(
     allocator: std.mem.Allocator,
     runner: *Runner,
@@ -623,7 +638,9 @@ fn seed_from_dns(
     for (seeds) |seed| {
         const list = net.getAddressList(allocator, seed.host, seed.port) catch continue;
         defer list.deinit();
-        for (list.addrs) |addr| runner.add_peer_addr(addr);
+        for (list.addrs) |addr| {
+            if (is_public_net_addr(addr)) runner.add_peer_addr(addr);
+        }
     }
     assert(runner.book_len <= max_book);
 }
@@ -647,6 +664,9 @@ fn drive_loop(runner: *Runner, host: *Host, arena: *ibd.Arena, timer: *tcp.Timer
         }
         try runner.commit_ready(host, arena, timer, try tcp.seconds());
         runner.maybe_report(tcp.elapsed_ms(timer));
+    }
+    if (!quitting.load(.monotonic) and !runner.engine.is_complete()) {
+        return error.SyncIncomplete;
     }
     assert(host.head.chain.height == host.catalog.height);
 }

@@ -231,7 +231,9 @@ pub const Engine = struct {
         var items_buf: [512]wire.InventoryItem = undefined;
         const count = wire.validate_inventory(payload, p.session.limits) catch return false;
         if (count == 0) {
-            self.finish_empty_locator(slot, now_ms);
+            if (self.locator_peer == slot and p.locator_pending) {
+                self.finish_empty_locator(slot, now_ms);
+            }
             return true;
         }
         if (count > items_buf.len) {
@@ -807,6 +809,7 @@ pub const Engine = struct {
         assert(count <= t.group_max);
         if (count == 0) return 0;
         if (count == t.group_max) return count;
+        if (self.buffered_bytes >= t.max_buffered_bytes / 2) return count;
         if (self.committed_height + count >= self.target_height) return count;
         if (self.committed_height + count >= self.best_remote_height) return count;
         if (now_ms >= self.last_commit_ms + t.partial_drain_ms and
