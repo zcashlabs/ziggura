@@ -14,6 +14,7 @@ const txpool = @import("../mempool/root.zig").pool;
 const admission = @import("../mempool/root.zig").admission;
 const tx_lookup = @import("../storage/root.zig").tx_query;
 const Archive = @import("../storage/root.zig").tx_archive.Archive;
+const transparent_mod = @import("../storage/root.zig").transparent;
 const Utxos = @import("../state/root.zig").utxo_stats.Stats;
 const mining = @import("mining.zig");
 const regtest = @import("regtest/root.zig");
@@ -53,6 +54,9 @@ pub fn Service(comptime Host: type) type {
         template_source: ?regtest.TemplateSource,
         mining_payout: ?mining.Payout,
         utxos: ?*Utxos,
+        transparent: ?*transparent_mod.TransparentIndex,
+        transparent_store: ?*transparent_mod.FsDirStore,
+        transparent_io: []u8,
 
         pub fn init(self: *Self, host: *Host, memory: *Memory, seed: u64) Error!void {
             try self.init_with_history(host, memory, seed, null);
@@ -76,6 +80,9 @@ pub fn Service(comptime Host: type) type {
             self.template_source = null;
             self.mining_payout = null;
             self.utxos = null;
+            self.transparent = null;
+            self.transparent_store = null;
+            self.transparent_io = &.{};
             memory.replay.reset();
             self.event_count = 0;
             self.pending = admission.Pending.init(
@@ -96,6 +103,57 @@ pub fn Service(comptime Host: type) type {
             assert(self.pending.stamp.same(self.host.index.stamp));
             self.utxos = cache;
             self.update_utxos(false);
+        }
+
+        /// Attaches an optional transparent address/spent index. Any failure poisons
+        /// the transparent index only and never affects consensus validation.
+        pub fn attach_transparent(
+            self: *Self,
+            index: *transparent_mod.TransparentIndex,
+            store: ?*transparent_mod.FsDirStore,
+            io_buf: []u8,
+        ) void {
+            assert(!self.host.stopped);
+            assert(self.pending.stamp.same(self.host.index.stamp));
+            self.transparent = index;
+            self.transparent_store = store;
+            self.transparent_io = io_buf;
+            self.sync_transparent(true);
+        }
+
+        pub fn sync_transparent(self: *Self, initial_open: bool) void {
+            const tr = self.transparent orelse return;
+            const h = self.host;
+            const jid: @import("../storage/root.zig").journal.JournalId =
+                if (comptime @hasField(Host, "log")) h.log.journal_id() else @splat(0);
+            if (self.transparent_store) |store| {
+                const res = if (initial_open)
+                    tr.open_and_sync(&h.catalog, jid, store, self.transparent_io)
+                else
+                    tr.sync_from_catalog(&h.catalog, jid, store, self.transparent_io);
+                _ = res catch {
+                    tr.status = .poisoned;
+                    return;
+                };
+            } else {
+                _ = tr.sync_from_catalog(&h.catalog, jid, null, self.transparent_io) catch {
+                    tr.status = .poisoned;
+                    return;
+                };
+            }
+            assert(tr.is_synced_with(&h.catalog));
+            assert(tr.status == .ready);
+        }
+
+        pub fn flush_transparent(self: *Self) void {
+            const tr = self.transparent orelse return;
+            const store = self.transparent_store orelse return;
+            assert(!self.host.stopped);
+            tr.flush_finalized(&self.host.catalog, store, self.transparent_io) catch {
+                tr.status = .poisoned;
+                return;
+            };
+            assert(tr.is_synced_with(&self.host.catalog));
         }
 
         fn update_utxos(self: *Self, linear: bool) void {
@@ -154,6 +212,7 @@ pub fn Service(comptime Host: type) type {
                     self.indexed = false;
                 };
             }
+            self.sync_transparent(false);
             assert(self.pending.stamp.same(h.index.stamp));
             assert(!self.indexed or self.lookup.tip_height().? == height);
         }
