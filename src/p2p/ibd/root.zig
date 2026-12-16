@@ -8,15 +8,21 @@ const peer = @import("../legacy/peer.zig");
 
 pub const types = @import("types.zig");
 pub const scheduler = @import("scheduler.zig");
+pub const v2_scheduler = @import("v2_scheduler.zig");
 
 pub const Arena = types.Arena;
 pub const Engine = scheduler.Engine;
+pub const V2Engine = v2_scheduler.V2Engine;
 pub const FrameEffect = types.FrameEffect;
 pub const GroupSource = types.GroupSource;
 pub const Stats = types.Stats;
 pub const max_peers = types.max_peers;
 pub const window_size = types.window_size;
 pub const group_max = types.group_max;
+
+test {
+    _ = @import("v2_scheduler_test.zig");
+}
 
 fn make_synthetic_block(
     parent: c.Hash,

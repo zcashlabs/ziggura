@@ -13,10 +13,12 @@ pub const relay_driver = @import("legacy/relay_driver.zig");
 pub const sync = @import("legacy/sync.zig");
 pub const sync_progress = @import("sync_progress.zig");
 pub const tx_relay = @import("legacy/tx_relay.zig");
+pub const v2_exchange = @import("v2/exchange/root.zig");
 pub const v2_exchange_control = @import("v2/exchange/control.zig");
 pub const v2_link = @import("v2/link/root.zig");
 pub const v2_link_bp = @import("v2/link/bp.zig");
 pub const v2_link_discovery = @import("v2/link/discovery.zig");
+pub const v2_link_mux = @import("v2/link/mux.zig");
 pub const v2_relay_link = @import("v2/relay/link.zig");
 
 test {

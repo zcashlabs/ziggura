@@ -45,6 +45,12 @@ pub fn elapsed_ms(timer: *Timer) u64 {
     return ms;
 }
 
+pub fn elapsed_us(timer: *Timer) u64 {
+    const us = timer.read() / std.time.ns_per_us;
+    assert(us <= std.math.maxInt(u64));
+    return us;
+}
+
 pub fn random_u64() u64 {
     const val = std.crypto.random.int(u64) | 1;
     assert(val != 0);
