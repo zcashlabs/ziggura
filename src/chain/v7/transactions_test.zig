@@ -1257,3 +1257,112 @@ fn build_random_transparent_tx(
     assert(w.pos <= buf.len);
     return w.written();
 }
+
+test "NU9 Ironwood delivery digest frozen vectors in BLAKE2b byte order" {
+    const expect = std.testing.expectEqual;
+    try expect(
+        raw_hash("b8d271ecacce6799b1253cee23fe8701771853a92df0c954bd0a9d028dac609e"),
+        dig.delivery_entry_digest(&.{0xab}),
+    );
+    try expect(
+        raw_hash("3f34e9506914b36b396c41323e00c2517383266491ee12c0277a88c615e2416d"),
+        dig.ironwood_delivery_digest(.{ .len = 1, .bytes = &.{0xab} }),
+    );
+    try expect(
+        raw_hash("bf56ab306f1f3984a3668d490a7a6471d85b29d080f2bf7fd5049dbd58bbe1d6"),
+        dig.ironwood_delivery_digest(.{ .len = 3, .bytes = &.{ 0, 1, 2, 3, 4, 5 } }),
+    );
+    const large = [_]u8{1} ** 1088 ++ [_]u8{2} ** 1088;
+    try expect(
+        raw_hash("5b7ce30209d3db918e8caa262edfcf80ead3c5bc5790017663f34d6aded9c9b1"),
+        dig.ironwood_delivery_digest(.{ .len = 1088, .bytes = &large }),
+    );
+}
+
+// Synthetic effects and signatures exercise parsing only. The live suite supplies real proofs.
+fn delivery_fixture(buf: []u8, tail: []const u8) ![]const u8 {
+    assert(tail.len <= env.max_delivery_len + 4);
+    var w = c.Writer{ .bytes = buf };
+    try write_header(&w, env.nu9_branch_id, 200);
+    try w.put(&.{ 0, 1, 4, 2 });
+    try w.compact(822 + tail.len);
+    try w.compact(1);
+    try w.put(&([_]u8{0} ** 820));
+    try w.int(u8, 3);
+    try w.put(tail);
+    try w.put(&.{ 1, 4, 2 });
+    const proof_len = env.halo2_proof_base + env.halo2_proof_per_action;
+    try w.compact(32 + 3 + proof_len + 132);
+    try w.put(&c.zero);
+    try w.compact(proof_len);
+    try w.put(&([_]u8{0} ** proof_len));
+    for (0..2) |_| {
+        try w.put(&.{ 1, 0 });
+        try w.put(&([_]u8{0} ** 64));
+    }
+    assert(w.pos <= buf.len);
+    return w.written();
+}
+
+test "NU9 exact entry length, canonical encoding, branch and coinbase" {
+    var buf: [9000]u8 = undefined;
+    const reject = std.testing.expectError;
+    try reject(error.Truncated, bun.decode(try delivery_fixture(&buf, &.{})));
+    try reject(error.DeliveryLength, bun.decode(try delivery_fixture(&buf, &.{0})));
+    try reject(error.DeliveryLength, bun.decode(try delivery_fixture(&buf, &.{ 253, 1, 8 })));
+    try reject(error.NonCanonical, bun.decode(try delivery_fixture(&buf, &.{ 253, 1, 0, 1 })));
+    try reject(error.Truncated, bun.decode(try delivery_fixture(&buf, &.{ 2, 1 })));
+    try reject(error.PayloadLength, bun.decode(try delivery_fixture(&buf, &.{ 1, 1, 2 })));
+    const max = [_]u8{ 253, 0, 8 } ++ [_]u8{0} ** 2048;
+    var view = try bun.decode(try delivery_fixture(&buf, &max));
+    try rul.check_registered(&view);
+    try std.testing.expectEqual(@as(u32, 2048), view.ironwood.delivery.?.len);
+    view.branch = env.nu8_branch_id;
+    try reject(error.UnregisteredBundle, rul.check_nu8(&view));
+    view.branch = env.nu9_branch_id;
+    view.envelope.has_coinbase_type = true;
+    try reject(error.CoinbaseRule, rul.check_registered(&view));
+}
+
+test "NU9 delivery mutation changes txid and shielded sighashes but not auth" {
+    var buf: [9000]u8 = undefined;
+    const a = try bun.decode(try delivery_fixture(&buf, &.{ 1, 2 }));
+    const ids = try dig.ids(&a);
+    const prefix = try dig.sighash_prefix(&a, &.{}, &.{});
+    const bind = try dig.sighash_shielded(&prefix, &a, .ironwood, .binding);
+    const signer: dig.ShieldedSigner = .{ .spend_auth = 0 };
+    const spend = try dig.sighash_shielded(&prefix, &a, .ironwood, signer);
+    var expected = prefix.state;
+    expected.update(&.{ 4, 2 });
+    var hash: c.Hash = undefined;
+    expected.final(&hash);
+    try std.testing.expectEqual(hash, bind);
+    const b = try bun.decode(try delivery_fixture(&buf, &.{ 1, 3 }));
+    const changed = try dig.ids(&b);
+    try std.testing.expectEqual(ids.auth, changed.auth);
+    try std.testing.expect(!std.mem.eql(u8, &ids.txid, &changed.txid));
+    const next = try dig.sighash_prefix(&b, &.{}, &.{});
+    const other_bind = try dig.sighash_shielded(&next, &b, .ironwood, .binding);
+    const other_spend = try dig.sighash_shielded(&next, &b, .ironwood, signer);
+    try std.testing.expect(!std.mem.eql(u8, &bind, &other_bind));
+    try std.testing.expect(!std.mem.eql(u8, &spend, &other_spend));
+}
+
+test "NU9 rejects inconsistent variants, missing authorization and nonempty associated data" {
+    var buf: [9000]u8 = undefined;
+    const raw = try delivery_fixture(&buf, &.{ 1, 2 });
+    const parsed = try bun.decode(raw);
+    const auth_start = raw.len - parsed.envelope.auths_raw.len;
+    const reject = std.testing.expectError;
+    buf[auth_start + 1] = 0;
+    try reject(error.InconsistentVariant, bun.decode(raw));
+    buf[auth_start + 1] = 2;
+
+    // Change the first sighashInfo from [00] to [00, 00]. Reject before reading the signature.
+    const spend_info = raw.len - 2 * 66;
+    buf[spend_info] = 2;
+    try reject(error.SighashInfo, bun.decode(raw));
+    buf[auth_start - 1] = 0;
+    const missing = try bun.decode(raw[0..auth_start]);
+    try reject(error.MissingAuth, rul.check_registered(&missing));
+}

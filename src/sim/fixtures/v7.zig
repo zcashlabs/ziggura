@@ -37,6 +37,7 @@ const idx = @import("../../state/root.zig").index;
 const funding = @import("../../consensus/root.zig").funding;
 const txpool = @import("../../mempool/root.zig").pool;
 const bonsai = @import("../../crypto/root.zig").bonsai;
+const pallas = @import("../../crypto/root.zig").pallas;
 const v7 = @import("../../chain/root.zig").v7;
 const bridge = @import("../../state/root.zig").v7_bridge;
 const v7_ledger = @import("../../state/root.zig").v7_ledger;
@@ -76,17 +77,44 @@ pub const V7Spec = struct {
     leg_out: []const LegacyOutSpec = &.{},
     pq_in: []const InputSpec = &.{},
     pq_out: []const PqOutSpec = &.{},
+    cb_eff: ?[]const u8 = null,
     sap_eff: ?[]const u8 = null,
     sap_auth: ?[]const u8 = null,
     orc_eff: ?[]const u8 = null,
     orc_auth: ?[]const u8 = null,
+    irw_eff: ?[]const u8 = null,
+    irw_auth: ?[]const u8 = null,
+    irw_variant: u32 = 0,
+    irw_auth_variant: ?u32 = null,
     delta_t: i64 = 0,
+    delta_cb: i64 = 0,
     delta_sap: i64 = 0,
     delta_orc: i64 = 0,
+    delta_irw: i64 = 0,
     delta_fee: i64 = 0,
 };
 
+pub const IronwoodDeliveryParams = struct {
+    branch: u32 = v7.nu9_branch_id,
+    expiry: u32 = 0,
+    count: u32 = 2,
+    flags: u8 = 0x03,
+    balance: i64 = 10_000,
+    nf_seed: u64 = 1000,
+    anchor: c.Hash,
+    delivery_len: u32 = 1120,
+    delivery_bytes: []const u8 = &.{},
+    with_delivery: bool = true,
+    irw_variant: u32 = 2,
+    irw_auth_variant: ?u32 = null,
+    sign_sigs: bool = true,
+    is_coinbase: bool = false,
+    cb_height: u32 = 256,
+    cb_subsidy: u64 = 100_000,
+};
+
 pub const P2pkhSpendParams = struct {
+    branch: u32 = v7.nu8_branch_id,
     prev_hash: c.Hash,
     prev_index: u32,
     spent_value: u64,
@@ -100,6 +128,7 @@ pub const P2pkhSpendParams = struct {
 };
 
 pub const MixedSpendParams = struct {
+    branch: u32 = v7.nu8_branch_id,
     leg_prev_hash: c.Hash,
     leg_prev_index: u32,
     leg_spent_value: u64,
@@ -116,6 +145,7 @@ pub const MixedSpendParams = struct {
 };
 
 pub const PqHashlockSpendParams = struct {
+    branch: u32 = v7.nu8_branch_id,
     prev_hash: c.Hash,
     prev_index: u32,
     pq_script_sig: []const u8,
@@ -436,21 +466,77 @@ fn build_transparent_auth(out: []u8, spec: V7Spec) c.Error![]const u8 {
     return w.written();
 }
 
-fn write_bundle_entry(w: *c.Writer, btype: u32, payload: []const u8) c.Error!void {
+fn write_bundle_entry(w: *c.Writer, btype: u32, variant: u32, payload: []const u8) c.Error!void {
     try w.compact(btype);
-    try w.compact(0);
+    try w.compact(variant);
     try w.compact(payload.len);
     try w.put(payload);
     assert(w.pos >= payload.len);
     assert(btype <= v7.bundle_nsm);
 }
 
-fn write_delta_entry(w: *c.Writer, btype: u32, val: i64) c.Error!void {
+fn write_delta_entry(w: *c.Writer, btype: u32, variant: u32, val: i64) c.Error!void {
     try w.compact(btype);
-    try w.compact(0);
+    try w.compact(variant);
     try w.int(i64, val);
     assert(w.pos >= 10);
     assert(btype <= v7.bundle_nsm);
+}
+
+fn write_v7_deltas(w: *c.Writer, spec: V7Spec) c.Error!void {
+    var d_cnt: u32 = 0;
+    if (spec.delta_t != 0) d_cnt += 1;
+    if (spec.delta_cb != 0) d_cnt += 1;
+    if (spec.delta_sap != 0) d_cnt += 1;
+    if (spec.delta_orc != 0) d_cnt += 1;
+    if (spec.delta_irw != 0) d_cnt += 1;
+    if (spec.delta_fee != 0) d_cnt += 1;
+    try w.compact(d_cnt);
+    if (spec.delta_t != 0) try write_delta_entry(w, v7.bundle_transparent, 0, spec.delta_t);
+    if (spec.delta_cb != 0) try write_delta_entry(w, v7.bundle_coinbase, 0, spec.delta_cb);
+    if (spec.delta_sap != 0) try write_delta_entry(w, v7.bundle_sapling, 0, spec.delta_sap);
+    if (spec.delta_orc != 0) try write_delta_entry(w, v7.bundle_orchard, 0, spec.delta_orc);
+    if (spec.delta_irw != 0) {
+        try write_delta_entry(w, v7.bundle_ironwood, spec.irw_variant, spec.delta_irw);
+    }
+    if (spec.delta_fee != 0) try write_delta_entry(w, v7.bundle_fee, 0, spec.delta_fee);
+    assert(d_cnt <= 6);
+    assert(w.pos >= v7.header_len + 1);
+}
+
+fn write_v7_effects(w: *c.Writer, spec: V7Spec, has_t: bool, te: []const u8) c.Error!void {
+    var e_cnt: u32 = 0;
+    if (has_t) e_cnt += 1;
+    if (spec.cb_eff != null) e_cnt += 1;
+    if (spec.sap_eff != null) e_cnt += 1;
+    if (spec.orc_eff != null) e_cnt += 1;
+    if (spec.irw_eff != null) e_cnt += 1;
+    try w.compact(e_cnt);
+    if (has_t) try write_bundle_entry(w, v7.bundle_transparent, 0, te);
+    if (spec.cb_eff) |cb| try write_bundle_entry(w, v7.bundle_coinbase, 0, cb);
+    if (spec.sap_eff) |s| try write_bundle_entry(w, v7.bundle_sapling, 0, s);
+    if (spec.orc_eff) |o| try write_bundle_entry(w, v7.bundle_orchard, 0, o);
+    if (spec.irw_eff) |iw| try write_bundle_entry(w, v7.bundle_ironwood, spec.irw_variant, iw);
+    assert(e_cnt <= 5);
+    assert(w.pos >= v7.header_len + 2);
+}
+
+fn write_v7_auths(w: *c.Writer, spec: V7Spec, ta: []const u8) c.Error!void {
+    var a_cnt: u32 = 0;
+    if (ta.len > 0) a_cnt += 1;
+    if (spec.sap_auth != null) a_cnt += 1;
+    if (spec.orc_auth != null) a_cnt += 1;
+    if (spec.irw_auth != null) a_cnt += 1;
+    try w.compact(a_cnt);
+    if (ta.len > 0) try write_bundle_entry(w, v7.bundle_transparent, 0, ta);
+    if (spec.sap_auth) |s| try write_bundle_entry(w, v7.bundle_sapling, 0, s);
+    if (spec.orc_auth) |o| try write_bundle_entry(w, v7.bundle_orchard, 0, o);
+    if (spec.irw_auth) |iw| {
+        const av = spec.irw_auth_variant orelse spec.irw_variant;
+        try write_bundle_entry(w, v7.bundle_ironwood, av, iw);
+    }
+    assert(a_cnt <= 4);
+    assert(w.pos >= v7.header_len + 3);
 }
 
 pub fn build_v7_tx(out: []u8, spec: V7Spec) c.Error![]const u8 {
@@ -468,35 +554,9 @@ pub fn build_v7_tx(out: []u8, spec: V7Spec) c.Error![]const u8 {
     try w.int(u32, v7.version_group_id);
     try w.int(u32, spec.branch);
     try w.int(u32, spec.expiry);
-
-    var d_cnt: u32 = 0;
-    if (spec.delta_t != 0) d_cnt += 1;
-    if (spec.delta_sap != 0) d_cnt += 1;
-    if (spec.delta_orc != 0) d_cnt += 1;
-    if (spec.delta_fee != 0) d_cnt += 1;
-    try w.compact(d_cnt);
-    if (spec.delta_t != 0) try write_delta_entry(&w, v7.bundle_transparent, spec.delta_t);
-    if (spec.delta_sap != 0) try write_delta_entry(&w, v7.bundle_sapling, spec.delta_sap);
-    if (spec.delta_orc != 0) try write_delta_entry(&w, v7.bundle_orchard, spec.delta_orc);
-    if (spec.delta_fee != 0) try write_delta_entry(&w, v7.bundle_fee, spec.delta_fee);
-
-    var e_cnt: u32 = 0;
-    if (has_t) e_cnt += 1;
-    if (spec.sap_eff != null) e_cnt += 1;
-    if (spec.orc_eff != null) e_cnt += 1;
-    try w.compact(e_cnt);
-    if (has_t) try write_bundle_entry(&w, v7.bundle_transparent, te);
-    if (spec.sap_eff) |s| try write_bundle_entry(&w, v7.bundle_sapling, s);
-    if (spec.orc_eff) |o| try write_bundle_entry(&w, v7.bundle_orchard, o);
-
-    var a_cnt: u32 = 0;
-    if (ta.len > 0) a_cnt += 1;
-    if (spec.sap_auth != null) a_cnt += 1;
-    if (spec.orc_auth != null) a_cnt += 1;
-    try w.compact(a_cnt);
-    if (ta.len > 0) try write_bundle_entry(&w, v7.bundle_transparent, ta);
-    if (spec.sap_auth) |s| try write_bundle_entry(&w, v7.bundle_sapling, s);
-    if (spec.orc_auth) |o| try write_bundle_entry(&w, v7.bundle_orchard, o);
+    try write_v7_deltas(&w, spec);
+    try write_v7_effects(&w, spec, has_t, te);
+    try write_v7_auths(&w, spec, ta);
     assert(w.pos >= v7.header_len);
     assert(w.pos <= out.len);
     return w.written();
@@ -527,6 +587,7 @@ pub fn sign_v7_p2pkh(out: []u8, params: P2pkhSpendParams) bridge.Error![]const u
 
     var tmp: [8192]u8 = undefined;
     var spec: V7Spec = .{
+        .branch = params.branch,
         .expiry = params.expiry,
         .lock_time = params.lock_time,
         .leg_in = &.{.{
@@ -568,6 +629,7 @@ pub fn sign_v7_mixed_legacy_and_pq(out: []u8, params: MixedSpendParams) bridge.E
 
     var tmp: [8192]u8 = undefined;
     var spec: V7Spec = .{
+        .branch = params.branch,
         .expiry = params.expiry,
         .leg_in = &.{.{ .hash = params.leg_prev_hash, .index = params.leg_prev_index }},
         .pq_in = &.{.{
@@ -607,6 +669,7 @@ pub fn build_v7_pq_hashlock(out: []u8, params: PqHashlockSpendParams) c.Error![]
     assert(params.pq_script_sig.len > 0);
     assert(params.leg_out.len + params.pq_out.len > 0);
     return try build_v7_tx(out, .{
+        .branch = params.branch,
         .expiry = params.expiry,
         .lock_time = params.lock_time,
         .pq_in = &.{.{
@@ -708,6 +771,209 @@ pub fn wrap_orchard_to_v7(out: []u8, src: *const tx.Actions) c.Error![]const u8 
         .orc_auth = aw.written(),
         .delta_orc = src.balance,
         .delta_fee = -src.balance,
+    });
+}
+
+pub fn sign_redpallas(kind: pallas.Kind, sk: pallas.Fq, nonce: pallas.Fq, msg: [32]u8) [64]u8 {
+    const base = pallas.basepoint(kind);
+    const vk = base.mul(sk).to_bytes();
+    const r_bytes = base.mul(nonce).to_bytes();
+    const ch = pallas.hash_to_scalar(r_bytes, vk, &msg) catch unreachable;
+    const s_bytes = nonce.add(ch.mul(sk)).to_bytes();
+    var sig: [64]u8 = undefined;
+    @memcpy(sig[0..32], &r_bytes);
+    @memcpy(sig[32..64], &s_bytes);
+    assert(sig.len == 64);
+    assert(msg.len == 32);
+    return sig;
+}
+
+pub fn build_coinbase_effects(out: *[64]u8, height: u32, subsidy: u64) c.Error![]const u8 {
+    assert(height > 0);
+    var w = c.Writer{ .bytes = out };
+    try w.int(u32, height);
+    try w.int(u64, subsidy);
+    try w.compact(0);
+    try w.compact(0);
+    try w.compact(0);
+    assert(w.pos == 15);
+    return w.written();
+}
+
+pub fn build_ironwood_effects(
+    out: []u8,
+    count: u32,
+    balance: i64,
+    flags: u8,
+    nf_seed: u64,
+    with_delivery: bool,
+    delivery_len: u32,
+    delivery_bytes: []const u8,
+) c.Error![]const u8 {
+    assert(count >= 1 and count <= 4);
+    assert(balance >= -c.max_money and balance <= c.max_money);
+    const v_base = pallas.Point.value_commit_v_base;
+    const r_base = pallas.Point.binding_base;
+    const epk = pallas.Point.spend_auth_base.mul(pallas.Fq.from_u64(5)).to_bytes();
+    const mag: u64 = if (balance >= 0) @intCast(balance) else @intCast(-balance);
+    const v_term = v_base.mul(pallas.Fq.from_u64(mag));
+    const signed_v = if (balance >= 0) v_term else v_term.neg();
+
+    var ew = c.Writer{ .bytes = out };
+    try ew.compact(count);
+    for (0..count) |i| {
+        const sk = pallas.Fq.from_u64(17 + @as(u64, @intCast(i)) * 14);
+        const rcv = pallas.Fq.from_u64(9 + @as(u64, @intCast(i)) * 14);
+        const cv_pt = if (i == 0) signed_v.add(r_base.mul(rcv)) else r_base.mul(rcv);
+        const cv = cv_pt.to_bytes();
+        const nf = pallas.Fp.from_u64(nf_seed + @as(u64, @intCast(i)) + 1).to_bytes();
+        const rk = pallas.Point.spend_auth_base.mul(sk).to_bytes();
+        const cmx = pallas.Fp.from_u64(nf_seed + 10_000 + @as(u64, @intCast(i)) + 1).to_bytes();
+        try ew.put(&cv);
+        try ew.put(&nf);
+        try ew.put(&rk);
+        try ew.put(&cmx);
+        try ew.put(&epk);
+        try ew.put(&([_]u8{0x55} ** 580));
+        try ew.put(&([_]u8{0x66} ** 80));
+    }
+    try ew.int(u8, flags);
+    if (with_delivery) {
+        try ew.compact(delivery_len);
+        try ew.put(delivery_bytes);
+    }
+    assert(ew.pos <= out.len);
+    return ew.written();
+}
+
+pub fn build_ironwood_auth(
+    out: []u8,
+    anchor: c.Hash,
+    count: u32,
+    sigs: []const [64]u8,
+) c.Error![]const u8 {
+    assert(count >= 1 and count <= 4);
+    assert(sigs.len == count + 1);
+    const proof_len: u32 = v7.halo2_proof_base + v7.halo2_proof_per_action * count;
+    var aw = c.Writer{ .bytes = out };
+    try aw.put(&anchor);
+    try aw.compact(proof_len);
+    if (aw.pos + proof_len > out.len) return error.NoSpace;
+    @memset(out[aw.pos..][0..proof_len], 0);
+    aw.pos += proof_len;
+    for (sigs) |sig| {
+        try aw.put(&[_]u8{ 0x01, v7.sighash_variant_0 });
+        try aw.put(&sig);
+    }
+    assert(aw.pos <= out.len);
+    return aw.written();
+}
+
+/// Builds an NU9 v7 Ironwood (Variant 0 or Variant 2 delivery) transaction using caller buffers.
+/// When `params.sign_sigs` is true, signs authentic RedPallas Variant 0/2 spend & binding sigs.
+pub fn build_v7_ironwood_delivery(
+    out: []u8,
+    eff_buf: []u8,
+    auth_buf: []u8,
+    params: IronwoodDeliveryParams,
+) bridge.Error![]const u8 {
+    assert(params.count >= 1 and params.count <= 4);
+    var cb_buf: [64]u8 = undefined;
+    const eff = try build_ironwood_effects(
+        eff_buf,
+        params.count,
+        params.balance,
+        params.flags,
+        params.nf_seed,
+        params.with_delivery,
+        params.delivery_len,
+        params.delivery_bytes,
+    );
+    var sigs: [5][64]u8 = @splat(@splat(0));
+    const placeholder = try build_ironwood_auth(
+        auth_buf,
+        params.anchor,
+        params.count,
+        sigs[0 .. params.count + 1],
+    );
+    var spec: V7Spec = .{
+        .branch = params.branch,
+        .expiry = if (params.is_coinbase) params.cb_height else params.expiry,
+        .irw_eff = eff,
+        .irw_auth = placeholder,
+        .irw_variant = params.irw_variant,
+        .irw_auth_variant = params.irw_auth_variant,
+        .delta_irw = params.balance,
+        .delta_fee = if (params.is_coinbase) 0 else -params.balance,
+    };
+    if (params.is_coinbase) {
+        spec.cb_eff = try build_coinbase_effects(&cb_buf, params.cb_height, params.cb_subsidy);
+        spec.delta_cb = @intCast(params.cb_subsidy);
+    }
+    const raw = try build_v7_tx(out, spec);
+    if (!params.sign_sigs) return raw;
+
+    const draft = try bridge.V7Tx.decode(raw);
+    const prep = try bridge.PreparedV7Sighash.init_coins(&draft, &.{}, &.{});
+    var bsk = pallas.Fq.zero;
+    for (0..params.count) |i| {
+        const sk = pallas.Fq.from_u64(17 + @as(u64, @intCast(i)) * 14);
+        const rcv = pallas.Fq.from_u64(9 + @as(u64, @intCast(i)) * 14);
+        bsk = bsk.add(rcv);
+        const d = try prep.shielded_digest(&draft, .ironwood, .{ .spend_auth = @intCast(i) });
+        sigs[i] = sign_redpallas(.spend, sk, pallas.Fq.from_u64(201 + @as(u64, @intCast(i))), d);
+    }
+    const db = try prep.shielded_digest(&draft, .ironwood, .binding);
+    sigs[params.count] = sign_redpallas(.binding, bsk, pallas.Fq.from_u64(299), db);
+    spec.irw_auth = try build_ironwood_auth(
+        auth_buf,
+        params.anchor,
+        params.count,
+        sigs[0 .. params.count + 1],
+    );
+    const signed = try build_v7_tx(out, spec);
+    assert(signed.len >= v7.header_len);
+    return signed;
+}
+
+/// Wraps a real Ironwood `tx.Actions` bundle (with real Halo 2 proof) into a Variant 2 v7 tx.
+pub fn wrap_ironwood_delivery_to_v7(
+    out: []u8,
+    eff_buf: []u8,
+    auth_buf: []u8,
+    src: *const tx.Actions,
+    branch: u32,
+    delivery_len: u32,
+    delivery_bytes: []const u8,
+) c.Error![]const u8 {
+    assert(src.count > 0);
+    var ew = c.Writer{ .bytes = eff_buf };
+    try ew.compact(src.count);
+    try ew.put(src.items);
+    try ew.int(u8, src.flags);
+    try ew.compact(delivery_len);
+    try ew.put(delivery_bytes);
+
+    var aw = c.Writer{ .bytes = auth_buf };
+    try aw.put(src.anchor);
+    try aw.compact(src.proof.len);
+    try aw.put(src.proof);
+    for (0..src.count + 1) |i| {
+        try aw.put(&[_]u8{ 0x01, v7.sighash_variant_0 });
+        try aw.put(src.auth[src.proof.len + i * 64 ..][0..64]);
+    }
+    assert(ew.pos > src.items.len and aw.pos > src.proof.len);
+    const shield_in = (src.flags & 1) == 0 or src.balance < 0;
+    const dummy_in = [_]InputSpec{.{ .hash = @splat(0x42), .index = 0, .script_sig = "\x51" }};
+    return try build_v7_tx(out, .{
+        .branch = branch,
+        .leg_in = if (shield_in) &dummy_in else &.{},
+        .irw_eff = ew.written(),
+        .irw_auth = aw.written(),
+        .irw_variant = v7.BundleId.delivery.variant,
+        .delta_t = if (shield_in) -src.balance + 10_000 else 0,
+        .delta_irw = src.balance,
+        .delta_fee = if (shield_in) -10_000 else -src.balance,
     });
 }
 
@@ -815,6 +1081,20 @@ pub fn seed_pq_utxo_table(
     tbl.publish(tip);
     assert(tbl.state == .published);
     assert(std.mem.eql(u8, &tbl.stamp.tip, &tip));
+}
+
+pub fn seed_ironwood_anchor(
+    confirmed: *idx.Index,
+    tip: c.Hash,
+    anchor: c.Hash,
+    height: u32,
+) idx.Error!void {
+    try confirmed.begin(confirmed.stamp);
+    errdefer confirmed.discard();
+    try confirmed.mark(idx.anchor(.ironwood, anchor), height);
+    confirmed.publish(tip);
+    assert(confirmed.state == .published);
+    assert(std.mem.eql(u8, &confirmed.stamp.tip, &tip));
 }
 
 test "v7_admission_fixture smoke: deterministic P2PKH, PQ hashlock, and Bonsai helpers" {

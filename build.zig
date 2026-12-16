@@ -32,6 +32,7 @@ pub fn build(b: *std.Build) void {
     verify.dependOn(&audit.step);
     verify.dependOn(traces(b, node));
     index_load(b, target, optimize);
+    nu9_diff_oracle(b, target, optimize);
 }
 
 fn style_checks(b: *std.Build) *std.Build.Step {
@@ -105,6 +106,33 @@ fn index_load(
     });
     const load = b.step("index-load", "Exercise a production-size index (about 11 GiB)");
     load.dependOn(&b.addRunArtifact(tool).step);
+}
+
+fn nu9_diff_oracle(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) void {
+    const library = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const oracle = b.addExecutable(.{
+        .name = "nu9-diff-oracle",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/fuzz/nu9_zig_oracle.zig"),
+            .optimize = optimize,
+            .target = target,
+            .imports = &.{.{ .name = "ziggura", .module = library }},
+        }),
+    });
+    const install = b.addInstallArtifact(oracle, .{});
+    const step = b.step(
+        "nu9-diff-oracle",
+        "Build the NU9 Ironwood delivery differential oracle",
+    );
+    step.dependOn(&install.step);
 }
 
 const Suite = enum { core, headers, pool, v7, forks, bp, groups, utxos, all };

@@ -1,4 +1,4 @@
-//! Standalone ZIP 248 / ZIP 280 / ZIP 273 v7 transaction support under NU8 parameters.
+//! ZIP 248 / ZIP 280 / ZIP 273 v7 support for NU8 and draft NU9 Ironwood delivery.
 //! Zero-copy views over bounded codec.Reader bytes; keeps v7 semantics distinct from v5/v6.
 const std = @import("std");
 const assert = std.debug.assert;
@@ -13,6 +13,12 @@ pub const tx_version = envelope_mod.tx_version;
 pub const header_word = envelope_mod.header_word;
 pub const version_group_id = envelope_mod.version_group_id;
 pub const nu8_branch_id = envelope_mod.nu8_branch_id;
+pub const nu9_branch_id = envelope_mod.nu9_branch_id;
+pub const max_delivery_len = envelope_mod.max_delivery_len;
+pub const Delivery = bundles_mod.Delivery;
+pub const delivery_entry_digest = digest_mod.delivery_entry_digest;
+pub const ironwood_delivery_digest = digest_mod.ironwood_delivery_digest;
+pub const check_registered = rules_mod.check_registered;
 pub const nu8_mainnet_activation = envelope_mod.nu8_mainnet_activation;
 pub const nu8_testnet_activation = envelope_mod.nu8_testnet_activation;
 pub const header_len = envelope_mod.header_len;
@@ -93,7 +99,7 @@ pub const sighash_legacy = digest_mod.sighash_legacy;
 pub const sighash_pq = digest_mod.sighash_pq;
 pub const sighash_shielded = digest_mod.sighash_shielded;
 
-// Draft NU8 validation and helpers.
+// Bundle validation and helpers.
 pub const nsm_fee_contribution = rules_mod.nsm_fee_contribution;
 pub const pq_output_index = rules_mod.pq_output_index;
 pub const check_nu8 = rules_mod.check_nu8;

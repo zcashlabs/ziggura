@@ -65,6 +65,20 @@ pub const Revision = enum(u8) {
     rev1,
     rev2,
     rev3,
+    rev4,
+
+    pub fn modern(active: rules.Epoch) Revision {
+        comptime assert(@intFromEnum(Revision.rev4) == 4);
+        comptime assert(@intFromEnum(rules.Epoch.nu9) > @intFromEnum(rules.Epoch.nu8));
+        if (active.at_least(.nu9)) return .rev4;
+        return if (active.at_least(.nu8)) .rev3 else .rev2;
+    }
+
+    fn has_pq(self: Revision) bool {
+        comptime assert(@intFromEnum(Revision.rev3) == 3);
+        comptime assert(@intFromEnum(Revision.rev4) == 4);
+        return self == .rev3 or self == .rev4;
+    }
 };
 
 pub const Policy = struct {
@@ -89,7 +103,7 @@ pub const Policy = struct {
             .revision = rev,
             .marginal_fee = if (@intFromEnum(rev) >= @intFromEnum(Revision.rev2)) 1_000 else 5_000,
             .grace_actions = 2,
-            .p2pkh_input_size = if (rev == .rev3) 160 else 150,
+            .p2pkh_input_size = if (rev.has_pq()) 160 else 150,
             .p2pkh_output_size = 34,
             .weight_ratio_cap = if (@intFromEnum(rev) >= @intFromEnum(Revision.rev2)) 10 else 4,
             .unpaid_action_limit = 50,
@@ -123,7 +137,7 @@ pub const Policy = struct {
         if (self.relay_fee_min > self.relay_fee_cap or self.relay_fee_cap > max_money) {
             return error.InvalidPolicy;
         }
-        if (self.revision == .rev3 and
+        if (self.revision.has_pq() and
             @as(u64, self.p2pkh_input_size) * pq_legacy_input_multiplier !=
                 pq_input_weight_denominator)
         {
@@ -183,6 +197,7 @@ pub const Counts = struct {
     sapling_outputs: u32 = 0,
     orchard_actions: u32 = 0,
     ironwood_actions: u32 = 0,
+    delivery_len: u32 = 0,
 };
 
 pub const Actions = struct {
@@ -522,7 +537,7 @@ fn validate_counts(counts: Counts, p: Policy) Error!void {
     if (@as(u64, counts.pq_out_count) * pq_output_bytes > counts.tx_size) {
         return error.InvalidTransaction;
     }
-    if ((counts.pq_in_bytes != 0 or counts.pq_out_count != 0) and p.revision != .rev3) {
+    if ((counts.pq_in_bytes != 0 or counts.pq_out_count != 0) and !p.revision.has_pq()) {
         return error.UnsupportedPool;
     }
     if (counts.ironwood_actions != 0 and !p.include_ironwood) return error.UnsupportedPool;
@@ -532,6 +547,13 @@ fn validate_counts(counts: Counts, p: Policy) Error!void {
     if (counts.sapling_spends > codec.max_block / 96) return error.InvalidTransaction;
     if (counts.sapling_outputs > codec.max_block / 756) return error.InvalidTransaction;
     if (counts.orchard_actions > codec.max_block / 820) return error.InvalidTransaction;
+    if (counts.delivery_len > 0) {
+        if (p.revision != .rev4) return error.UnsupportedPool;
+        if (counts.ironwood_actions == 0) return error.InvalidTransaction;
+        if (counts.delivery_len > @import("../chain/root.zig").v7.max_delivery_len) {
+            return error.InvalidTransaction;
+        }
+    }
     if (counts.ironwood_actions > codec.max_block / 820) return error.InvalidTransaction;
     assert(counts.tx_size <= codec.max_block);
     assert(counts.pq_in_bytes <= counts.tx_size);
@@ -541,7 +563,7 @@ fn compute_actions(counts: Counts, p: Policy) Actions {
     assert(p.p2pkh_input_size > 0 and p.p2pkh_output_size > 0);
     assert(p.grace_actions > 0);
 
-    const t_in = if (p.revision == .rev3)
+    const t_in = if (p.revision.has_pq())
         div_ceil_u64(
             @as(u64, pq_legacy_input_multiplier) * @as(u64, counts.transparent_in_bytes) +
                 @as(u64, counts.pq_in_bytes),
@@ -557,7 +579,9 @@ fn compute_actions(counts: Counts, p: Policy) Actions {
     const sprout = 2 * counts.joinsplit_count;
     const sapling = @max(counts.sapling_spends, counts.sapling_outputs);
     const orchard = counts.orchard_actions;
-    const ironwood = if (p.include_ironwood) counts.ironwood_actions else 0;
+    // ZIP 317 revision 4 charges each entry separately. ZIP 218 counts real actions only.
+    const extra = div_ceil_u64(counts.delivery_len, 272);
+    const ironwood = counts.ironwood_actions * (1 + extra);
     const logical = transparent + sprout + sapling + orchard + ironwood;
     const billable = @max(p.grace_actions, logical);
 
@@ -1200,5 +1224,21 @@ test "deterministic seeded property checks for monotonicity, caps, and invariant
         try std.testing.expect(r1_more.actions.billable >= r1.actions.billable);
         try std.testing.expect(r1_more.conventional_fee >= r1.conventional_fee);
         try std.testing.expect(r1_more.unpaid_actions >= r1.unpaid_actions);
+    }
+}
+
+test "ZIP 317 revision 4 charges delivery per action at chunk boundaries" {
+    const sizes = [_]u32{ 0, 1, 272, 273, 1088, 1120, 1188, 2048 };
+    const expected = [_]u32{ 2, 4, 4, 6, 10, 12, 12, 18 };
+    for (sizes, expected) |len, actions| {
+        const counts = Counts{ .tx_size = 18000, .ironwood_actions = 2, .delivery_len = len };
+        const report = try assess_counts(counts, 2000, false, Policy.for_revision(.rev4));
+        try std.testing.expectEqual(actions, report.actions.logical);
+        try std.testing.expectEqual(actions * 1000, report.conventional_fee);
+        try std.testing.expectEqual(actions - 2, report.unpaid_actions);
+        if (len != 0) try std.testing.expectError(
+            error.UnsupportedPool,
+            assess_counts(counts, 2000, false, Policy.for_revision(.rev3)),
+        );
     }
 }

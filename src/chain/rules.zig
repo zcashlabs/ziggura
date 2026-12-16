@@ -39,12 +39,13 @@ pub const Epoch = enum(u8) {
     nu6_3,
     nu7,
     nu8,
+    nu9,
 
     pub fn branch(self: Epoch) u32 {
         const ids = [_]u32{
             0,          0x5ba81b19, 0x76b809bb, 0x2bb40e60, 0xf5b9230b,
             0xe9ff75a6, 0xc2d6d0b4, 0xc8e71055, 0x4dec4df0, 0x5437f330,
-            0x37a5165b, 0x77190ad9, 0x42e13092,
+            0x37a5165b, 0x77190ad9, 0x42e13092, 0x3d9f4c21,
         };
         comptime assert(ids.len == std.meta.fields(Epoch).len);
         const value = ids[@intFromEnum(self)];

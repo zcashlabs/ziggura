@@ -184,7 +184,19 @@ pub const Sapling = struct {
     has_non_v0_sighash: bool = false,
 };
 
+pub const Delivery = struct {
+    len: u32,
+    bytes: []const u8,
+
+    pub fn entry(self: Delivery, index: usize) []const u8 {
+        assert(self.len > 0 and self.len <= env.max_delivery_len);
+        assert(index < self.bytes.len / self.len);
+        return self.bytes[index * self.len ..][0..self.len];
+    }
+};
+
 pub const Actions = struct {
+    delivery: ?Delivery = null,
     present: bool = false,
     auth_present: bool = false,
     count: u32 = 0,
@@ -354,9 +366,9 @@ fn populate_effects(view: *View) Error!void {
         } else if (entry.bundle.eql(BundleId.sapling)) {
             view.sapling = try read_sapling_effects(entry.data);
         } else if (entry.bundle.eql(BundleId.orchard)) {
-            view.orchard = try read_actions_effects(entry.data);
-        } else if (entry.bundle.eql(BundleId.ironwood)) {
-            view.ironwood = try read_actions_effects(entry.data);
+            view.orchard = try read_actions_effects(entry.data, false);
+        } else if (entry.bundle.eql(.ironwood) or entry.bundle.eql(.delivery)) {
+            view.ironwood = try read_actions_effects(entry.data, entry.bundle.eql(.delivery));
         } else {
             view.opaque_effect_count += 1;
             if (entry.bundle.is_registered()) view.unexpected_map_count += 1;
@@ -379,7 +391,7 @@ fn populate_auths(view: *View) Error!void {
         } else if (entry.bundle.eql(BundleId.orchard)) {
             assert(view.orchard.present);
             try read_actions_auth(&view.orchard, entry.data);
-        } else if (entry.bundle.eql(BundleId.ironwood)) {
+        } else if (entry.bundle.eql(.ironwood) or entry.bundle.eql(.delivery)) {
             assert(view.ironwood.present);
             try read_actions_auth(&view.ironwood, entry.data);
         } else {
@@ -582,12 +594,20 @@ fn read_sapling_auth(out: *Sapling, payload: []const u8) Error!void {
     assert(out.binding_sig.len >= 66);
 }
 
-fn read_actions_effects(payload: []const u8) Error!Actions {
+fn read_actions_effects(payload: []const u8, has_delivery: bool) Error!Actions {
     var sub = try c.Reader.init(payload);
     const items = try sub.vector(820);
     const count: u32 = @intCast(@divExact(items.len, 820));
     if (count == 0) return error.EmptyBundle;
     const flags = try sub.int(u8);
+    var delivery: ?Delivery = null;
+    if (has_delivery) {
+        const size = try sub.compact();
+        if (size == 0 or size > env.max_delivery_len) return error.DeliveryLength;
+        const len: u32 = @intCast(size);
+        const total = std.math.mul(u32, count, len) catch return error.PayloadLength;
+        delivery = .{ .len = len, .bytes = try sub.take(total) };
+    }
     if (sub.left() != 0) return error.PayloadLength;
     assert(count > 0);
     assert(items.len == count * 820);
@@ -595,6 +615,7 @@ fn read_actions_effects(payload: []const u8) Error!Actions {
         .present = true,
         .count = count,
         .items = items,
+        .delivery = delivery,
         .flags = flags,
     };
 }
@@ -608,6 +629,7 @@ fn read_actions_auth(out: *Actions, payload: []const u8) Error!void {
     const sigs_start = sub.pos;
     for (0..out.count + 1) |_| {
         const si = try read_sighash_info(&sub);
+        if (!si.is_v0 and si.variant == 0 and out.delivery != null) return error.SighashInfo;
         if (!si.is_v0) out.has_non_v0_sighash = true;
         _ = try sub.fixed(64);
     }

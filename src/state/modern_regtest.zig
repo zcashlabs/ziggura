@@ -1,7 +1,7 @@
 //! Standalone pure adapter for the modern Regtest profile used by
 //! `../zakura-clean-room/phase7/tools/regtest.py`.
 //!
-//! Profile defaults (exact match to Zakura `Parameters::new_regtest` + `regtest.py`):
+//! The profile extends the Zakura phase 7 schedule with draft NU9 at height 256.
 //! - Activation heights: NU6.3 = 1, NU7 = 1 (with implicit Overwinter..NU6.2 at 1), NU8 = 25
 //! - Halving schedule: slow_start = 0, pre-Blossom = 144, post-Blossom = 288, post-NU7 = 864
 //!   (ordinary Regtest's first halving at 287 migrates under ZIP 218 3x scaling to 859)
@@ -51,6 +51,8 @@ pub const max_lockbox_disbursements: u8 = 10;
 pub const default_nu6_3_height: u32 = 1;
 pub const default_nu7_height: u32 = 1;
 pub const default_nu8_height: u32 = 25;
+// Leave the NU8 fixtures and NU8 admission simulations on their original branch.
+pub const default_nu9_height: u32 = 256;
 pub const default_pre_blossom_halving_interval: u32 = 144;
 pub const default_post_blossom_halving_interval: u32 = 288;
 pub const default_post_nu7_halving_interval: u32 = 864;
@@ -132,6 +134,7 @@ pub const Profile = struct {
     nu6_3: u32 = default_nu6_3_height,
     nu7: u32 = default_nu7_height,
     nu8: u32 = default_nu8_height,
+    nu9: u32 = default_nu9_height,
     initial_nsm_reserve: u64 = default_initial_nsm_reserve,
     lockbox_disbursements: [max_lockbox_disbursements]LockboxDisbursement =
         default_disbursement_array(),
@@ -172,7 +175,7 @@ pub const Profile = struct {
         }
         const heights = [_]u32{
             self.blossom, self.canopy, self.nu6, self.nu6_1,
-            self.nu6_3,   self.nu7,    self.nu8,
+            self.nu6_3,   self.nu7,    self.nu8, self.nu9,
         };
         if (heights[0] == 0 or heights[heights.len - 1] > subsidy.max_height) {
             return error.InvalidConfig;
@@ -236,11 +239,21 @@ comptime {
         default_reissuance_numerator);
 }
 
+pub fn default_epoch(height: u32) rules.Epoch {
+    comptime assert(default_nu8_height < default_nu9_height);
+    comptime assert(rules.Epoch.nu9.branch() == v7.nu9_branch_id);
+    if (height == 0) return .sprout;
+    if (height >= default_nu9_height) return .nu9;
+    return if (height >= default_nu8_height) .nu8 else .nu7;
+}
+
 pub fn epoch(profile: *const Profile, height: u32) Error!rules.Epoch {
     try profile.validate();
     if (height > subsidy.max_height) return error.HeightOutOfRange;
     if (height == 0) return .sprout;
-    const active: rules.Epoch = if (height >= profile.nu8)
+    const active: rules.Epoch = if (height >= profile.nu9)
+        .nu9
+    else if (height >= profile.nu8)
         .nu8
     else if (height >= profile.nu7)
         .nu7
@@ -257,7 +270,7 @@ pub fn epoch(profile: *const Profile, height: u32) Error!rules.Epoch {
     else
         .sprout;
     assert(height == 0 or active != .sprout or height < profile.blossom);
-    assert(height < profile.nu8 or active == .nu8);
+    assert(height < profile.nu8 or active.at_least(.nu8));
     return active;
 }
 
@@ -707,7 +720,8 @@ pub fn validate_v7_coinbase(
     const active = try epoch(profile, height);
     if (!active.at_least(.nu8)) return error.UnsupportedVersion;
 
-    try v7.check_nu8(view);
+    if (view.branch != active.branch()) return error.Branch;
+    try v7.check_registered(view);
     try v7.check_block_context(view, height, block_time, true);
 
     const reward = try split(profile, height, parent_reserve);
