@@ -2,6 +2,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const node = @import("../node/root.zig").host;
+const ibd = @import("../daemon/root.zig").ibd;
 const transport = @import("../daemon/root.zig").tcp;
 const udp = @import("../daemon/root.zig").udp;
 const endpoint = @import("../p2p/root.zig").endpoint;
@@ -43,6 +44,43 @@ pub fn tcp(
         .serve => |port| try transport.serve(host, buffers, port),
     };
     return progress(result);
+}
+
+pub fn ibd_run(
+    allocator: std.mem.Allocator,
+    host: *node.Production,
+    args: *std.process.ArgIterator,
+) !void {
+    var target: ?u32 = null;
+    var peers: [32]std.net.Address = undefined;
+    var peer_count: usize = 0;
+    for (0..34) |_| {
+        const arg = args.next() orelse break;
+        if (target == null and peer_count == 0) {
+            if (std.fmt.parseUnsigned(u32, arg, 10)) |h| {
+                target = if (h == 0) null else h;
+                continue;
+            } else |_| {}
+        }
+        if (peer_count == peers.len) return error.TooManyPeers;
+        peers[peer_count] = try endpoint.parse(arg);
+        peer_count += 1;
+    }
+    if (args.next() != null) return error.InvalidArguments;
+    const res = try ibd.run(allocator, host, peers[0..peer_count], target);
+    assert(peer_count <= peers.len);
+    try print(
+        "ibd committed {d} bytes {d} ms {d} remote {d} hedges {d} disconnects {d} bans {d}\n",
+        .{
+            res.committed,
+            res.downloaded_bytes,
+            res.elapsed_ms,
+            res.best_remote_height,
+            res.hedges,
+            res.disconnects,
+            res.bans,
+        },
+    );
 }
 
 fn progress(result: transport.Stats) !void {

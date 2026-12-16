@@ -31,6 +31,26 @@ pub const Stats = struct {
     elapsed_ms: u64 = 0,
 };
 
+pub const Timer = std.time.Timer;
+
+pub fn start_timer() !Timer {
+    const t = try std.time.Timer.start();
+    assert(@sizeOf(Timer) > 0);
+    return t;
+}
+
+pub fn elapsed_ms(timer: *Timer) u64 {
+    const ms = timer.read() / std.time.ns_per_ms;
+    assert(ms <= std.math.maxInt(u64));
+    return ms;
+}
+
+pub fn random_u64() u64 {
+    const val = std.crypto.random.int(u64) | 1;
+    assert(val != 0);
+    return val;
+}
+
 pub fn seconds() error{InvalidClock}!u32 {
     const time = std.time.timestamp();
     if (time < 0 or time > std.math.maxInt(u32)) return error.InvalidClock;
