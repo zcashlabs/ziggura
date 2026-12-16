@@ -90,6 +90,7 @@ const BookEntry = struct {
     tried: bool = false,
     connected: bool = false,
     banned: bool = false,
+    pinned: bool = false,
 };
 
 const PeerConn = struct {
@@ -258,18 +259,45 @@ const Runner = struct {
         assert(self.disc_book.local_record() != null);
     }
 
-    fn add_seed(self: *Runner, seed: Seed) void {
-        if (seed.addr.getPort() == 0 or self.book_len >= max_book) return;
+    fn add_seed(self: *Runner, seed: Seed, pinned: bool) void {
+        if (seed.addr.getPort() == 0) return;
         if (std.mem.eql(u8, &seed.node_id, &self.identity.node_id)) return;
-        for (self.book[0..self.book_len]) |entry| {
-            if (std.mem.eql(u8, &entry.node_id, &seed.node_id)) return;
+        for (self.book[0..self.book_len]) |*entry| {
+            if (!std.mem.eql(u8, &entry.node_id, &seed.node_id)) continue;
+            if (pinned) entry.pinned = true;
+            if (!entry.connected and !entry.banned) entry.addr = seed.addr;
+            return;
         }
-        self.book[self.book_len] = .{
+        const entry = BookEntry{
             .addr = seed.addr,
             .node_id = seed.node_id,
+            .pinned = pinned,
         };
-        self.book_len += 1;
+        if (self.book_len < max_book) {
+            self.book[self.book_len] = entry;
+            self.book_len += 1;
+        } else if (self.evict_book_slot()) |victim| {
+            self.book[victim] = entry;
+        }
         assert(self.book_len <= max_book);
+    }
+
+    fn evict_book_slot(self: *const Runner) ?u16 {
+        assert(self.book_len == max_book);
+        var victim: ?u16 = null;
+        var oldest: u64 = std.math.maxInt(u64);
+        for (0..self.book_len) |i| {
+            const e = &self.book[i];
+            if (e.connected or e.pinned) continue;
+            if (e.banned) return @intCast(i);
+            if (!e.tried) continue;
+            if (e.last_dial_ms < oldest) {
+                oldest = e.last_dial_ms;
+                victim = @intCast(i);
+            }
+        }
+        assert(victim == null or victim.? < max_book);
+        return victim;
     }
 
     fn ingest_discovered_peers(self: *Runner) void {
@@ -279,7 +307,7 @@ const Runner = struct {
             self.add_seed(.{
                 .addr = entry.addrs[0],
                 .node_id = entry.node_id,
-            });
+            }, false);
         }
         assert(self.book_len <= max_book);
     }
@@ -763,7 +791,12 @@ const Runner = struct {
         const cn = &self.conns[slot];
         if (!cn.exchange.is_established()) return true;
         const hs = &(cn.exchange.headers orelse return true);
-        const act = self.engine.poll_header_action(slot, now_ms, hs.pending_sub_tx != null);
+        const act = self.engine.poll_header_action(
+            slot,
+            now_ms,
+            hs.pending_sub_tx != null,
+            hs.sub != null,
+        );
         switch (act) {
             .none => {},
             .open => |op| {
@@ -1047,7 +1080,7 @@ fn seed_defaults(runner: *Runner, network: rules.Network) void {
     };
     for (list) |spec| {
         const seed = parse_seed(spec) catch unreachable;
-        runner.add_seed(seed);
+        runner.add_seed(seed, true);
     }
     assert(runner.book_len <= max_book);
 }
@@ -1095,7 +1128,7 @@ pub fn run(
     try runner.init_state(host, target, discover, try tcp.seconds(), arena);
     defer runner.identity.wipe();
     if (explicit_seeds.len > 0) {
-        for (explicit_seeds) |s| runner.add_seed(s);
+        for (explicit_seeds) |s| runner.add_seed(s, true);
     } else {
         seed_defaults(runner, host.network);
     }

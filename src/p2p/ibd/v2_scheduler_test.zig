@@ -139,7 +139,7 @@ test "p2p/ibd/v2: multi-peer range pipelining, stall hedging, disconnect, and qu
     try testing.expectEqual(@as(u8, 3), eng.ready_peer_count);
 
     // Stream headers in two pages of 100.
-    const act1 = eng.poll_header_action(0, 120, false);
+    const act1 = eng.poll_header_action(0, 120, false, false);
     try testing.expect(act1 == .open);
     const sub_id = act1.open.sub_id;
 
@@ -173,7 +173,7 @@ test "p2p/ibd/v2: multi-peer range pipelining, stall hedging, disconnect, and qu
     );
     try testing.expect(eng.on_headers_page(0, &pg2, 180));
     try testing.expectEqual(@as(u32, total), eng.discovered_height);
-    const close_act = eng.poll_header_action(0, 190, false);
+    const close_act = eng.poll_header_action(0, 190, false, true);
     try testing.expect(close_act == .close);
 
     // Assign ranges across peers; stall first range on its owner and verify hedge.
@@ -332,8 +332,13 @@ test "p2p/ibd/v2: RangeUnavailable strike limit and quarantine_bad_block" {
         try testing.expectEqual(attempt + 1 < sched.max_strikes, keep);
     }
 
+    try testing.expectEqual(@as(u32, 0), eng.discovered_height);
+
     // Re-activate peer 1, deliver 1..4, quarantine height 3 -> bans peer 1 & rolls back to 2.
     ready_v2_peer(eng, 1, 4, hashes[4], 4, 500);
+    for (1..5) |h| arena.hashes[h] = hashes[h];
+    eng.discovered_height = 4;
+    eng.fill_window();
     const a = eng.next_range_assignment(510) orelse return error.TestUnexpectedResult;
     for (0..a.count) |i| {
         const h = a.start_height + @as(u32, @intCast(i));
@@ -349,4 +354,95 @@ test "p2p/ibd/v2: RangeUnavailable strike limit and quarantine_bad_block" {
     try testing.expectEqual(@as(?u8, 1), banned);
     try testing.expectEqual(@as(u32, 2), eng.discovered_height);
     try testing.expectEqual(@as(u64, 1), eng.stats.bans);
+}
+
+test "p2p/ibd/v2: atomic header reject, head recovery on full buffer, and clean sub close" {
+    const eng = try testing.allocator.create(sched.V2Engine);
+    defer testing.allocator.destroy(eng);
+    var arena_val = try t.Arena.map();
+    defer arena_val.unmap();
+    const arena = &arena_val;
+
+    var blocks_buf: [5][256]u8 = undefined;
+    var hashes: [5]c.Hash = undefined;
+    hashes[0] = c.sha256d("genesis-v2-invariants");
+    for (1..5) |h| {
+        const built = make_regtest_block(hashes[h - 1], @intCast(h), &blocks_buf[h]);
+        hashes[h] = built.hash;
+    }
+
+    eng.init(.regtest, 0, hashes[0], hashes[0], null, arena);
+    ready_v2_peer(eng, 0, 4, hashes[4], 4, 100);
+    const open_act = eng.poll_header_action(0, 110, false, false);
+    try testing.expect(open_act == .open);
+    const sub_id = open_act.open.sub_id;
+
+    // F-160: forged reaches_initial_target before target height must fail closed.
+    var scratch: [4 * 177]u8 = undefined;
+    var sizes: [4]u32 = undefined;
+    const forged = make_header_page(
+        sub_id,
+        hashes[4],
+        0,
+        hashes[0],
+        &blocks_buf,
+        2,
+        true,
+        &scratch,
+        &sizes,
+    );
+    try testing.expect(!eng.on_headers_page(0, &forged, 120));
+    try testing.expectEqual(@as(u32, 0), eng.discovered_height);
+
+    // F-152: mid-page broken parent must not mutate discovered_height or hashes.
+    var bad_blocks = blocks_buf;
+    bad_blocks[2][8] ^= 0xff;
+    const bad_pg = make_header_page(
+        sub_id,
+        hashes[4],
+        0,
+        hashes[0],
+        &bad_blocks,
+        2,
+        false,
+        &scratch,
+        &sizes,
+    );
+    try testing.expect(!eng.on_headers_page(0, &bad_pg, 130));
+    try testing.expectEqual(@as(u32, 0), eng.discovered_height);
+
+    // Valid page succeeds, then F-157: head-of-line still assigns when buffer is full.
+    const good_pg = make_header_page(
+        sub_id,
+        hashes[4],
+        0,
+        hashes[0],
+        &blocks_buf,
+        4,
+        true,
+        &scratch,
+        &sizes,
+    );
+    try testing.expect(eng.on_headers_page(0, &good_pg, 140));
+    eng.buffered_bytes = t.max_buffered_bytes;
+    const head_assign = eng.next_range_assignment(150) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u32, 1), head_assign.start_height);
+
+    // F-159: repeated Status frames must not mask a stalled block range.
+    eng.on_block_status(0, .{
+        .servable_low = 0,
+        .servable_high = 4,
+        .tip_hash = hashes[4],
+        .max_blocks_per_response = 4,
+        .max_inflight_requests = 8,
+        .max_response_bytes = 8 * 1024 * 1024,
+    }, 150 + sched.peer_stall_ms - 10);
+    try testing.expectEqual(@as(?u8, 0), eng.tick(150 + sched.peer_stall_ms));
+
+    // F-162: close emits .close, sets sub_closing, and clears cleanly on outcome.
+    const close_act = eng.poll_header_action(0, 160, false, true);
+    try testing.expect(close_act == .close);
+    try testing.expect(eng.peers[0].sub_closing);
+    eng.on_headers_outcome(0, 170);
+    try testing.expect(!eng.peers[0].sub_closing);
 }

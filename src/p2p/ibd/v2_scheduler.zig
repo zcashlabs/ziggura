@@ -10,6 +10,7 @@ const assert = std.debug.assert;
 const c = @import("../../common/root.zig").codec;
 const rules = @import("../../chain/root.zig").rules;
 const block = @import("../../consensus/root.zig").block;
+const headers = @import("../../consensus/root.zig").headers;
 const v2 = @import("../../wire/root.zig").v2;
 const exchange = @import("../v2/exchange/root.zig");
 const t = @import("types.zig");
@@ -51,6 +52,7 @@ pub const PeerSlot = struct {
     gen: u32 = 0,
     header_tip_height: u32 = 0,
     header_tip_hash: c.Hash = c.zero,
+    header_work: u256 = 0,
     header_max_per_response: u32 = 0,
     header_max_message_bytes: u32 = 0,
     servable_low: u32 = 0,
@@ -59,11 +61,13 @@ pub const PeerSlot = struct {
     max_inflight_requests: u32 = 0,
     max_response_bytes: u32 = 0,
     sub_active: bool = false,
+    sub_closing: bool = false,
     sub_id: u64 = 0,
     sub_seq: u32 = 0,
     sub_credit_headers: u32 = 0,
     sub_credit_bytes: u32 = 0,
     sub_target_hash: c.Hash = c.zero,
+    sub_target_height: u32 = 0,
     sub_cursor: v2.header_sync.Cursor = .{
         .height = 0,
         .hash = c.zero,
@@ -76,6 +80,7 @@ pub const PeerSlot = struct {
     in_flight_blocks: u32 = 0,
     ewma_ms: u32 = 150,
     last_progress_ms: u64 = 0,
+    last_block_progress_ms: u64 = 0,
     strikes: u8 = 0,
     caught_up: bool = false,
 
@@ -310,6 +315,7 @@ pub const V2Engine = struct {
         p.headers_ready = true;
         p.header_tip_height = st.selected_tip_height;
         p.header_tip_hash = st.selected_tip_hash;
+        p.header_work = std.mem.readInt(u256, &st.suffix_cumulative_work, .little);
         p.header_max_per_response = st.max_headers_per_response;
         p.header_max_message_bytes = st.max_message_bytes;
         p.last_progress_ms = now_ms;
@@ -354,12 +360,29 @@ pub const V2Engine = struct {
     ) bool {
         assert(slot < max_peers);
         const p = &self.peers[slot];
-        if (!p.active or !p.sub_active or ev.subscription_id != p.sub_id) return false;
+        if (!p.active or ev.subscription_id != p.sub_id) return false;
+        if (p.sub_closing) {
+            p.sub_credit_headers -|= ev.count;
+            p.sub_credit_bytes -|= ev.payload_len;
+            p.sub_cursor = .{
+                .height = ev.last_height,
+                .hash = ev.last_hash,
+                .headers = p.sub_cursor.headers + ev.count,
+                .bytes = p.sub_cursor.bytes + ev.payload_len,
+            };
+            return true;
+        }
+        if (!p.sub_active) return false;
+        const ends_at_target = std.mem.eql(u8, &ev.last_hash, &p.sub_target_hash);
+        if (ev.reaches_initial_target != ends_at_target) return false;
+        if (ends_at_target and ev.last_height != p.sub_target_height) return false;
+        if (!ends_at_target and ev.last_height >= p.sub_target_height) return false;
         const anc_h = ev.page.common_ancestor_height;
         if (anc_h < self.committed_height or anc_h > self.discovered_height) return false;
         const expected_anc = self.hash_at(anc_h);
         if (!std.mem.eql(u8, &expected_anc, &ev.page.common_ancestor_hash)) return false;
-        if (!self.ingest_header_page(anc_h, expected_anc, &ev.page)) return false;
+        if (!self.validate_header_page(anc_h, expected_anc, &ev.page)) return false;
+        self.commit_header_page(anc_h, &ev.page);
 
         p.sub_credit_headers -|= ev.count;
         p.sub_credit_bytes -|= ev.payload_len;
@@ -371,14 +394,14 @@ pub const V2Engine = struct {
         };
         p.sub_last_progress_ms = now_ms;
         p.last_progress_ms = now_ms;
-        if (ev.reaches_initial_target) p.caught_up = true;
+        if (ends_at_target) p.caught_up = true;
         self.fill_window();
         assert(self.discovered_height >= self.committed_height);
         return true;
     }
 
-    fn ingest_header_page(
-        self: *V2Engine,
+    fn validate_header_page(
+        self: *const V2Engine,
         anc_h: u32,
         anc_hash: c.Hash,
         page: *const v2.header_sync.HeadersPage,
@@ -388,23 +411,37 @@ pub const V2Engine = struct {
         var i: u32 = 0;
         while (i < page.count) : (i += 1) {
             const h = std.math.add(u32, anc_h, i + 1) catch return false;
-            if (h > self.target_height) break;
-            if (h > self.committed_height + t.hash_queue_cap - 1) break;
             const raw = page.header_at(i);
             var reader = c.Reader.init(raw) catch return false;
             const hdr = block.Header.read(&reader, self.network) catch return false;
+            _ = headers.check_pow(self.network, &hdr) catch return false;
             if (!std.mem.eql(u8, &hdr.parent, &prev)) return false;
             if (h <= self.discovered_height) {
                 if (!std.mem.eql(u8, &self.hash_at(h), &hdr.hash)) return false;
-            } else {
-                assert(h == self.discovered_height + 1);
-                self.hashes[h & t.hash_queue_mask] = hdr.hash;
-                self.discovered_height = h;
             }
             prev = hdr.hash;
         }
-        assert(self.discovered_height >= self.committed_height);
+        assert(i == page.count);
         return true;
+    }
+
+    fn commit_header_page(
+        self: *V2Engine,
+        anc_h: u32,
+        page: *const v2.header_sync.HeadersPage,
+    ) void {
+        assert(page.count >= 1);
+        var i: u32 = 0;
+        while (i < page.count) : (i += 1) {
+            const h = anc_h + i + 1;
+            if (h > self.target_height) break;
+            if (h > self.committed_height + t.hash_queue_cap - 1) break;
+            if (h <= self.discovered_height) continue;
+            assert(h == self.discovered_height + 1);
+            self.hashes[h & t.hash_queue_mask] = c.sha256d(page.header_at(i));
+            self.discovered_height = h;
+        }
+        assert(self.discovered_height >= self.committed_height);
     }
 
     pub fn on_headers_outcome(self: *V2Engine, slot: u8, now_ms: u64) void {
@@ -412,12 +449,13 @@ pub const V2Engine = struct {
         const p = &self.peers[slot];
         if (!p.active) return;
         p.sub_active = false;
+        p.sub_closing = false;
         p.last_progress_ms = now_ms;
         if (self.header_peer == slot) {
             self.last_header_peer = slot;
             self.header_peer = t.no_peer;
         }
-        assert(!p.sub_active);
+        assert(!p.sub_active and !p.sub_closing);
     }
 
     pub fn poll_header_action(
@@ -425,12 +463,18 @@ pub const V2Engine = struct {
         slot: u8,
         now_ms: u64,
         has_pending_tx: bool,
+        has_exchange_sub: bool,
     ) HeaderAction {
         assert(slot < max_peers);
         if (has_pending_tx) return .none;
         const p = &self.peers[slot];
         if (!p.active or !p.headers_ready) return .none;
         if (p.sub_active) return self.poll_active_sub(slot, now_ms);
+        if (p.sub_closing) {
+            if (!has_exchange_sub) p.sub_closing = false;
+            return .none;
+        }
+        if (has_exchange_sub) return .none;
         if (self.header_peer != t.no_peer and self.header_peer != slot) return .none;
         if (!self.needs_more_headers()) return .none;
         if (self.select_header_peer() != slot) return .none;
@@ -441,12 +485,13 @@ pub const V2Engine = struct {
         assert(slot < max_peers);
         const p = &self.peers[slot];
         assert(p.sub_active);
-        const done = p.caught_up or self.discovered_height >= self.target_height or
+        const done = p.sub_closing or p.caught_up or self.discovered_height >= self.target_height or
             self.header_peer != slot;
         if (done) {
             const seq = p.sub_seq;
             p.sub_seq += 1;
             p.sub_active = false;
+            p.sub_closing = true;
             if (self.header_peer == slot) {
                 self.last_header_peer = slot;
                 self.header_peer = t.no_peer;
@@ -493,7 +538,7 @@ pub const V2Engine = struct {
     fn build_open_sub(self: *V2Engine, slot: u8, now_ms: u64) HeaderAction {
         assert(slot < max_peers);
         const p = &self.peers[slot];
-        assert(p.headers_ready and !p.sub_active);
+        assert(p.headers_ready and !p.sub_active and !p.sub_closing);
         const sub_id = self.next_sub_id;
         self.next_sub_id = if (sub_id == std.math.maxInt(u64)) 1 else sub_id + 1;
         var locs: [exchange.source_mod.max_v9_locators]c.Hash = undefined;
@@ -510,11 +555,13 @@ pub const V2Engine = struct {
         const credit_b = @min(header_window_bytes, v2.header_sync.max_push_credit_bytes);
         self.header_peer = slot;
         p.sub_active = true;
+        p.sub_closing = false;
         p.sub_id = sub_id;
         p.sub_seq = 1;
         p.sub_credit_headers = credit_h;
         p.sub_credit_bytes = credit_b;
         p.sub_target_hash = p.header_tip_hash;
+        p.sub_target_height = p.header_tip_height;
         p.sub_cursor = ack;
         p.sub_last_progress_ms = now_ms;
         self.stats.locators_sent +|= 1;
@@ -570,18 +617,22 @@ pub const V2Engine = struct {
 
     fn select_header_peer(self: *const V2Engine) u8 {
         var best: u8 = t.no_peer;
-        var best_score: u64 = 0;
+        var best_work: u256 = 0;
+        var best_tie: u64 = 0;
         for (0..max_peers) |i| {
             const slot: u8 = @intCast(i);
             const p = &self.peers[slot];
-            if (!p.active or !p.headers_ready or p.caught_up) continue;
+            if (!p.active or !p.headers_ready or p.caught_up or p.sub_closing) continue;
             if (p.header_tip_height <= self.discovered_height) continue;
-            var score: u64 = @as(u64, p.header_tip_height) * 16;
-            if (slot != self.last_header_peer) score += 8;
-            score -|= @min(@as(u64, p.ewma_ms) / 64, 7);
-            if (best == t.no_peer or score > best_score) {
+            var tie: u64 = @as(u64, p.header_tip_height) * 16;
+            if (slot != self.last_header_peer) tie += 8;
+            tie -|= @min(@as(u64, p.ewma_ms) / 64, 7);
+            const better = best == t.no_peer or p.header_work > best_work or
+                (p.header_work == best_work and tie > best_tie);
+            if (better) {
                 best = slot;
-                best_score = score;
+                best_work = p.header_work;
+                best_tie = tie;
             }
         }
         assert(best == t.no_peer or best < max_peers);
@@ -609,13 +660,16 @@ pub const V2Engine = struct {
 
     pub fn next_range_assignment(self: *V2Engine, now_ms: u64) ?RangeAssignment {
         assert(self.window_filled_height >= self.committed_height);
-        if (self.buffered_bytes >= t.max_buffered_bytes) return null;
         if (self.pick_hedge_range(now_ms)) |hedge| return hedge;
-        return self.pick_pending_range(now_ms);
+        const head_only = self.buffered_bytes >= t.max_buffered_bytes;
+        return self.pick_pending_range(now_ms, head_only);
     }
 
-    fn pick_pending_range(self: *V2Engine, now_ms: u64) ?RangeAssignment {
-        const limit = self.window_filled_height;
+    fn pick_pending_range(self: *V2Engine, now_ms: u64, head_only: bool) ?RangeAssignment {
+        const limit = if (head_only)
+            @min(self.window_filled_height, self.committed_height + t.head_zone)
+        else
+            self.window_filled_height;
         var h = self.committed_height + 1;
         while (h <= limit) : (h += 1) {
             const ws = &self.window[h & t.window_mask];
@@ -682,6 +736,7 @@ pub const V2Engine = struct {
         assert(slot < max_peers and count > 0);
         const p = &self.peers[slot];
         assert(p.ranges_len < max_peer_ranges);
+        if (p.ranges_len == 0) p.last_block_progress_ms = now_ms;
         p.ranges[p.ranges_len] = .{
             .start_height = start,
             .count = count,
@@ -746,6 +801,7 @@ pub const V2Engine = struct {
         const h = cand.height;
         self.bump_range_received(p, h);
         p.last_progress_ms = now_ms;
+        p.last_block_progress_ms = now_ms;
         if (h <= self.committed_height or h > self.discovered_height) return true;
         const expected = self.hashes[h & t.hash_queue_mask];
         if (!std.mem.eql(u8, &expected, &cand.header_hash)) return false;
@@ -800,6 +856,7 @@ pub const V2Engine = struct {
         const elapsed: u32 = @intCast(@min(now_ms -| r.sent_ms, 10_000));
         p.ewma_ms = @max(10, (p.ewma_ms * 3 + elapsed) / 4);
         p.last_progress_ms = now_ms;
+        p.last_block_progress_ms = now_ms;
         remove_active_range(p, idx);
         self.release_range_slots(slot, r.start_height, r.count);
         assert(p.ranges_len < max_peer_ranges);
@@ -821,6 +878,17 @@ pub const V2Engine = struct {
         self.release_range_slots(slot, r.start_height, r.count);
         p.last_progress_ms = now_ms;
         p.strikes +|= 1;
+        if (r.start_height == self.committed_height + 1 and
+            r.start_height <= self.window_filled_height)
+        {
+            const ws = &self.window[r.start_height & t.window_mask];
+            if (ws.height == r.start_height) {
+                ws.notfound_count +|= 1;
+                if (ws.notfound_count >= t.max_notfound_rollbacks) {
+                    self.rollback_discovered(self.committed_height);
+                }
+            }
+        }
         assert(p.ranges_len < max_peer_ranges);
         return p.strikes < max_strikes;
     }
@@ -829,8 +897,10 @@ pub const V2Engine = struct {
         assert(self.committed_height <= self.discovered_height);
         if (self.header_peer != t.no_peer) {
             const hp = &self.peers[self.header_peer];
-            const stalled_hdr = hp.sub_active and
-                now_ms >= hp.sub_last_progress_ms + header_timeout_ms;
+            const min_bytes = v2.header_sync.smallest_page(self.header_bytes(), .none);
+            const has_credit = hp.sub_credit_headers > 0 and hp.sub_credit_bytes >= min_bytes;
+            const stalled_hdr = hp.sub_active and !hp.sub_closing and !hp.caught_up and
+                has_credit and now_ms >= hp.sub_last_progress_ms + header_timeout_ms;
             if (!hp.active or stalled_hdr) {
                 const stalled = self.header_peer;
                 self.last_header_peer = stalled;
@@ -843,7 +913,7 @@ pub const V2Engine = struct {
             const slot: u8 = @intCast(i);
             const p = &self.peers[slot];
             if (!p.active or p.ranges_len == 0) continue;
-            if (now_ms >= p.last_progress_ms + peer_stall_ms) return slot;
+            if (now_ms >= p.last_block_progress_ms + peer_stall_ms) return slot;
         }
         assert(self.ready_peer_count <= max_peers);
         return null;
@@ -965,7 +1035,7 @@ pub const V2Engine = struct {
         self.discovered_height = new_height;
         self.header_peer = t.no_peer;
         for (&self.peers) |*p| {
-            p.sub_active = false;
+            if (p.sub_active) p.sub_closing = true;
             p.caught_up = false;
         }
     }
@@ -976,14 +1046,15 @@ pub const V2Engine = struct {
         if (self.ready_peer_count == 0) return false;
         if (self.discovered_height > self.committed_height) return false;
         if (self.header_peer != t.no_peer) return false;
-        if (self.committed_height +| 10 < self.best_remote_height) return false;
+        if (self.committed_height < self.best_remote_height) return false;
+        var headers_ready_peers: u8 = 0;
         for (&self.peers) |*p| {
-            if (p.active and p.headers_ready and !p.caught_up and
-                p.header_tip_height > self.committed_height)
-            {
-                return false;
-            }
+            if (!p.active) continue;
+            if (!p.headers_ready) return false;
+            headers_ready_peers += 1;
+            if (!p.caught_up and p.header_tip_height > self.committed_height) return false;
         }
+        if (headers_ready_peers == 0) return false;
         assert(self.window_filled_height == self.committed_height);
         return true;
     }
