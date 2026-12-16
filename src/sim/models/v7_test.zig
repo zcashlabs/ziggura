@@ -6,14 +6,19 @@ const testing = std.testing;
 
 const c = @import("../../common/root.zig").codec;
 const tx = @import("../../chain/root.zig").transaction;
+const rules = @import("../../chain/root.zig").rules;
 const block = @import("../../consensus/root.zig").block;
+const sigops = @import("../../consensus/root.zig").sigops;
 const reference = @import("../../audit/root.zig").reference;
 const idx = @import("../../state/root.zig").index;
+const pools = @import("../../state/root.zig").pools;
 const policy = @import("../../mempool/root.zig").policy;
 const txpool = @import("../../mempool/root.zig").pool;
 const headers = @import("../../consensus/root.zig").headers;
 const main_ledger = @import("../../state/root.zig").ledger;
+const modern_regtest = @import("../../state/root.zig").modern_regtest;
 const bonsai = @import("../../crypto/root.zig").bonsai;
+const pallas = @import("../../crypto/root.zig").pallas;
 const v7 = @import("../../chain/root.zig").v7;
 const bridge = @import("../../state/root.zig").v7_bridge;
 const v7_ledger = @import("../../state/root.zig").v7_ledger;
@@ -22,6 +27,7 @@ const fix = @import("../fixtures/v7.zig");
 const model = @import("v7.zig");
 
 const vec5_bytes = @embedFile("../../testdata/v7/v7-vec-5.bin");
+const modern_shielded_1 = @embedFile("../../testdata/regtest/modern-shielded-1.bin");
 
 /// Tracks heap allocation calls to verify `v7_model.run` allocates once at startup only.
 const CountingAllocator = struct {
@@ -477,4 +483,359 @@ test "v7_model real fixtures/nu7.zref: shielded Variant 0 sighash & truncation n
         if (checked_sap and checked_orc) break;
     }
     try testing.expect(checked_sap and checked_orc);
+}
+
+fn hex_hash(comptime hex: *const [64]u8) c.Hash {
+    var out: c.Hash = undefined;
+    _ = std.fmt.hexToBytes(&out, hex) catch unreachable;
+    assert(out.len == 32);
+    assert(hex.len == 64);
+    return out;
+}
+
+test "v7_model NU9 known answers: ironwood_delivery_digest frozen vectors & ZIP 317 Rev 4" {
+    try testing.expectEqual(
+        hex_hash("b8d271ecacce6799b1253cee23fe8701771853a92df0c954bd0a9d028dac609e"),
+        model.independent_delivery_entry_digest(&.{0xab}),
+    );
+    try testing.expectEqual(
+        v7.delivery_entry_digest(&.{0xab}),
+        model.independent_delivery_entry_digest(&.{0xab}),
+    );
+    try testing.expectEqual(
+        hex_hash("3f34e9506914b36b396c41323e00c2517383266491ee12c0277a88c615e2416d"),
+        model.independent_delivery_digest(1, &.{0xab}),
+    );
+    try testing.expectEqual(
+        hex_hash("bf56ab306f1f3984a3668d490a7a6471d85b29d080f2bf7fd5049dbd58bbe1d6"),
+        model.independent_delivery_digest(3, &.{ 0, 1, 2, 3, 4, 5 }),
+    );
+    const large = [_]u8{1} ** 1088 ++ [_]u8{2} ** 1088;
+    try testing.expectEqual(
+        hex_hash("5b7ce30209d3db918e8caa262edfcf80ead3c5bc5790017663f34d6aded9c9b1"),
+        model.independent_delivery_digest(1088, &large),
+    );
+    try testing.expectEqual(
+        v7.ironwood_delivery_digest(.{ .len = 1088, .bytes = &large }),
+        model.independent_delivery_digest(1088, &large),
+    );
+
+    // ZIP 317 Rev 4 exact boundary checks across {0, 1, 271, 272, 273, 1120, 1188, 2048}.
+    const lens = [_]u32{ 0, 1, 271, 272, 273, 1120, 1188, 2048 };
+    const exp_actions = [_]u32{ 2, 4, 4, 4, 6, 12, 12, 18 };
+    for (lens, exp_actions) |dlen, expected| {
+        const o = model.independent_policy_rev4(18_000, 0, 0, 0, 0, 2, dlen, 2_000);
+        const got = try policy.assess_counts(
+            .{ .tx_size = 18_000, .ironwood_actions = 2, .delivery_len = dlen },
+            2_000,
+            false,
+            policy.Policy.for_revision(.rev4),
+        );
+        try testing.expectEqual(expected, o.ironwood_actions);
+        try testing.expectEqual(expected, got.actions.ironwood);
+        try testing.expectEqual(expected, got.actions.logical);
+        try testing.expectEqual(o.conventional_fee, got.conventional_fee);
+        try testing.expectEqual(o.unpaid_actions, got.unpaid_actions);
+        try testing.expectEqual(o.mempool_admissible, got.mempool_admissible);
+    }
+
+    // ZIP 218 counts raw actions (50 <= 330), while Rev 4 charges 50 * 9 = 450 logical actions!
+    const high_o = model.independent_policy_rev4(200_000, 0, 0, 0, 0, 50, 2048, 450_000);
+    const high_got = try policy.assess_counts(
+        .{ .tx_size = 200_000, .ironwood_actions = 50, .delivery_len = 2048 },
+        450_000,
+        false,
+        policy.Policy.for_revision(.rev4),
+    );
+    try testing.expectEqual(@as(u32, 450), high_o.ironwood_actions);
+    try testing.expectEqual(@as(u32, 450), high_got.actions.ironwood);
+    try testing.expectEqual(@as(u64, 450_000), high_got.conventional_fee);
+}
+
+test "v7_model NU9 Variant 2 admission at height >= 256, negative matrix, and Halo 2 proof" {
+    const env = try testing.allocator.create(SweepEnv);
+    defer testing.allocator.destroy(env);
+    try env.open();
+    env.state.chain.height = modern_regtest.default_nu9_height - 1; // next_height = 256 (NU9)
+    env.state.balances[4] = 500_000_000;
+    const anchor = pallas.Fp.from_u64(77).to_bytes();
+    try fix.seed_ironwood_anchor(&env.confirmed, env.state.chain.tip, anchor, 1);
+
+    const tx_buf = try testing.allocator.alloc(u8, 32 * 1024);
+    defer testing.allocator.free(tx_buf);
+    const eff_buf = try testing.allocator.alloc(u8, 16 * 1024);
+    defer testing.allocator.free(eff_buf);
+    const auth_buf = try testing.allocator.alloc(u8, 16 * 1024);
+    defer testing.allocator.free(auth_buf);
+
+    const del_2x = [_]u8{0xaa} ** 1120 ++ [_]u8{0xbb} ** 1120;
+    const valid = try fix.build_v7_ironwood_delivery(tx_buf, eff_buf, auth_buf, .{
+        .branch = v7.nu9_branch_id,
+        .expiry = 300,
+        .count = 2,
+        .balance = 12_000,
+        .nf_seed = 44_000,
+        .anchor = anchor,
+        .delivery_len = 1120,
+        .delivery_bytes = &del_2x,
+        .irw_variant = v7.BundleId.delivery.variant,
+        .sign_sigs = true,
+    });
+    const dec = try bridge.V7Tx.decode(valid);
+    const prep = try bridge.PreparedV7Sighash.init_coins(&dec, &.{}, &.{});
+    try v7_ledger.auth.verify_action_sigs(&dec, &prep, .ironwood);
+
+    // Pre-NU9 height 255 rejects Variant 2 with zero mutation of confirmed index or pool.
+    const idx_snap = fix.IndexSnapshot.capture(&env.confirmed);
+    const pool_snap = fix.PoolSnapshot.capture(&env.pool);
+    env.state.chain.height = modern_regtest.default_nu9_height - 2; // next_height = 255 (NU8)
+    try testing.expectError(
+        error.Branch,
+        env.adm_ws.submit(
+            &env.pool,
+            &env.confirmed,
+            &env.state,
+            &env.ledger_ws,
+            valid,
+            1_750_000_000,
+        ),
+    );
+    idx_snap.assert_unchanged(&env.confirmed);
+    pool_snap.assert_unchanged(&env.pool);
+    env.state.chain.height = modern_regtest.default_nu9_height - 1; // next_height = 256 (NU9)
+
+    // Admit Variant 2 delivery tx at height 256 via overlay + policy + insert_v7.
+    try env.confirmed.begin(env.confirmed.stamp);
+    var notes_copy = env.state.notes;
+    var delta = pools.Delta{};
+    var sig_b = sigops.Budget{};
+    var sh_b = rules.Budget{};
+    const stats = try v7_ledger.apply(&env.confirmed, &notes_copy, &delta, &sig_b, .{
+        .network = .regtest,
+        .active = .nu9,
+        .height = 256,
+        .block_time = 1_750_000_000,
+        .first = false,
+        .shielded_budget = &sh_b,
+        .pq_storage = .index_namespace_9,
+        .skip_auth = true,
+    }, &dec, &env.ledger_ws);
+    env.confirmed.discard();
+    try testing.expectEqual(@as(u32, 2), sh_b.ironwood);
+    const rep = try adm.assess_policy(&dec, stats.fees, .nu9, null);
+    try testing.expectEqual(policy.Revision.rev4, rep.revision);
+    try testing.expectEqual(@as(u32, 12), rep.actions.ironwood);
+    try testing.expect(rep.mempool_admissible);
+    const ids = try env.pool.insert_v7(&dec, .{
+        .added_height = 255,
+        .added_time = 1_750_000_000,
+        .fee = stats.fees,
+    }, 256);
+    try testing.expect(env.pool.contains_wtxid(ids));
+    try testing.expectEqual(@as(u32, 1), env.pool.count);
+
+    // Every invalid Variant 2 negative case rejects with zero mutation of populated index & pool.
+    const pop_idx = fix.IndexSnapshot.capture(&env.confirmed);
+    const pop_pool = fix.PoolSnapshot.capture(&env.pool);
+
+    const cb_del = try fix.build_v7_ironwood_delivery(tx_buf, eff_buf, auth_buf, .{
+        .branch = v7.nu9_branch_id,
+        .count = 1,
+        .flags = 0x02,
+        .balance = -100_000,
+        .nf_seed = 45_000,
+        .anchor = anchor,
+        .delivery_len = 272,
+        .delivery_bytes = &([_]u8{0x11} ** 272),
+        .irw_variant = v7.BundleId.delivery.variant,
+        .sign_sigs = false,
+        .is_coinbase = true,
+        .cb_height = 256,
+        .cb_subsidy = 100_000,
+    });
+    try testing.expectError(
+        error.CoinbaseRule,
+        env.adm_ws.submit(
+            &env.pool,
+            &env.confirmed,
+            &env.state,
+            &env.ledger_ws,
+            cb_del,
+            1_750_000_000,
+        ),
+    );
+    const len_zero = try fix.build_v7_ironwood_delivery(tx_buf, eff_buf, auth_buf, .{
+        .branch = v7.nu9_branch_id,
+        .count = 1,
+        .balance = 10_000,
+        .nf_seed = 46_000,
+        .anchor = anchor,
+        .delivery_len = 0,
+        .delivery_bytes = &.{},
+        .irw_variant = v7.BundleId.delivery.variant,
+        .sign_sigs = false,
+    });
+    try testing.expectError(
+        error.DeliveryLength,
+        env.adm_ws.submit(
+            &env.pool,
+            &env.confirmed,
+            &env.state,
+            &env.ledger_ws,
+            len_zero,
+            1_750_000_000,
+        ),
+    );
+    const len_over = try fix.build_v7_ironwood_delivery(tx_buf, eff_buf, auth_buf, .{
+        .branch = v7.nu9_branch_id,
+        .count = 1,
+        .balance = 20_000,
+        .nf_seed = 47_000,
+        .anchor = anchor,
+        .delivery_len = 2049,
+        .delivery_bytes = &([_]u8{0x22} ** 2049),
+        .irw_variant = v7.BundleId.delivery.variant,
+        .sign_sigs = false,
+    });
+    try testing.expectError(
+        error.DeliveryLength,
+        env.adm_ws.submit(
+            &env.pool,
+            &env.confirmed,
+            &env.state,
+            &env.ledger_ws,
+            len_over,
+            1_750_000_000,
+        ),
+    );
+    const count_short = try fix.build_v7_ironwood_delivery(tx_buf, eff_buf, auth_buf, .{
+        .branch = v7.nu9_branch_id,
+        .count = 2,
+        .balance = 20_000,
+        .nf_seed = 48_000,
+        .anchor = anchor,
+        .delivery_len = 272,
+        .delivery_bytes = &([_]u8{0x33} ** 272),
+        .irw_variant = v7.BundleId.delivery.variant,
+        .sign_sigs = false,
+    });
+    try testing.expectError(
+        error.Truncated,
+        env.adm_ws.submit(
+            &env.pool,
+            &env.confirmed,
+            &env.state,
+            &env.ledger_ws,
+            count_short,
+            1_750_000_000,
+        ),
+    );
+    const count_long = try fix.build_v7_ironwood_delivery(tx_buf, eff_buf, auth_buf, .{
+        .branch = v7.nu9_branch_id,
+        .count = 2,
+        .balance = 20_000,
+        .nf_seed = 49_000,
+        .anchor = anchor,
+        .delivery_len = 272,
+        .delivery_bytes = &([_]u8{0x44} ** (3 * 272)),
+        .irw_variant = v7.BundleId.delivery.variant,
+        .sign_sigs = false,
+    });
+    try testing.expectError(
+        error.PayloadLength,
+        env.adm_ws.submit(
+            &env.pool,
+            &env.confirmed,
+            &env.state,
+            &env.ledger_ws,
+            count_long,
+            1_750_000_000,
+        ),
+    );
+    pop_idx.assert_unchanged(&env.confirmed);
+    pop_pool.assert_unchanged(&env.pool);
+
+    // Real Halo 2 proof from `modern-shielded-1.bin` verifies cleanly inside Variant 2 delivery!
+    const parsed_blk = try block.Parsed.parse(modern_shielded_1, .regtest);
+    var br = try c.Reader.init(parsed_blk.transactions);
+    const cb_tx = try tx.Tx.read(&br);
+    try testing.expect(cb_tx.ironwood.count > 0);
+    const real_del = try testing.allocator.alloc(u8, cb_tx.ironwood.count * 272);
+    defer testing.allocator.free(real_del);
+    @memset(real_del, 0x5c);
+    const real_v2 = try fix.wrap_ironwood_delivery_to_v7(
+        tx_buf,
+        eff_buf,
+        auth_buf,
+        &cb_tx.ironwood,
+        v7.nu9_branch_id,
+        272,
+        real_del,
+    );
+    const real_dec = try bridge.V7Tx.decode(real_v2);
+    try testing.expectEqual(@as(u32, 272), real_dec.view.ironwood.delivery.?.len);
+    try v7_ledger.auth.verify_action_proof(&env.ledger_ws.shielded, &real_dec, .ironwood);
+}
+
+test "v7_model NU9 Variant 2 delivery every-byte truncation sweep leaves index/pool untouched" {
+    const env = try testing.allocator.create(SweepEnv);
+    defer testing.allocator.destroy(env);
+    try env.open();
+    env.state.chain.height = modern_regtest.default_nu9_height - 1;
+    env.state.balances[4] = 500_000_000;
+    const anchor = pallas.Fp.from_u64(99).to_bytes();
+    try fix.seed_ironwood_anchor(&env.confirmed, env.state.chain.tip, anchor, 1);
+
+    const tx_buf = try testing.allocator.alloc(u8, 16 * 1024);
+    defer testing.allocator.free(tx_buf);
+    const eff_buf = try testing.allocator.alloc(u8, 8 * 1024);
+    defer testing.allocator.free(eff_buf);
+    const auth_buf = try testing.allocator.alloc(u8, 8 * 1024);
+    defer testing.allocator.free(auth_buf);
+
+    const del_bytes = [_]u8{0x7e} ** 273;
+    const raw = try fix.build_v7_ironwood_delivery(tx_buf, eff_buf, auth_buf, .{
+        .branch = v7.nu9_branch_id,
+        .expiry = 300,
+        .count = 1,
+        .balance = 5_000,
+        .nf_seed = 55_000,
+        .anchor = anchor,
+        .delivery_len = 273,
+        .delivery_bytes = &del_bytes,
+        .irw_variant = v7.BundleId.delivery.variant,
+        .sign_sigs = true,
+    });
+    const idx_snap = fix.IndexSnapshot.capture(&env.confirmed);
+    const pool_snap = fix.PoolSnapshot.capture(&env.pool);
+
+    for (0..raw.len) |cut| {
+        try testing.expect(if (bridge.V7Tx.decode(raw[0..cut])) |_| false else |_| true);
+        const res = env.adm_ws.submit(
+            &env.pool,
+            &env.confirmed,
+            &env.state,
+            &env.ledger_ws,
+            raw[0..cut],
+            1_750_000_000,
+        );
+        try testing.expect(if (res) |_| false else |_| true);
+        idx_snap.assert_unchanged(&env.confirmed);
+        pool_snap.assert_unchanged(&env.pool);
+    }
+    tx_buf[raw.len] = 0x00;
+    try testing.expectError(error.TrailingData, bridge.V7Tx.decode(tx_buf[0 .. raw.len + 1]));
+    try testing.expectError(
+        error.TrailingData,
+        env.adm_ws.submit(
+            &env.pool,
+            &env.confirmed,
+            &env.state,
+            &env.ledger_ws,
+            tx_buf[0 .. raw.len + 1],
+            1_750_000_000,
+        ),
+    );
+    idx_snap.assert_unchanged(&env.confirmed);
+    pool_snap.assert_unchanged(&env.pool);
 }
