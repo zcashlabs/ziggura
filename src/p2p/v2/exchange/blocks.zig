@@ -21,7 +21,7 @@ const src = @import("source.zig");
 
 /// Compile-time bounds for strictly bounded zero-heap block serving and requesting.
 pub const max_serve_ranges: usize = 8;
-pub const max_req_ranges: usize = 8;
+pub const max_req_ranges: usize = 32;
 pub const default_max_blocks_per_response: u32 = 16;
 pub const default_max_inflight_requests: u32 = 8;
 pub const default_max_response_bytes: u32 = 8 * 1024 * 1024;
@@ -79,6 +79,22 @@ const ReqRange = struct {
     sent_on_wire: bool = false,
 };
 
+/// External verified-header hash ring used to disambiguate concurrent Stream 6 ranges
+/// when `HeaderSyncState` runs with `external_tracking = true`.
+pub const ExpectedHashes = struct {
+    hashes: []const [32]u8,
+    mask: u32,
+    min_height: u32,
+    max_height: u32,
+
+    pub fn lookup(self: ExpectedHashes, height: u32) ?[32]u8 {
+        assert(self.hashes.len > 0);
+        assert(@as(usize, self.mask) + 1 == self.hashes.len);
+        if (height < self.min_height or height > self.max_height) return null;
+        return self.hashes[height & self.mask];
+    }
+};
+
 /// Bounded Stream 6, Version 3 regulated block-sync state machine.
 pub const BlockSyncState = struct {
     network: rules.Network,
@@ -88,6 +104,7 @@ pub const BlockSyncState = struct {
     max_response_bytes: u32 = default_max_response_bytes,
     status_dirty: bool = true,
     peer_status: ?v2.block_sync.Status = null,
+    expected_hashes: ?ExpectedHashes = null,
     serve_ranges: [max_serve_ranges]ServeRange = undefined,
     serve_len: usize = 0,
     req_ranges: [max_req_ranges]ReqRange = undefined,
@@ -361,15 +378,13 @@ pub const BlockSyncState = struct {
         for (self.req_ranges[0..self.req_len], 0..) |req, idx| {
             if (!req.sent_on_wire or req.received_count >= req.requested_count) continue;
             const expected_height = req.start_height + req.received_count;
-            if (header_state) |hs| {
-                if (hs.tracked_header(expected_height)) |tracked| {
-                    if (std.mem.eql(u8, &tracked.hash, &parsed_hdr.hash)) {
-                        assert(idx < self.req_len);
-                        return idx;
-                    }
-                    saw_tracked_mismatch = true;
-                    continue;
+            if (self.lookup_expected_hash(expected_height, header_state)) |expected| {
+                if (std.mem.eql(u8, &expected, &parsed_hdr.hash)) {
+                    assert(idx < self.req_len);
+                    return idx;
                 }
+                saw_tracked_mismatch = true;
+                continue;
             }
             if (any_open == null) any_open = idx;
         }
@@ -379,6 +394,22 @@ pub const BlockSyncState = struct {
         }
         if (saw_tracked_mismatch) return error.UnexpectedBlockHash;
         return error.UnsolicitedBlock;
+    }
+
+    fn lookup_expected_hash(
+        self: *const BlockSyncState,
+        height: u32,
+        header_state: ?*const hdr_sync.HeaderSyncState,
+    ) ?[32]u8 {
+        assert(self.req_len <= max_req_ranges);
+        assert(self.serve_len <= max_serve_ranges);
+        if (self.expected_hashes) |ring| {
+            if (ring.lookup(height)) |h| return h;
+        }
+        if (header_state) |hs| {
+            if (hs.tracked_header(height)) |tracked| return tracked.hash;
+        }
+        return null;
     }
 
     fn handle_blocks_done(self: *BlockSyncState, ending: v2.block_sync.BlockRange) Error!void {

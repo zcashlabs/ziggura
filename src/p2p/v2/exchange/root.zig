@@ -238,6 +238,7 @@ pub const Exchange = struct {
     block_stream: ?ActiveServiceStream = null,
     headers: ?header_sync.HeaderSyncState = null,
     blocks: ?block_sync.BlockSyncState = null,
+    external_hashes: ?block_sync.ExpectedHashes = null,
     header_reader: FrameReader,
     block_reader: FrameReader,
     pending: [max_pending_streams]PendingStream = undefined,
@@ -300,6 +301,17 @@ pub const Exchange = struct {
         const result = self.ctrl.negotiated;
         if (result != null) assert(self.ctrl.phase != .idle);
         return result;
+    }
+
+    /// Attaches an external verified-header hash ring for concurrent Stream 6 range matching.
+    pub fn set_expected_hashes(
+        self: *Exchange,
+        hashes: ?block_sync.ExpectedHashes,
+    ) void {
+        assert(self.pending_len <= max_pending_streams);
+        assert(self.reset_len <= max_reset_queue);
+        self.external_hashes = hashes;
+        if (self.blocks) |*bs| bs.expected_hashes = hashes;
     }
 
     /// Returns the verified header tracked at `height` by Stream 5, if any.
@@ -844,6 +856,7 @@ pub const Exchange = struct {
                 self.need_open_block = false;
                 self.block_stream = active;
                 self.blocks = block_sync.BlockSyncState.init(self.ctrl.config.network, out_cap);
+                self.blocks.?.expected_hashes = self.external_hashes;
                 self.block_reader.reset();
             },
             .control => unreachable,
@@ -1058,6 +1071,7 @@ pub const Exchange = struct {
                 .outbound_frame_cap = cap,
             };
             self.blocks = block_sync.BlockSyncState.init(self.ctrl.config.network, cap);
+            self.blocks.?.expected_hashes = self.external_hashes;
             return .{ .open_stream = .{
                 .role = .block_sync,
                 .stream_id = sid,

@@ -153,6 +153,18 @@ pub const Connection = struct {
     }
 };
 
+pub fn fill_random(out: []u8) void {
+    assert(out.len > 0);
+    std.crypto.random.bytes(out);
+    assert(out.len <= 1024 * 1024);
+}
+
+pub fn fill_entropy(out: *quic.Entropy) void {
+    out.fill(std.crypto.random);
+    assert(out.sender.len >= 8);
+    assert(out.recipient.len >= 8);
+}
+
 pub fn node_id(text: []const u8) ![32]u8 {
     if (text.len != 64) return error.InvalidNodeId;
     var id: [32]u8 = undefined;

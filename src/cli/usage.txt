@@ -31,7 +31,7 @@ ziggura 0.1.0-dev    local research node
   load NETWORK LOG STREAM [FIRST [GROUP]]  verify framed blocks starting at 1
   dump NETWORK LOG STREAM [FIRST]  save a new archive starting at 1
   sync NETWORK LOG PEER [HEIGHT]   follow an explicit TCP peer
-  ibd NETWORK LOG [HEIGHT] [PEER...]  fast pipelined multi-peer IBD (0 or omit = live tip)
+  ibd NETWORK LOG [--v2] [--discover] [HEIGHT] [PEER...]  fast pipelined multi-peer IBD (0 or omit = live tip)
   quic NETWORK LOG PEER ID [HEIGHT]  follow a pinned QUIC peer
   listen NETWORK LOG PORT [COUNT]  serve sequential authenticated QUIC peers
   serve NETWORK LOG PORT           serve one loopback peer (0 selects a port)
