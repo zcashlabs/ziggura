@@ -82,7 +82,9 @@ class Rpc:
 
 @contextlib.contextmanager
 def serve(binary, chain, upstream=0, network="regtest", seeds=(), port=0, discover=False,
-          *, workers=None, startup_limit=LIMIT, propagate=False, extra_args=()):
+          *, workers=None, startup_limit=LIMIT, propagate=False, extra_args=(),
+          start_new_session=False):
+    """Set start_new_session when the supervisor handles terminal interrupts for the node."""
     command = [binary]
     if workers is not None:
         command.extend(["--workers", str(workers)])
@@ -94,7 +96,8 @@ def serve(binary, chain, upstream=0, network="regtest", seeds=(), port=0, discov
     command.extend(map(str, extra_args))
     node = None
     with subprocess.Popen(command, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, text=True) as process:
+                          stderr=subprocess.PIPE, text=True,
+                          start_new_session=start_new_session) as process:
         try:
             node = Rpc(process, chain, startup_limit)
             yield node
