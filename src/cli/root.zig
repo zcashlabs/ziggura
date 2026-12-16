@@ -47,7 +47,7 @@ fn dispatch() !void {
     }
     if (std.mem.eql(u8, operation, "miner")) {
         if (fast_sync) return error.InvalidArguments;
-        return miner.run(&args);
+        return miner.run(&args, requested orelse 1);
     }
     if (std.meta.stringToEnum(chain.Operation, operation)) |op| {
         if (fast_sync and op == .verify) return error.InvalidArguments;

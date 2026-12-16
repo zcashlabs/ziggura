@@ -21,15 +21,27 @@ const reserve_flags: p.MAP = blk: {
 
 const resp_bytes: usize = 6 * 1024 * 1024;
 const submit_bytes: usize = 4 * 1024 * 1024 + 256;
+const max_miner_workers: u32 = 32;
 const default_nonces_per_template: u32 = 16;
 const max_templates_per_run: u32 = 1_000_000;
+const max_consecutive_rejections: u32 = 16;
 const gbt_request =
     "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getblocktemplate\",\"params\":[{}]}";
 
 comptime {
     assert(reserve_flags.TYPE == .PRIVATE and reserve_flags.ANONYMOUS);
     assert(submit_bytes > 2 * c.max_block);
+    assert(max_miner_workers >= 1 and max_miner_workers <= 32);
 }
+
+const WorkerSlot = struct {
+    ws: *equihash.Workspace = undefined,
+    header: [equihash.header_bytes]u8 = undefined,
+    target: u256 = 0,
+    max_nonces: u32 = 0,
+    stop: *std.atomic.Value(bool) = undefined,
+    res: equihash.MineResult = undefined,
+};
 
 const TemplateFields = struct {
     height: u32,
@@ -44,15 +56,19 @@ const TemplateFields = struct {
 };
 
 const Buffers = struct {
-    ws: *equihash.Workspace,
+    workers: u32,
+    slots: *[max_miner_workers]WorkerSlot,
     resp: []u8,
     submit: []u8,
     block: []u8,
     mapping: []align(std.heap.page_size_min) u8,
 
-    fn map() !Buffers {
+    fn map(workers: u32) !Buffers {
+        assert(workers >= 1 and workers <= max_miner_workers);
         const ws_size = std.mem.alignForward(usize, @sizeOf(equihash.Workspace), 64);
-        const total = ws_size + resp_bytes + submit_bytes + c.max_block;
+        const slots_size = std.mem.alignForward(usize, @sizeOf([max_miner_workers]WorkerSlot), 64);
+        const all_ws = ws_size * @as(usize, workers);
+        const total = all_ws + slots_size + resp_bytes + submit_bytes + c.max_block;
         const arena = try p.mmap(
             null,
             total,
@@ -61,13 +77,24 @@ const Buffers = struct {
             -1,
             0,
         );
-        const ws: *equihash.Workspace = @ptrCast(@alignCast(arena.ptr));
-        const resp = arena[ws_size..][0..resp_bytes];
-        const submit = arena[ws_size + resp_bytes ..][0..submit_bytes];
-        const block = arena[ws_size + resp_bytes + submit_bytes ..][0..c.max_block];
+        const slots: *[max_miner_workers]WorkerSlot = @ptrCast(@alignCast(arena[all_ws..].ptr));
+        for (0..workers) |i| {
+            slots[i].ws = @ptrCast(@alignCast(arena[i * ws_size ..].ptr));
+        }
+        const off = all_ws + slots_size;
+        const resp = arena[off..][0..resp_bytes];
+        const submit = arena[off + resp_bytes ..][0..submit_bytes];
+        const block = arena[off + resp_bytes + submit_bytes ..][0..c.max_block];
         assert(arena.len == total);
         assert(block.len == c.max_block);
-        return .{ .ws = ws, .resp = resp, .submit = submit, .block = block, .mapping = arena };
+        return .{
+            .workers = workers,
+            .slots = slots,
+            .resp = resp,
+            .submit = submit,
+            .block = block,
+            .mapping = arena,
+        };
     }
 
     fn unmap(self: *const Buffers) void {
@@ -222,8 +249,73 @@ fn submit_solved(port: u16, auth: []const u8, raw_block: []const u8, buf: *Buffe
     return rpc_client.post(port, auth, buf.submit[0..pos], buf.resp);
 }
 
+fn worker_main(slot: *WorkerSlot) void {
+    assert(slot.max_nonces > 0);
+    slot.res = equihash.mine_header(
+        slot.ws,
+        &slot.header,
+        slot.target,
+        slot.max_nonces,
+        slot.stop,
+    );
+    if (slot.res.found) slot.stop.store(true, .release);
+    assert(slot.res.nonces_checked <= slot.max_nonces);
+}
+
+fn mine_parallel(
+    buf: *Buffers,
+    target: u256,
+    per_tpl: u32,
+) !struct { found: bool, hash: c.Hash, nonces: u64, sols: u64 } {
+    assert(buf.workers >= 1 and buf.workers <= max_miner_workers);
+    if (buf.workers == 1) {
+        const res = equihash.mine_header(
+            buf.slots[0].ws,
+            buf.block[0..equihash.header_bytes],
+            target,
+            per_tpl,
+            null,
+        );
+        return .{
+            .found = res.found,
+            .hash = res.hash,
+            .nonces = res.nonces_checked,
+            .sols = res.solutions_checked,
+        };
+    }
+    var stop = std.atomic.Value(bool).init(false);
+    var threads: [max_miner_workers]std.Thread = undefined;
+    const base_hdr = buf.block[0..equihash.header_bytes];
+    for (0..buf.workers) |i| {
+        const s = &buf.slots[i];
+        @memcpy(&s.header, base_hdr);
+        session.entropy.bytes(s.header[108..140]);
+        s.target = target;
+        s.max_nonces = per_tpl;
+        s.stop = &stop;
+        s.res = .{ .found = false, .nonces_checked = 0, .solutions_checked = 0, .hash = c.zero };
+        threads[i] = try std.Thread.spawn(.{}, worker_main, .{s});
+    }
+    var winner: ?usize = null;
+    var nonces: u64 = 0;
+    var sols: u64 = 0;
+    for (0..buf.workers) |i| {
+        threads[i].join();
+        nonces += buf.slots[i].res.nonces_checked;
+        sols += buf.slots[i].res.solutions_checked;
+        if (winner == null and buf.slots[i].res.found) winner = i;
+    }
+    if (winner) |w| {
+        @memcpy(buf.block[0..equihash.header_bytes], &buf.slots[w].header);
+        assert(buf.slots[w].res.found);
+        return .{ .found = true, .hash = buf.slots[w].res.hash, .nonces = nonces, .sols = sols };
+    }
+    assert(!stop.load(.acquire));
+    return .{ .found = false, .hash = c.zero, .nonces = nonces, .sols = sols };
+}
+
 /// Runs the live loopback RPC Equihash(200, 9) miner against a running Ziggura daemon.
-pub fn run(args: *std.process.ArgIterator) !void {
+pub fn run(args: *std.process.ArgIterator, workers: u32) !void {
     const port_str = args.next() orelse return error.MissingRpcPort;
     const port = try std.fmt.parseUnsigned(u16, port_str, 10);
     const cookie_path = args.next() orelse return error.MissingPath;
@@ -233,39 +325,57 @@ pub fn run(args: *std.process.ArgIterator) !void {
     else
         default_nonces_per_template;
     if (args.next() != null or port == 0 or per_tpl == 0) return error.InvalidArguments;
+    if (workers == 0 or workers > max_miner_workers) return error.InvalidWorkerCount;
 
     var auth_buf: [256]u8 = undefined;
     const auth = try rpc_client.encode_cookie_auth(cookie_path, &auth_buf);
-    var buf = try Buffers.map();
+    var buf = try Buffers.map(workers);
     defer buf.unmap();
     var elapsed = try session.Elapsed.start();
     var mined: u32 = 0;
+    var consecutive_rejects: u32 = 0;
+    var last_prev: c.Hash = c.zero;
+    var total_sols: u64 = 0;
     for (0..max_templates_per_run) |_| {
         const body = try rpc_client.post(port, auth, gbt_request, buf.resp);
         const tpl = try parse_template(body);
+        if (!std.mem.eql(u8, &last_prev, &tpl.prev_hash)) {
+            last_prev = tpl.prev_hash;
+            consecutive_rejects = 0;
+        }
         var nonce: [32]u8 = undefined;
         session.entropy.bytes(&nonce);
         const raw = try assemble_template_block(tpl, body, nonce, buf.block);
-        const res = equihash.mine_header(
-            buf.ws,
-            buf.block[0..equihash.header_bytes],
-            tpl.target,
-            per_tpl,
-            null,
-        );
+        const res = try mine_parallel(&buf, tpl.target, per_tpl);
+        total_sols += res.sols;
         if (res.found) {
             const reply = try submit_solved(port, auth, raw, &buf);
             const accepted = std.mem.indexOf(u8, reply, "\"result\":null") != null;
-            if (accepted) mined += 1;
+            if (accepted) {
+                mined += 1;
+                consecutive_rejects = 0;
+            } else {
+                consecutive_rejects += 1;
+            }
             try print("mined height {d} hash {s} nonces {d} sols {d} ms {d} rpc {s}\n", .{
                 tpl.height,
                 &c.display(res.hash),
-                res.nonces_checked,
-                res.solutions_checked,
+                res.nonces,
+                res.sols,
                 elapsed.ms(),
                 reply,
             });
+            if (!accepted and consecutive_rejects >= max_consecutive_rejections) {
+                return error.SubmitRejected;
+            }
             if (accepted and max_blocks > 0 and mined >= max_blocks) break;
+        } else {
+            const ms = @max(elapsed.ms(), 1);
+            const solps = (@as(f64, @floatFromInt(total_sols)) * 1000.0) /
+                @as(f64, @floatFromInt(ms));
+            try print("mining height {d} bits {x:0>8} workers {d} sols {d} rate {d:.1} Sol/s\n", .{
+                tpl.height, tpl.bits, workers, total_sols, solps,
+            });
         }
     }
     assert(max_blocks == 0 or mined <= max_blocks);

@@ -38,7 +38,7 @@ ziggura 0.1.0-dev    local research node
   fill regtest LOG COUNT SEED [GROUP]  build a private scale test, up to 1,048,576
   mine regtest LOG COUNT SEED      append reproducible private blocks and print hex
   mine testnet|mainnet LOG (--miner-address ADDR | --miner-pq-lock HEX) [COUNT [MAX_NONCES]]
-  miner RPC_PORT COOKIE [MAX_BLOCKS [NONCES_PER_TEMPLATE]]  live Equihash(200,9) RPC miner
+  miner RPC_PORT COOKIE [MAX_BLOCKS [NONCES_PER_TEMPLATE]]  live Equihash(200,9) RPC miner (--workers N)
 
 NETWORK is mainnet, testnet, regtest or modern (Regtest NU7 at 1, NU8 at 25).
 GROUP commits 1..160 verified blocks together on disk. Default is 1. Use 160 for bulk load.
