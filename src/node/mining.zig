@@ -41,7 +41,8 @@ comptime {
 }
 
 pub const Error = c.Error || difficulty.Error || funding.Error || nu8_funding.Error ||
-    txpool.Error || policy.Error || rules.Error || v7_bridge.Error || error{
+    txpool.Error || policy.Error || rules.Error || v7_bridge.Error || sigops.Error ||
+    block_tx.Error || error{
     PublicNetworkOnly,
     MiningAddressRequired,
     InvalidPayout,
@@ -67,6 +68,7 @@ const CoinbaseInfo = struct {
     bytes: []const u8,
     txid: c.Hash,
     auth_digest: c.Hash,
+    sigop_cost: u32,
 };
 
 const BlockCtx = struct {
@@ -166,7 +168,8 @@ fn encode_legacy_coinbase(
     const fee_part = try funding.subsidy.fee_split(ctx.fnet, ctx.height, fees);
     const miner_value = std.math.add(u64, split.miner, fee_part.miner) catch
         return error.Overflow;
-    const out_count: u32 = @as(u32, @intFromBool(miner_value > 0)) + req.len;
+    var out_count: u32 = @as(u32, @intFromBool(miner_value > 0));
+    for (req.slice()) |pay| out_count += pay.count;
     if (out_count == 0) return error.InvalidAmount;
 
     var w = c.Writer{ .bytes = &work.coinbase_buf };
@@ -184,7 +187,9 @@ fn encode_legacy_coinbase(
     try write_legacy_input(&w, ctx.height, tag);
     try put_compact(&w, out_count);
     if (miner_value > 0) try write_legacy_output(&w, miner_value, miner_script.slice());
-    for (req.slice()) |pay| try write_legacy_output(&w, pay.amount, pay.script.slice());
+    for (req.slice()) |pay| {
+        for (0..pay.count) |_| try write_legacy_output(&w, pay.amount, pay.script.slice());
+    }
     try write_legacy_trailer(&w, version, ctx.height);
 
     const bytes = work.coinbase_buf[0..w.pos];
@@ -192,7 +197,8 @@ fn encode_legacy_coinbase(
     const parsed = try tx.Tx.read(&r);
     assert(r.left() == 0);
     const ids = digest.ids(&parsed);
-    return .{ .bytes = bytes, .txid = ids.txid, .auth_digest = ids.auth };
+    const cb_ops = try sigops.legacy(&parsed);
+    return .{ .bytes = bytes, .txid = ids.txid, .auth_digest = ids.auth, .sigop_cost = cb_ops };
 }
 
 fn write_legacy_header(w: *c.Writer, version: u32, active: rules.Epoch, height: u32) Error!void {
@@ -385,8 +391,9 @@ fn encode_v7_coinbase(
     const bytes = work.coinbase_buf[0..w.pos];
     const ltx = try v7_bridge.LedgerTx.decode(bytes);
     const ids = ltx.ids();
+    const cb_ops = try block_tx.v7_legacy_sigops(&ltx.v7.view);
     assert(bytes.len == w.pos);
-    return .{ .bytes = bytes, .txid = ids.txid, .auth_digest = ids.auth };
+    return .{ .bytes = bytes, .txid = ids.txid, .auth_digest = ids.auth, .sigop_cost = cb_ops };
 }
 
 fn encode_coinbase(
@@ -407,6 +414,7 @@ fn encode_coinbase(
 fn select_mempool(
     ctx: BlockCtx,
     probe_cb_len: usize,
+    probe_cb_sigops: u32,
     pending: *const txpool.Pool,
     confirmed: ?*const idx.Index,
     work: *Workspace,
@@ -418,7 +426,7 @@ fn select_mempool(
     const limit = @min(max_dst, c.max_block);
     var total_size: u64 = header_size + 5 + @max(probe_cb_len, max_coinbase_bytes);
     var total_json: u64 = 4096 + @max(probe_cb_len, max_coinbase_bytes) * 2;
-    var total_sigops: u32 = 0;
+    var total_sigops: u32 = probe_cb_sigops;
     var total_fees: u64 = 0;
     var unpaid_actions: u32 = 0;
     var shielded = rules.Budget{};
@@ -698,8 +706,12 @@ pub fn candidate(
 ) Error![]const u8 {
     const ctx = try prepare_context(parent, now);
     const probe = try encode_coinbase(ctx, payout, 0, parent.reserve, tag, work);
+    const cb_sigops: u32 = switch (payout) {
+        .legacy => @max(probe.sigop_cost, 1),
+        .pq => probe.sigop_cost,
+    };
     const fees: u64 = if (pending) |pool|
-        try select_mempool(ctx, probe.bytes.len, pool, confirmed, work, dst.len)
+        try select_mempool(ctx, probe.bytes.len, cb_sigops, pool, confirmed, work, dst.len)
     else blk: {
         work.selected_len = 0;
         break :blk 0;
