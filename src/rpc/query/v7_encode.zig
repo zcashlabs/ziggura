@@ -256,6 +256,7 @@ fn write_legacy_shielded(w: *json.Writer, t: *const tx.Tx) Error!void {
             t.orchard.balance,
             t.orchard.flags,
             t.orchard.anchor,
+            null,
         );
     }
     if (t.ironwood.count > 0) {
@@ -267,6 +268,7 @@ fn write_legacy_shielded(w: *json.Writer, t: *const tx.Tx) Error!void {
             t.ironwood.balance,
             t.ironwood.flags,
             t.ironwood.anchor,
+            null,
         );
     }
     assert(w.pos >= before);
@@ -470,6 +472,7 @@ fn write_v7_shielded(w: *json.Writer, view: *const v7.View) Error!void {
             view.deltas.orchard,
             view.orchard.flags,
             view.orchard.anchor,
+            null,
         );
     }
     if (view.ironwood.present) {
@@ -481,6 +484,7 @@ fn write_v7_shielded(w: *json.Writer, view: *const v7.View) Error!void {
             view.deltas.ironwood,
             view.ironwood.flags,
             view.ironwood.anchor,
+            view.ironwood.delivery,
         );
     }
     assert(w.pos >= before);
@@ -522,7 +526,7 @@ fn write_v7_envelope_meta(w: *json.Writer, view: *const v7.View) Error!void {
 
 fn bundle_type_name(id: v7.BundleId) []const u8 {
     assert(id.bundle_type <= v7.max_bundle_id);
-    if (id.variant != 0) return "unknown";
+    if (!id.is_registered()) return "unknown";
     const name: []const u8 = switch (id.bundle_type) {
         v7.bundle_transparent => "transparent",
         v7.bundle_coinbase => "coinbase",
@@ -625,6 +629,24 @@ fn write_sapling_outputs(
     assert(w.pos > before);
 }
 
+fn write_delivery(w: *json.Writer, d: v7.Delivery, count: u32) Error!void {
+    assert(count > 0);
+    assert(d.bytes.len == d.len * count);
+    try w.put_key("bundleVariant", false);
+    try w.put_int(u32, v7.BundleId.delivery.variant);
+    try w.put_key("deliveryLen", false);
+    try w.put_int(u32, d.len);
+    try w.put_key("vDelivery", false);
+    try w.put_byte('[');
+    for (0..count) |i| {
+        if (i > 0) try w.put_byte(',');
+        try w.put_hex_string(d.entry(i));
+    }
+    try w.put_byte(']');
+    try w.put_key("ironwood_delivery_digest", false);
+    try w.put_hex_string(&v7.ironwood_delivery_digest(d));
+}
+
 fn write_actions_bundle(
     w: *json.Writer,
     count: u32,
@@ -632,6 +654,7 @@ fn write_actions_bundle(
     balance: i64,
     flags: u8,
     anchor: []const u8,
+    delivery: ?v7.Delivery,
 ) Error!void {
     assert(count > 0);
     assert(items.len == count * 820);
@@ -668,6 +691,7 @@ fn write_actions_bundle(
     try w.put_int(u8, flags);
     try w.put_key("anchor", false);
     try w.put_hash_display(anchor[0..32].*);
+    if (delivery) |d| try write_delivery(w, d, count);
     try w.put_byte('}');
 }
 

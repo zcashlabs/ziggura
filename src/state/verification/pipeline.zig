@@ -544,7 +544,11 @@ pub const Pool = struct {
         assert(transaction.view.version == 7);
         const seq = self.next_seq;
         self.next_seq += 1;
-        const request = Request{ .transaction = .{ .v7 = transaction.* }, .epoch = .nu8, .at = at };
+        const request = Request{
+            .transaction = .{ .v7 = transaction.* },
+            .epoch = if (transaction.view.branch == rules.Epoch.nu9.branch()) .nu9 else .nu8,
+            .at = at,
+        };
         const t = &transaction.view.transparent;
         try self.enqueue(&request, .{
             .coins = src.legacy_coins[0..t.input_count],

@@ -1,4 +1,4 @@
-//! Pure v7 (draft NU8) mempool admission built directly on unified `txpool.Pool`,
+//! Pure v7 (NU8 and draft NU9) mempool admission built directly on unified `txpool.Pool`,
 //! `v7_ledger`, `v7_bridge`, `policy`, and `modern_regtest` APIs.
 //!
 //! Mirrors `admission.Workspace.submit`: validates a candidate v7 transaction against one
@@ -6,14 +6,14 @@
 //! and PQ ns 9) from `txpool.Pool` into a disposable overlay, executing full consensus
 //! verification (legacy Variant 0 ECDSA scripts, ZIP 273 PQ scripts + Bonsai signatures,
 //! Sapling RedJubjub/Groth16, Orchard and Ironwood RedPallas/Halo 2, pool balance bounds,
-//! and ZIP 317 Rev 3 relay-fee policy), discarding the overlay unconditionally, and
+//! and ZIP 317 Rev 3 or 4 relay fees), discarding the overlay unconditionally, and
 //! publishing atomically to `txpool.Pool` via `insert_v7` only on acceptance.
 //!
 //! Cycle avoidance and profile handling:
 //! - Does NOT import `ledger.zig`. Accepts `*const ledger.State` (reading `.modern: bool`
 //!   via comptime field check), `StateView`, or any compatible parent state via `StateView.from`.
 //! - When `state.modern == true`, requires `network == .regtest` and resolves epochs via
-//!   `modern_regtest.Profile.phase7_default()` (NU8 at height 25).
+//!   `modern_regtest.Profile.phase7_default()` (NU8 at height 25, draft NU9 at height 256).
 //! - Default `submit` uses `Options{ .pq_storage = .index_namespace_9 }`, sharing a single
 //!   `index.Index` overlay for both legacy (ns 0) and PQ (ns 9) UTXOs.
 //!
@@ -104,7 +104,7 @@ pub const StateView = struct {
 };
 
 /// Optional admission configuration (defaults to single-index namespace-9 PQ storage and
-/// standard ZIP 317 Revision 3 NU8 relay policy).
+/// the ZIP 317 relay policy for the active epoch).
 pub const Options = struct {
     pq_storage: v7_ledger.PqStorage = .index_namespace_9,
     policy_override: ?policy.Policy = null,
@@ -141,7 +141,7 @@ pub fn resolve_epoch(network: rules.Network, modern: bool, next_height: u32) Err
         if (network != .regtest) return error.InvalidModernProfile;
         const profile = modern_regtest.Profile.phase7_default();
         const active = try modern_regtest.epoch(&profile, next_height);
-        assert(next_height < profile.nu8 or active == .nu8);
+        assert(next_height < profile.nu8 or active.at_least(.nu8));
         assert(network == .regtest);
         return active;
     }
@@ -151,7 +151,7 @@ pub fn resolve_epoch(network: rules.Network, modern: bool, next_height: u32) Err
     return active;
 }
 
-/// Extracts exact ZIP 317 Revision 3 (ZIP 248 / ZIP 273) byte and action counts from a `V7Tx`.
+/// Extracts ZIP 317 byte and action counts, including the Rev 4 delivery entry size.
 /// Legacy input bytes `T` include both effecting and auth data (including `sighashInfo`);
 /// PQ input bytes `P` include outpoint, sequence, `sighashInfo`, and length-prefixed script.
 pub fn policy_counts(t: *const bridge.V7Tx) policy.Counts {
@@ -174,18 +174,19 @@ pub fn policy_counts(t: *const bridge.V7Tx) policy.Counts {
         .sapling_outputs = t.view.sapling.output_count,
         .orchard_actions = t.view.orchard.count,
         .ironwood_actions = t.view.ironwood.count,
+        .delivery_len = if (t.view.ironwood.delivery) |d| d.len else 0,
     };
 }
 
-/// Assesses ZIP 317 Revision 3 mempool fee policy for a decoded NU8 v7 transaction.
+/// Applies the ZIP 317 fee policy for the active v7 epoch.
 pub fn assess_policy(
     t: *const bridge.V7Tx,
     paid_fee: u64,
     active: rules.Epoch,
     override: ?policy.Policy,
 ) Error!policy.Report {
-    if (active != .nu8) return error.UnsupportedVersion;
-    const p = override orelse policy.Policy.for_revision(.rev3);
+    if (!active.at_least(.nu8)) return error.UnsupportedVersion;
+    const p = override orelse policy.Policy.for_revision(policy.Revision.modern(active));
     const counts = policy_counts(t);
     const report = try policy.assess_counts(counts, paid_fee, t.is_coinbase(), p);
     assert(report.tx_size == counts.tx_size);
@@ -226,7 +227,7 @@ pub const Workspace = struct {
     needed: [v7_ledger.max_tx_inputs]Request,
 
     /// Pre-validates and atomically submits `raw` into unified `txpool.Pool` using default
-    /// `Options` (single-index namespace-9 PQ storage in `confirmed`, ZIP 317 Rev 3 policy).
+    /// `Options` (single-index namespace-9 PQ storage in `confirmed`, ZIP 317 policy).
     pub fn submit(
         self: *Workspace,
         pending: *txpool.Pool,
@@ -275,7 +276,7 @@ pub const Workspace = struct {
     }
 
     /// Executes full pre-validation, conflict checks, disposable overlay execution, and
-    /// ZIP 317 Rev 3 fee admissibility check WITHOUT mutating `pending`, `confirmed`, or
+    /// ZIP 317 fee admissibility check WITHOUT mutating `pending`, `confirmed`, or
     /// `options.pq_storage`.
     pub fn validate_only(
         self: *Workspace,

@@ -561,7 +561,7 @@ pub const V7Tx = struct {
     pub fn from_view(view: v7.View) Error!V7Tx {
         if (view.version != v7.tx_version) return error.Version;
         if (view.header.len != v7.header_len) return error.Truncated;
-        try v7.check_nu8(&view);
+        try v7.check_registered(&view);
         const computed = try v7.ids(&view);
         const standard = project_v7_to_tx(&view);
         const req = build_v7_requirements(&view);
@@ -646,7 +646,7 @@ pub const V7Tx = struct {
 
     pub fn ids(self: *const V7Tx) digest.Ids {
         assert(self.view.version == v7.tx_version);
-        assert(self.view.branch == v7.nu8_branch_id);
+        assert(self.view.branch == v7.nu8_branch_id or self.view.branch == v7.nu9_branch_id);
         return self.tx_ids;
     }
 

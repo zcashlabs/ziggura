@@ -8,6 +8,9 @@ pub const tx_version: u32 = 7;
 pub const header_word: u32 = 0x8000_0007;
 pub const version_group_id: u32 = 0x8787_a320;
 pub const nu8_branch_id: u32 = 0x42e1_3092;
+// Draft values restricted to the modern regtest schedule.
+pub const nu9_branch_id: u32 = 0x3d9f_4c21;
+pub const max_delivery_len: u32 = 2048;
 pub const nu8_mainnet_activation: u32 = 3_685_000;
 pub const nu8_testnet_activation: u32 = 4_726_000;
 pub const header_len: u32 = 16;
@@ -70,6 +73,7 @@ pub const Error = c.Error || error{
     UnexpectedAuth,
     UnexpectedBundleMap,
     PayloadLength,
+    DeliveryLength,
     CoinbaseField,
     UnregisteredBundle,
     MissingDigest,
@@ -104,6 +108,7 @@ pub const BundleId = struct {
     pub const sapling: BundleId = .{ .bundle_type = bundle_sapling, .variant = 0 };
     pub const orchard: BundleId = .{ .bundle_type = bundle_orchard, .variant = 0 };
     pub const ironwood: BundleId = .{ .bundle_type = bundle_ironwood, .variant = 0 };
+    pub const delivery: BundleId = .{ .bundle_type = bundle_ironwood, .variant = 2 };
     pub const fee: BundleId = .{ .bundle_type = bundle_fee, .variant = 0 };
     pub const nsm: BundleId = .{ .bundle_type = bundle_nsm, .variant = 0 };
 
@@ -116,7 +121,7 @@ pub const BundleId = struct {
     pub fn is_registered(self: BundleId) bool {
         assert(self.bundle_type <= max_bundle_id);
         assert(self.variant <= max_bundle_id);
-        return self.variant == 0 and self.bundle_type <= bundle_nsm;
+        return self.eql(delivery) or (self.variant == 0 and self.bundle_type <= bundle_nsm);
     }
 
     pub fn permits_delta(self: BundleId) bool {
@@ -128,13 +133,13 @@ pub const BundleId = struct {
     pub fn permits_effect(self: BundleId) bool {
         assert(self.bundle_type <= max_bundle_id);
         assert(self.variant <= max_bundle_id);
-        return self.variant == 0 and self.bundle_type <= bundle_ironwood;
+        return self.is_registered() and self.bundle_type <= bundle_ironwood;
     }
 
     pub fn permits_auth(self: BundleId) bool {
         assert(self.bundle_type <= max_bundle_id);
         assert(self.variant <= max_bundle_id);
-        if (self.variant != 0) return false;
+        if (!self.is_registered()) return false;
         return switch (self.bundle_type) {
             bundle_transparent, bundle_sapling, bundle_orchard, bundle_ironwood => true,
             else => false,

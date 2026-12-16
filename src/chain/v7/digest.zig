@@ -265,7 +265,11 @@ pub fn sighash_shielded(
         },
     };
     var state = prefix.state;
-    update_bundle_id(&state, .{ .bundle_type = @intFromEnum(pool), .variant = 0 });
+    const variant = if (pool == .ironwood and view.ironwood.delivery != null)
+        BundleId.delivery.variant
+    else
+        0;
+    update_bundle_id(&state, .{ .bundle_type = @intFromEnum(pool), .variant = variant });
     switch (signer) {
         .binding => {},
         .spend_auth => |index| {
@@ -326,7 +330,7 @@ fn effect_bundle_digest(
         out.orchard_effects = h;
         return h;
     }
-    if (bundle.eql(BundleId.ironwood)) {
+    if (bundle.eql(.ironwood) or bundle.eql(.delivery)) {
         assert(view.ironwood.present);
         const h = actions_effects_digest(&view.ironwood, true);
         out.ironwood_effects = h;
@@ -380,7 +384,7 @@ fn auth_bundle_digest(
         out.orchard_auth = h;
         return h;
     }
-    if (bundle.eql(BundleId.ironwood)) {
+    if (bundle.eql(.ironwood) or bundle.eql(.delivery)) {
         assert(view.ironwood.auth_present);
         const h = actions_auth_digest(&view.ironwood, true);
         out.ironwood_auth = h;
@@ -457,6 +461,22 @@ fn sapling_effects_digest(s: *const bun.Sapling) c.Hash {
     return c.digest("ZTxIdSaplingH_v7", .{ &finish(&spends), &finish(&outputs) });
 }
 
+pub fn delivery_entry_digest(entry: []const u8) c.Hash {
+    assert(entry.len > 0);
+    assert(entry.len <= env.max_delivery_len);
+    return c.digest("ZTxIdIrnDlvEHash", .{entry});
+}
+
+pub fn ironwood_delivery_digest(delivery: bun.Delivery) c.Hash {
+    assert(delivery.len > 0 and delivery.len <= env.max_delivery_len);
+    assert(delivery.bytes.len >= delivery.len);
+    const count = @divExact(delivery.bytes.len, delivery.len);
+    var hash = c.hash_init("ZTxIdIrnDlvrHash".*);
+    update_compact(&hash, delivery.len);
+    for (0..count) |i| hash.update(&delivery_entry_digest(delivery.entry(i)));
+    return finish(&hash);
+}
+
 fn actions_effects_digest(a: *const bun.Actions, ironwood: bool) c.Hash {
     assert(a.present);
     assert(a.count > 0);
@@ -474,12 +494,16 @@ fn actions_effects_digest(a: *const bun.Actions, ironwood: bool) c.Hash {
         rest.update(action[64..96]);
         rest.update(action[724..820]);
     }
-    return c.digest(root_name, .{
-        &finish(&compact),
-        &finish(&memo),
-        &finish(&rest),
-        &[_]u8{a.flags},
-    });
+    var root = c.hash_init(root_name.*);
+    root.update(&finish(&compact));
+    root.update(&finish(&memo));
+    root.update(&finish(&rest));
+    root.update(&.{a.flags});
+    if (a.delivery) |delivery| {
+        assert(ironwood);
+        root.update(&ironwood_delivery_digest(delivery));
+    }
+    return finish(&root);
 }
 
 fn actions_auth_digest(a: *const bun.Actions, ironwood: bool) c.Hash {

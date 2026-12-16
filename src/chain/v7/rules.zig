@@ -33,6 +33,18 @@ pub fn check_nu8(view: *const View) Error!void {
     assert(view.version == env.tx_version);
     assert(view.header.len == env.header_len);
     if (view.branch != env.nu8_branch_id) return error.Branch;
+    try check_registered(view);
+}
+
+// Context-free checks. Block and admission callers must also match the active branch.
+pub fn check_registered(view: *const View) Error!void {
+    assert(view.version == env.tx_version);
+    assert(view.header.len == env.header_len);
+    if (view.branch != env.nu8_branch_id and view.branch != env.nu9_branch_id) return error.Branch;
+    if (view.ironwood.delivery != null) {
+        if (view.branch != env.nu9_branch_id) return error.UnregisteredBundle;
+        if (view.is_coinbase()) return error.CoinbaseRule;
+    }
     if (view.unexpected_map_count != 0) return error.UnexpectedBundleMap;
     if (view.has_opaque_bundles()) return error.UnregisteredBundle;
     if (view.deltas.has_out_of_range) return error.Money;
@@ -67,7 +79,7 @@ pub fn check_block_context(
 }
 
 fn check_bundle_presence(view: *const View) Error!void {
-    assert(view.branch == env.nu8_branch_id);
+    assert(view.branch == env.nu8_branch_id or view.branch == env.nu9_branch_id);
     if (view.transparent.present) {
         if (view.transparent.has_inputs() and !view.transparent.auth_present) {
             return error.MissingAuth;

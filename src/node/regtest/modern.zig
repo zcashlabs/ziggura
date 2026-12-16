@@ -1,15 +1,16 @@
 //! Modern Regtest block candidate and mempool template builder
-//! (NU6.3 & NU7 at height 1, NU8 at height 25).
+//! (NU6.3 and NU7 at height 1, NU8 at 25, draft NU9 at 256).
 //!
-//! Uses `modern_regtest.Profile.phase7_default()` (exact match to
-//! `../zakura-clean-room/phase7/tools/regtest.py` and Zakura `Parameters::new_regtest`):
+//! The default profile extends the phase 7 regtest schedule.
 //! - Heights 1..24 (NU7, branch `0x77190ad9`): v6 coinbase, height-1 0-zat P2SH lockbox
 //!   disbursement output to `t2RnBRiqrN1nW4ecZs1Fj3WWjNdnSs4kiX8`, permits prevalidated
 //!   v5/v6 mempool txs under ZIP 317 Rev 2, ZIP 218 shielded budgets, and ZIP 235 fee split.
-//! - Heights >= 25 (NU8, branch `0x42e13092`): ZIP 248 v7 coinbase (`mValuePoolDeltas`,
+//! - Heights 25..255 (NU8, branch `0x42e13092`): ZIP 248 v7 coinbase (`mValuePoolDeltas`,
 //!   including `bundle_fee` and signed `bundle_coinbase`), permits prevalidated v5/v6/v7
 //!   mempool txs (including ZIP 273 PQ inputs/outputs and ZIP 233 NSM burns) under ZIP 317
 //!   Rev 3, ZIP 218/219/235/244/248/273/280, and ZIP 221 `ZcashBlockCommit`.
+//! - At height 256, branch `0x3d9f4c21` adds Ironwood delivery and ZIP 317 Rev 4 fees.
+//!   The ZIP 218 shielded action limits stay the same.
 //! - Genesis `parent.reserve` may be `null` (seeded from `profile.seed_reserve()`) or pre-seeded.
 //!
 //! Provenance and licenses:
@@ -392,28 +393,15 @@ fn assess_modern_policy(
     fee: u64,
     active: rules.Epoch,
 ) policy.Error!policy.Report {
-    const rev: policy.Revision = if (active.at_least(.nu8)) .rev3 else .rev2;
+    const rev = policy.Revision.modern(active);
     const pol = policy.Policy.for_revision(rev);
     assert(pol.include_ironwood);
     assert(pol.marginal_fee == 1_000);
     return switch (ltx.*) {
         .legacy => |*decoded| policy.assess_with(decoded, fee, pol),
         .v7 => |*vt| blk: {
-            const view = &vt.view;
-            const tr = &view.transparent;
-            const counts: policy.Counts = .{
-                .tx_size = @intCast(view.raw.len),
-                .transparent_in_bytes = @intCast(tr.inputs.len + tr.legacy_auth_raw.len),
-                .transparent_out_bytes = @intCast(tr.outputs.len),
-                .pq_in_bytes = @intCast(tr.pq_inputs.len + tr.pq_auth_raw.len),
-                .pq_out_count = tr.pq_output_count,
-                .joinsplit_count = 0,
-                .sapling_spends = view.sapling.spend_count,
-                .sapling_outputs = view.sapling.output_count,
-                .orchard_actions = view.orchard.count,
-                .ironwood_actions = view.ironwood.count,
-            };
-            break :blk policy.assess_counts(counts, fee, false, pol);
+            const admission = @import("../../mempool/root.zig").v7_admission;
+            break :blk policy.assess_counts(admission.policy_counts(vt), fee, false, pol);
         },
     };
 }

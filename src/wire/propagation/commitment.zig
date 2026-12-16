@@ -363,7 +363,9 @@ pub fn decode_coinbase(bytes: []const u8) Error!DecodedCoinbase {
     var r = c.Reader.init(bytes) catch return error.InvalidCoinbaseEncoding;
     if (v7.is_v7_prefix(&r)) {
         const view = v7.read(&r) catch return error.InvalidCoinbaseEncoding;
-        if (view.branch != v7.nu8_branch_id) return error.InvalidCoinbaseEncoding;
+        if (view.branch != v7.nu8_branch_id and view.branch != v7.nu9_branch_id) {
+            return error.InvalidCoinbaseEncoding;
+        }
         if (r.left() != 0) return error.TrailingCoinbaseBytes;
         if (!view.is_coinbase()) return error.NotCoinbase;
         const computed = v7.ids(&view) catch return error.InvalidCoinbaseEncoding;

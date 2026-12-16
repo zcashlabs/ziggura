@@ -75,10 +75,8 @@ pub const State = struct {
     pub fn epoch(self: *const State, height: u32) rules.Epoch {
         if (!self.modern) return rules.epoch(self.chain.network, height);
         assert(self.chain.network == .regtest);
-        const profile = modern_rules.Profile.phase7_default();
-        assert(profile.nu7 == 1 and profile.nu8 > 1);
-        if (height == 0) return .sprout;
-        return if (height >= profile.nu8) .nu8 else .nu7;
+        comptime assert(modern_rules.default_nu7_height == 1);
+        return modern_rules.default_epoch(height);
     }
 
     pub fn init_profile(

@@ -20,7 +20,7 @@ const policy = @import("../../mempool/root.zig").policy;
 const modern_regtest = @import("../../state/root.zig").modern_regtest;
 const rpc = @import("../wire/root.zig");
 
-pub const max_upgrades: u32 = 12;
+pub const max_upgrades: u32 = 13;
 
 pub const UpgradeSpec = struct {
     branch_id: u32,
@@ -38,8 +38,7 @@ fn spec(ep: rules.Epoch, name: []const u8, activation_height: u32) UpgradeSpec {
     };
 }
 
-/// Exact upgrade schedule for `modern_regtest.Profile.phase7_default()`:
-/// Overwinter..NU7 activate at height 1; NU8 activates at height 25.
+/// Overwinter through NU7 activate at height 1, NU8 at 25 and draft NU9 at 256.
 pub const modern_regtest_upgrades = [_]UpgradeSpec{
     spec(.overwinter, "Overwinter", 1),
     spec(.sapling, "Sapling", 1),
@@ -53,6 +52,7 @@ pub const modern_regtest_upgrades = [_]UpgradeSpec{
     spec(.nu6_3, "NU6.3", 1),
     spec(.nu7, "NU7", 1),
     spec(.nu8, "NU8", modern_regtest.default_nu8_height),
+    spec(.nu9, "NU9", modern_regtest.default_nu9_height),
 };
 
 comptime {
@@ -85,7 +85,7 @@ pub fn is_modern_head(head: anytype) bool {
 
 /// Resolves the consensus epoch for `(network, modern, height)`.
 /// When `modern == true`, uses `modern_regtest.Profile.phase7_default()` (`0 -> .sprout`,
-/// `1..24 -> .nu7`, `>= 25 -> .nu8`).
+/// `1..24 -> .nu7`, `25..255 -> .nu8`, `256+ -> .nu9`).
 pub fn active_epoch(network: rules.Network, modern: bool, height: u32) rules.Epoch {
     if (!modern) {
         const ep = rules.epoch(network, height);
@@ -94,7 +94,7 @@ pub fn active_epoch(network: rules.Network, modern: bool, height: u32) rules.Epo
     }
     assert(network == .regtest);
     if (height == 0) return .sprout;
-    const ep: rules.Epoch = if (height >= modern_regtest.default_nu8_height) .nu8 else .nu7;
+    const ep = modern_regtest.default_epoch(height);
     assert(ep.at_least(.nu7));
     return ep;
 }
@@ -120,10 +120,7 @@ pub fn relay_fee_per_kb(network: rules.Network, modern: bool, next_height: u32) 
         return fee;
     }
     assert(network == .regtest);
-    const rev: policy.Revision = if (next_height >= modern_regtest.default_nu8_height)
-        .rev3
-    else
-        .rev2;
+    const rev = policy.Revision.modern(modern_regtest.default_epoch(next_height));
     const fee = policy.Policy.for_revision(rev).min_relay_fee_per_kb;
     assert(fee > 0);
     return fee;
@@ -159,7 +156,7 @@ const testing = std.testing;
 
 test "modern regtest profile epochs, consensus edges, and upgrades match phase7_default" {
     const prof = modern_regtest.Profile.phase7_default();
-    const heights = [_]u32{ 0, 1, 2, 23, 24, 25, 26, 100 };
+    const heights = [_]u32{ 0, 1, 2, 23, 24, 25, 26, 100, 255, 256, 257 };
     for (heights) |h| {
         const expected = try modern_regtest.epoch(&prof, h);
         try testing.expectEqual(expected, active_epoch(.regtest, true, h));
@@ -175,7 +172,7 @@ test "modern regtest profile epochs, consensus edges, and upgrades match phase7_
 
     var buf: [max_upgrades]rpc.UpgradeInfo = undefined;
     const up0 = populate_modern_upgrades(&buf, 0);
-    try testing.expectEqual(@as(usize, 12), up0.len);
+    try testing.expectEqual(@as(usize, 13), up0.len);
     for (up0) |item| try testing.expectEqual(rpc.UpgradeStatus.pending, item.status);
 
     const up24 = populate_modern_upgrades(&buf, 24);
@@ -184,6 +181,11 @@ test "modern regtest profile epochs, consensus edges, and upgrades match phase7_
 
     const up25 = populate_modern_upgrades(&buf, 25);
     try testing.expectEqual(rpc.UpgradeStatus.active, up25[11].status); // NU8
+
+    const up256 = populate_modern_upgrades(&buf, 256);
+    try testing.expectEqual(rpc.UpgradeStatus.active, up256[12].status);
+    try testing.expectEqual(rules.Epoch.nu9, try next_epoch(.regtest, true, 255));
+    try testing.expectEqual(rules.Epoch.canopy, try next_epoch(.regtest, false, 255));
 
     const RegularHead = struct { height: u32 = 0 };
     const ModernHead = struct { modern: bool = true };

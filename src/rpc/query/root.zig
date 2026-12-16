@@ -56,7 +56,7 @@ pub const v7_profile = @import("v7.zig");
 pub const v7_encode = @import("v7_encode.zig");
 
 pub const max_value_pools: u32 = 7;
-pub const max_upgrades: u32 = 12;
+pub const max_upgrades: u32 = 13;
 
 /// Software version matching `src/cli/root.zig` (`0.1.0`) in Zcash numeric client-version format.
 pub const client_version: u64 = 10_000;
@@ -1621,7 +1621,7 @@ test "modern regtest shielded Ironwood blocks report NU7 epochs, trees, and verb
     const bi_rep = try query(&work, &host, &lookup, &.{ .getblockchaininfo = {} });
     const bi = bi_rep.blockchain_info;
     try testing.expectEqualStrings("regtest", bi.chain);
-    try testing.expectEqual(@as(usize, 12), bi.upgrades.len);
+    try testing.expectEqual(@as(usize, 13), bi.upgrades.len);
     try testing.expectEqual(rpc.UpgradeStatus.active, bi.upgrades[10].status);
     try testing.expectEqual(rpc.UpgradeStatus.pending, bi.upgrades[11].status);
     try testing.expectEqual(rules.Epoch.nu7.branch(), bi.consensus.chain_tip);

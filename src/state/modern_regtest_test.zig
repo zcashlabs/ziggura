@@ -185,6 +185,8 @@ test "phase7 regtest.py defaults and migration across heights 1, 25, 287, and 85
     try std.testing.expectEqual(rules.Epoch.nu7, try mr.epoch(&p, 1));
     try std.testing.expectEqual(rules.Epoch.nu7, try mr.epoch(&p, 24));
     try std.testing.expectEqual(rules.Epoch.nu8, try mr.epoch(&p, 25));
+    try std.testing.expectEqual(rules.Epoch.nu8, try mr.epoch(&p, p.nu9 - 1));
+    try std.testing.expectEqual(rules.Epoch.nu9, try mr.epoch(&p, p.nu9));
     try std.testing.expectEqual(@as(u32, 0x77190ad9), (try mr.epoch(&p, 1)).branch());
     try std.testing.expectEqual(@as(u32, 0x42e13092), (try mr.epoch(&p, 25)).branch());
 
@@ -309,12 +311,12 @@ test "v5/v6 coinbase verification at height 1 lockbox, height 25 NU8, 287, and 8
     );
 
     // Height 287 stays at 208_333_333 (ordinary regtest's 312_500_000 rejected); 859 halves.
-    const h287_ok = try build_v5_coinbase(&buf, 6, rules.Epoch.nu8.branch(), 287, 287, &.{
+    const h287_ok = try build_v5_coinbase(&buf, 6, rules.Epoch.nu9.branch(), 287, 287, &.{
         .{ .value = 208_333_333, .script = &miner_p2pkh },
     });
     _ = try mr.validate_legacy_coinbase(&p, 287, &try tx.Tx.decode(h287_ok), 0, 0, seed);
 
-    const h287_ordinary = try build_v5_coinbase(&buf, 6, rules.Epoch.nu8.branch(), 287, 287, &.{
+    const h287_ordinary = try build_v5_coinbase(&buf, 6, rules.Epoch.nu9.branch(), 287, 287, &.{
         .{ .value = 312_500_000, .script = &miner_p2pkh },
     });
     try std.testing.expectError(
@@ -322,7 +324,7 @@ test "v5/v6 coinbase verification at height 1 lockbox, height 25 NU8, 287, and 8
         mr.validate_legacy_coinbase(&p, 287, &try tx.Tx.decode(h287_ordinary), 0, 0, seed),
     );
 
-    const h859_ok = try build_v5_coinbase(&buf, 6, rules.Epoch.nu8.branch(), 859, 859, &.{
+    const h859_ok = try build_v5_coinbase(&buf, 6, rules.Epoch.nu9.branch(), 859, 859, &.{
         .{ .value = 104_166_666, .script = &miner_p2pkh },
     });
     const h859_tx = try tx.Tx.decode(h859_ok);
