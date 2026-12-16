@@ -334,10 +334,15 @@ pub fn run(args: *std.process.ArgIterator, workers: u32) !void {
     var elapsed = try session.Elapsed.start();
     var mined: u32 = 0;
     var consecutive_rejects: u32 = 0;
+    var last_prev: c.Hash = c.zero;
     var total_sols: u64 = 0;
     for (0..max_templates_per_run) |_| {
         const body = try rpc_client.post(port, auth, gbt_request, buf.resp);
         const tpl = try parse_template(body);
+        if (!std.mem.eql(u8, &last_prev, &tpl.prev_hash)) {
+            last_prev = tpl.prev_hash;
+            consecutive_rejects = 0;
+        }
         var nonce: [32]u8 = undefined;
         session.entropy.bytes(&nonce);
         const raw = try assemble_template_block(tpl, body, nonce, buf.block);
