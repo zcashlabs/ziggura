@@ -123,6 +123,9 @@ pub fn Service(comptime Host: type) type {
 
         pub fn sync_transparent(self: *Self, initial_open: bool) void {
             const tr = self.transparent orelse return;
+            // Stay fail-closed once poisoned during live operation so a persistent disk or
+            // capacity failure never triggers a synchronous full-chain rebuild storm per block.
+            if (!initial_open and tr.status == .poisoned) return;
             const h = self.host;
             const jid: @import("../storage/root.zig").journal.JournalId =
                 if (comptime @hasField(Host, "log")) h.log.journal_id() else @splat(0);

@@ -60,12 +60,30 @@ fn validate_filename(name: []const u8) t.Error!void {
     assert(name[0] != '/');
 }
 
+/// Returns true iff `name` matches a filename owned by Ziggura's transparent index
+/// (active files or `.tmp` staging files). Prevents orphan pruning or disk accounting
+/// from touching unrelated user files if `--index-dir` points at a shared directory.
+pub fn is_owned_filename(name: []const u8) bool {
+    assert(name.len < max_name_bytes);
+    const owned = std.mem.eql(u8, name, "manifest.bin") or
+        std.mem.eql(u8, name, "manifest.bin.tmp") or
+        std.mem.eql(u8, name, "txid.log") or
+        std.mem.eql(u8, name, "txid.log.tmp") or
+        std.mem.eql(u8, name, "live.snap") or
+        std.mem.eql(u8, name, "live.snap.tmp") or
+        (std.mem.startsWith(u8, name, "live-") and
+            (std.mem.endsWith(u8, name, ".snap") or std.mem.endsWith(u8, name, ".snap.tmp"))) or
+        (std.mem.startsWith(u8, name, "seg-") and
+            (std.mem.endsWith(u8, name, ".bin") or std.mem.endsWith(u8, name, ".bin.tmp")));
+    assert(!owned or name.len >= 8);
+    return owned;
+}
+
 /// Production directory store backed by a real OS `std.fs.Dir`, with bounded read-only `mmap`
 /// caching for append-only `txid.log` and immutable verified segments (zero heap allocation).
 pub const FsDirStore = struct {
     dir: std.fs.Dir,
     disk_budget_bytes: u64 = 0, // 0 = unlimited
-    tracked_bytes: u64 = 0,
     txid_map: MappedSlot = .{},
     seg_maps: [t.max_segments]MappedSlot = @splat(.{}),
     next_evict: u32 = 0,
@@ -74,9 +92,8 @@ pub const FsDirStore = struct {
         const out = FsDirStore{
             .dir = dir,
             .disk_budget_bytes = disk_budget_bytes,
-            .tracked_bytes = 0,
         };
-        assert(out.tracked_bytes == 0);
+        assert(out.next_evict == 0);
         assert(out.disk_budget_bytes == disk_budget_bytes);
         return out;
     }
@@ -86,6 +103,26 @@ pub const FsDirStore = struct {
         self.txid_map.unmap();
         for (&self.seg_maps) |*slot| slot.unmap();
         assert(!self.txid_map.active);
+    }
+
+    pub fn owned_disk_bytes(self: *const FsDirStore) t.Error!u64 {
+        assert(self.dir.fd >= 0);
+        var iter = self.dir.iterate();
+        var sum: u64 = 0;
+        var count: u32 = 0;
+        while (iter.next() catch return error.StoreIo) |entry| {
+            if (entry.kind != .file) continue;
+            if (entry.name.len == 0 or entry.name.len >= max_name_bytes) continue;
+            if (!is_owned_filename(entry.name)) continue;
+            const st = self.dir.statFile(entry.name) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return error.StoreIo,
+            };
+            sum = std.math.add(u64, sum, st.size) catch return error.DiskBudgetExceeded;
+            count += 1;
+        }
+        assert(count <= 10_000);
+        return sum;
     }
 
     pub fn write_atomic(self: *FsDirStore, name: []const u8, data: []const u8) t.Error!void {
@@ -102,9 +139,9 @@ pub const FsDirStore = struct {
         try validate_filename(name);
         const total = try sum_const_slices(slices);
         if (self.disk_budget_bytes > 0) {
-            const next = std.math.add(u64, self.tracked_bytes, total) catch
-                return error.DiskBudgetExceeded;
-            if (next > self.disk_budget_bytes) return error.DiskBudgetExceeded;
+            const used = try self.owned_disk_bytes();
+            const peak = std.math.add(u64, used, total) catch return error.DiskBudgetExceeded;
+            if (peak > self.disk_budget_bytes) return error.DiskBudgetExceeded;
         }
         var tmp_buf: [max_name_bytes + 8]u8 = undefined;
         const tmp_name = std.fmt.bufPrint(&tmp_buf, "{s}.tmp", .{name}) catch
@@ -125,7 +162,6 @@ pub const FsDirStore = struct {
         self.dir.rename(tmp_name, name) catch |err| return map_fs_error(err);
         try self.sync_dir();
         self.invalidate_mapping(name);
-        self.tracked_bytes +|= total;
         assert(name.len > 0);
     }
 
@@ -138,7 +174,14 @@ pub const FsDirStore = struct {
         try validate_filename(name);
         if (self.disk_budget_bytes > 0) {
             const end = std.math.add(u64, offset, data.len) catch return error.DiskBudgetExceeded;
-            if (end > self.disk_budget_bytes) return error.DiskBudgetExceeded;
+            const cur = self.file_size(name) catch |err| switch (err) {
+                error.NotFound => @as(u64, 0),
+                else => return err,
+            };
+            const growth = if (end > cur) end - cur else 0;
+            const used = try self.owned_disk_bytes();
+            const peak = std.math.add(u64, used, growth) catch return error.DiskBudgetExceeded;
+            if (peak > self.disk_budget_bytes) return error.DiskBudgetExceeded;
         }
         const file = self.dir.createFile(name, .{
             .truncate = false,
@@ -538,7 +581,9 @@ pub const FaultDirStore = struct {
         self.write_calls += 1;
         const end_u64 = std.math.add(u64, offset, data.len) catch return error.NoSpace;
         if (end_u64 > self.slot_cap) return error.NoSpace;
-        if (self.disk_budget_bytes > 0 and self.total_staged_bytes() + data.len >
+        const cur_len: u64 = if (self.find_staged(name)) |i| self.staged_files[i].len else 0;
+        const growth = if (end_u64 > cur_len) end_u64 - cur_len else 0;
+        if (self.disk_budget_bytes > 0 and self.total_staged_bytes() + growth >
             self.disk_budget_bytes)
         {
             return error.DiskBudgetExceeded;

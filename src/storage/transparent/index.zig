@@ -224,8 +224,9 @@ pub const TransparentIndex = struct {
             self.status = .poisoned;
             return error.CapacityExceeded;
         }
+        if (self.status == .poisoned) return error.IndexUnavailable;
         self.journal_id = journal_id;
-        if (self.status == .poisoned or self.block_count == 0 or self.network == null or
+        if (self.block_count == 0 or self.network == null or
             self.network.? != cat.network or
             !std.mem.eql(u8, &self.genesis_hash, &cat.entries[0].hash))
         {
@@ -245,7 +246,10 @@ pub const TransparentIndex = struct {
             };
             self.unwinds +|= 1;
             if (common < cat.height) {
-                try self.fold_range(cat, common + 1, cat.height, store, io_buf);
+                self.fold_and_maybe_seal(cat, common + 1, cat.height, store, io_buf) catch |err| {
+                    self.status = .poisoned;
+                    return err;
+                };
             } else {
                 self.status = .ready;
             }
@@ -253,9 +257,39 @@ pub const TransparentIndex = struct {
             return .unwound_and_synced;
         }
 
-        try self.fold_range(cat, self.block_count, cat.height, store, io_buf);
+        self.fold_and_maybe_seal(cat, self.block_count, cat.height, store, io_buf) catch |err| {
+            self.status = .poisoned;
+            return err;
+        };
         assert(self.is_synced_with(cat));
         return .appended;
+    }
+
+    fn fold_and_maybe_seal(
+        self: *TransparentIndex,
+        cat: *const catalog.Catalog,
+        start_h: u32,
+        end_h: u32,
+        store: anytype,
+        io_buf: []u8,
+    ) t.Error!void {
+        assert(start_h <= end_h and end_h < self.blocks.len);
+        try self.fold_range(cat, start_h, end_h, store, io_buf);
+        if (@TypeOf(store) != @TypeOf(null) and self.needs_incremental_seal()) {
+            try self.flush_finalized(cat, store, io_buf);
+        }
+        assert(self.is_synced_with(cat));
+    }
+
+    fn needs_incremental_seal(self: *const TransparentIndex) bool {
+        assert(self.tx_count >= self.cut_tx_ord);
+        const tail_txs = self.tx_count - self.cut_tx_ord;
+        const trigger = self.mem_event_count >= self.limits.segment_cut_events or
+            self.undo_count >= self.undo_entries.len / 2 or
+            tail_txs >= self.tail_txids.len / 2 or
+            (self.limits.enable_spent_index and self.mem_spent_count >= self.mem_spents.len / 2);
+        assert(self.mem_event_count <= self.mem_events.len);
+        return trigger;
     }
 
     /// Rebuilds the entire index cleanly from height `0..=cat.height`.
@@ -492,8 +526,25 @@ pub const TransparentIndex = struct {
         if (!self.limits.enable_spent_index) return error.SpentIndexDisabled;
         const tx_ctx = make_txid_reader(self, store);
         const create_ord = (try self.find_tx_ord_by_txid(&create_txid, &tx_ctx)) orelse return null;
+        assert(create_ord < self.tx_count);
+        return self.get_spent_info_by_ord(cat, create_ord, vout, store, io_buf);
+    }
 
-        // Check in-RAM mem_spents first (most recent spends).
+    /// O(segments * log N) spent-outpoint lookup when caller already resolved `create_ord`
+    /// (e.g. via `Archive.lookup_raw` in O(1)), avoiding any linear `txid.log` scan.
+    pub fn get_spent_info_by_ord(
+        self: *const TransparentIndex,
+        cat: *const catalog.Catalog,
+        create_ord: u32,
+        vout: u32,
+        store: anytype,
+        io_buf: []u8,
+    ) t.Error!?t.SpentHit {
+        try self.require_synced(cat);
+        if (!self.limits.enable_spent_index) return error.SpentIndexDisabled;
+        if (create_ord >= self.tx_count) return null;
+        const tx_ctx = make_txid_reader(self, store);
+
         for (self.mem_spents[0..self.mem_spent_count]) |rec| {
             if (rec.create_tx_ord == create_ord and rec.vout == vout) {
                 return try self.build_spent_hit(rec, &tx_ctx);
@@ -507,6 +558,7 @@ pub const TransparentIndex = struct {
                 }
             }
         }
+        assert(create_ord < self.tx_count);
         return null;
     }
 
@@ -916,6 +968,9 @@ pub const TransparentIndex = struct {
         try store.write_atomic(man.manifest_filename, man_bytes);
         try man.prune_orphans(store, m);
 
+        self.blocks[end_h].event_end = 0;
+        self.blocks[end_h].spent_end = 0;
+        self.blocks[end_h].undo_end = 0;
         self.has_cut = true;
         self.cut_height = end_h;
         self.cut_tx_ord = self.tx_count;

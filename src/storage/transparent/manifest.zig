@@ -22,6 +22,15 @@ pub const manifest_filename = "manifest.bin";
 pub const snapshot_filename = "live.snap";
 pub const txid_log_filename = "txid.log";
 
+/// Deterministic cut-height-versioned snapshot filename (`live-XXXXXXXXXX.snap`) so writing a
+/// newer snapshot never overwrites the prior committed manifest's recovery point before commit.
+pub fn snapshot_filename_for(cut_height: u32, buf: *[32]u8) []const u8 {
+    const out = std.fmt.bufPrint(buf, "live-{d:0>10}.snap", .{cut_height}) catch unreachable;
+    assert(out.len == 20);
+    assert(dir_store.is_owned_filename(out));
+    return out;
+}
+
 const manifest_magic = [8]u8{ 'Z', 'I', 'G', 'T', 'M', 'A', 'N', '1' };
 const snapshot_magic = [8]u8{ 'Z', 'I', 'G', 'T', 'L', 'S', 'N', '1' };
 const manifest_version: u32 = 1;
@@ -127,12 +136,14 @@ pub fn write_snapshot(
     var digest: c.Hash = undefined;
     hasher.final(&digest);
 
+    var snap_buf: [32]u8 = undefined;
+    const snap_name = snapshot_filename_for(cut_height, &snap_buf);
     const slices = [_][]const u8{ &hdr, op_raw, ad_raw, coin_raw, addr_raw, &digest };
-    try store.write_atomic_slices(snapshot_filename, &slices);
+    try store.write_atomic_slices(snap_name, &slices);
     return digest;
 }
 
-/// Streams and authenticates `live.snap` directly into `arena` (zero `io_buf` copy).
+/// Streams and authenticates `live-{cut_height}.snap` directly into `arena` (zero `io_buf` copy).
 /// Clears `arena` on any read or digest failure so partial loads are never visible.
 pub fn read_snapshot(
     store: anytype,
@@ -145,8 +156,10 @@ pub fn read_snapshot(
     arena: *live.LiveArena,
 ) t.Error!void {
     assert(arena.op_heads.len > 0 and arena.addr_heads.len > 0);
+    var snap_buf: [32]u8 = undefined;
+    const snap_name = snapshot_filename_for(expected_height, &snap_buf);
     var hdr: [snapshot_header_bytes]u8 = undefined;
-    const got = try store.read_range(snapshot_filename, 0, &hdr);
+    const got = try store.read_range(snap_name, 0, &hdr);
     if (got != snapshot_header_bytes) return error.CorruptIndex;
     const counts = try validate_snapshot_header(
         &hdr,
@@ -166,7 +179,7 @@ pub fn read_snapshot(
     const coin_raw = std.mem.sliceAsBytes(arena.coins[0..counts.coin_used]);
     const addr_raw = std.mem.sliceAsBytes(arena.addrs[0..counts.addr_used]);
     const slices = [_][]u8{ &hdr_copy, op_raw, ad_raw, coin_raw, addr_raw, &stored_digest };
-    try store.read_into_slices(snapshot_filename, &slices);
+    try store.read_into_slices(snap_name, &slices);
 
     var hasher = c.Blake.init(.{ .context = snapshot_personal });
     hasher.update(&hdr_copy);
@@ -446,7 +459,8 @@ pub fn decode_manifest(
     assert(out.segment_count == seg_count);
 }
 
-/// Removes any directory file not named by `m` (orphaned `.tmp` or replaced segments).
+/// Removes any index-owned directory file not named by `m` (orphaned `.tmp`, superseded
+/// snapshots, or replaced segments). Never touches unrelated files in a shared directory.
 pub fn prune_orphans(store: anytype, m: *const Manifest) t.Error!void {
     assert(m.segment_count <= t.max_segments);
     var names: [dir_store.max_fault_files][dir_store.max_name_bytes]u8 = undefined;
@@ -455,6 +469,7 @@ pub fn prune_orphans(store: anytype, m: *const Manifest) t.Error!void {
     var removed: u32 = 0;
     for (0..total) |i| {
         const name = names[i][0..lens[i]];
+        if (!dir_store.is_owned_filename(name)) continue;
         if (is_referenced(m, name)) continue;
         try store.remove(name);
         removed += 1;
@@ -466,7 +481,8 @@ pub fn prune_orphans(store: anytype, m: *const Manifest) t.Error!void {
 fn is_referenced(m: *const Manifest, name: []const u8) bool {
     assert(name.len > 0);
     if (std.mem.eql(u8, name, manifest_filename)) return true;
-    if (std.mem.eql(u8, name, snapshot_filename)) return true;
+    var snap_buf: [32]u8 = undefined;
+    if (std.mem.eql(u8, name, snapshot_filename_for(m.cut_height, &snap_buf))) return true;
     if (std.mem.eql(u8, name, txid_log_filename)) return true;
     var seg_buf: [32]u8 = undefined;
     for (m.segments[0..m.segment_count]) |item| {

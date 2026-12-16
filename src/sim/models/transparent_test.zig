@@ -310,8 +310,11 @@ test "400 real Mainnet blocks: segments, 5-way compaction, utxo_stats parity, or
         try testing.expectEqual(oracle.tx_count, @as(u32, @intCast(txids.len)));
     }
 
-    // Flush finalized suffix, reboot fresh TransparentIndex from FaultDirStore.
+    // Flush finalized suffix, drop both an unrelated user file and an owned orphan segment,
+    // then reboot: unrelated file MUST survive while owned orphan MUST be pruned.
     try idx_rig.idx.flush_finalized(&host_rig.host.catalog, &dir_store, idx_rig.io_buf);
+    try dir_store.write_atomic("wallet.dat", "keep-me");
+    try dir_store.write_atomic("seg-L0-00000999.bin", "stale-seg");
     const reloaded = try IndexRig.create(alloc, limits, 0xdead_beef);
     defer reloaded.destroy(alloc);
     const reload_out = try reloaded.idx.open_and_sync(
@@ -320,6 +323,8 @@ test "400 real Mainnet blocks: segments, 5-way compaction, utxo_stats parity, or
         &dir_store,
         reloaded.io_buf,
     );
+    try testing.expectEqual(@as(u64, 7), try dir_store.file_size("wallet.dat"));
+    try testing.expectError(error.NotFound, dir_store.file_size("seg-L0-00000999.bin"));
     // Must restore from snapshot + append <= 100 hot blocks (NOT full rebuild!).
     try testing.expectEqual(transparent.SyncOutcome.appended, reload_out);
     try testing.expectEqual(@as(u64, 0), reloaded.idx.rebuilds);

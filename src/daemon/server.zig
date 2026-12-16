@@ -266,7 +266,9 @@ const Loop = struct {
         }
     }
 
-    const transparent_io_bytes: usize = 64 * 1024 * 1024; // 64 MiB MAP_NORESERVE I/O scratch
+    // 512 MiB MAP_NORESERVE I/O scratch: zero RSS until touched, safely covers a full
+    // default 4,194,304-event L0 segment (postings + dicts + spents) and 5:1 compaction.
+    const transparent_io_bytes: usize = 512 * 1024 * 1024;
 
     fn open_transparent(self: *Loop, dir: std.fs.Dir, config: Config, salt: u64) !void {
         self.transparent_dir = null;

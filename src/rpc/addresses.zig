@@ -372,6 +372,31 @@ fn query_spent(
     vout: u32,
 ) transparent.Error!?transparent.SpentHit {
     assert(tr.status == .ready);
+    if (!tr.limits.enable_spent_index) return error.SpentIndexDisabled;
+    if (owner.lookup.full) |arch| {
+        const raw_opt = arch.lookup_raw(&owner.host.catalog, txid) catch
+            return error.IndexOutOfSync;
+        const raw = raw_opt orelse return null;
+        if (raw.location.height >= tr.block_count) return error.IndexOutOfSync;
+        const tx_ord = tr.block_tx_start(raw.location.height) + raw.location.tx_index;
+        if (owner.transparent_store) |store| {
+            return tr.get_spent_info_by_ord(
+                &owner.host.catalog,
+                tx_ord,
+                vout,
+                store,
+                owner.transparent_io,
+            );
+        }
+        return tr.get_spent_info_by_ord(
+            &owner.host.catalog,
+            tx_ord,
+            vout,
+            null,
+            owner.transparent_io,
+        );
+    }
+    if (tr.tx_count > 65_536) return error.IndexUnavailable;
     if (owner.transparent_store) |store| {
         return tr.get_spent_info(&owner.host.catalog, txid, vout, store, owner.transparent_io);
     }
