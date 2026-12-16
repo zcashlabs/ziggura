@@ -20,7 +20,7 @@ const rpc = @import("wire/root.zig");
 const json = @import("wire/json.zig");
 
 pub const max_request_addresses: u32 = 32;
-pub const max_rpc_utxos: u32 = 14_000;
+pub const max_rpc_utxos: u32 = 9_000;
 pub const max_rpc_txids: u32 = 60_000;
 pub const max_rpc_deltas: u32 = 16_000;
 pub const max_rpc_mempool: u32 = 4_096;

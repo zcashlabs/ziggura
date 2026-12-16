@@ -283,9 +283,27 @@ pub const TransparentIndex = struct {
 
     fn needs_incremental_seal(self: *const TransparentIndex) bool {
         assert(self.tx_count >= self.cut_tx_ord);
+        const tip_h = self.tip_height() orelse return false;
+        if (tip_h <= t.reorg_depth_max) return false;
+        const eligible_h = tip_h - t.reorg_depth_max;
+        if (self.has_cut and eligible_h <= self.cut_height) return false;
+        if (!self.undo_active or eligible_h < self.undo_base_height) return false;
+        // Check ONLY finalized prefix occupancy at `eligible_h` so busy 100-block hot-tail
+        // activity cannot force repeated synchronous snapshots on every incoming block.
+        const mark = self.blocks[eligible_h];
+        const fin_txs = mark.tx_end - self.cut_tx_ord;
+        const trigger = mark.event_end >= self.limits.segment_cut_events or
+            mark.undo_end >= self.undo_entries.len / 2 or
+            fin_txs >= self.tail_txids.len / 2 or
+            (self.limits.enable_spent_index and mark.spent_end >= self.mem_spents.len / 2);
+        assert(mark.tx_end >= self.cut_tx_ord);
+        return trigger;
+    }
+
+    fn should_seal_backfill(self: *const TransparentIndex) bool {
+        assert(self.tx_count >= self.cut_tx_ord);
         const tail_txs = self.tx_count - self.cut_tx_ord;
         const trigger = self.mem_event_count >= self.limits.segment_cut_events or
-            self.undo_count >= self.undo_entries.len / 2 or
             tail_txs >= self.tail_txids.len / 2 or
             (self.limits.enable_spent_index and self.mem_spent_count >= self.mem_spents.len / 2);
         assert(self.mem_event_count <= self.mem_events.len);
@@ -439,7 +457,10 @@ pub const TransparentIndex = struct {
                 for (unique) |key| {
                     const hit = seg.lookup_dict(&view, key) orelse continue;
                     const posts = try seg.posting_range(&view, hit, tx_lo, tx_hi);
+                    var seg_prev: ?u32 = null;
                     for (posts) |p| {
+                        if (seg_prev != null and seg_prev.? == p.tx_ord) continue;
+                        seg_prev = p.tx_ord;
                         if (raw_count >= ord_scratch.len) return error.ResponseTooLarge;
                         ord_scratch[raw_count] = p.tx_ord;
                         raw_count += 1;
@@ -450,6 +471,7 @@ pub const TransparentIndex = struct {
         for (self.mem_events[0..self.mem_event_count]) |ev| {
             if (ev.tx_ord < tx_lo or ev.tx_ord >= tx_hi) continue;
             if (!contains_addr(unique, ev.key)) continue;
+            if (raw_count > 0 and ord_scratch[raw_count - 1] == ev.tx_ord) continue;
             if (raw_count >= ord_scratch.len) return error.ResponseTooLarge;
             ord_scratch[raw_count] = ev.tx_ord;
             raw_count += 1;
@@ -587,7 +609,7 @@ pub const TransparentIndex = struct {
             try self.apply_block(cat, h, record_undo, store);
             const past_finality = h + t.reorg_depth_max <= end_h;
             if (@TypeOf(store) != @TypeOf(null) and past_finality and
-                self.mem_event_count >= self.limits.segment_cut_events)
+                self.should_seal_backfill())
             {
                 try self.seal_at_current_tip(cat, store, io_buf);
             }

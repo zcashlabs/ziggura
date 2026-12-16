@@ -276,6 +276,7 @@ const Loop = struct {
         if (!config.transparent_index) return;
         const limits = transparent.Limits{
             .enable_spent_index = config.spent_index,
+            .enable_compaction = true,
         };
         const arena_bytes = try transparent.needed_bytes(limits);
         const total = std.mem.alignForward(usize, arena_bytes, 8) + transparent_io_bytes;

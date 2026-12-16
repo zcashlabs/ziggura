@@ -146,10 +146,15 @@ pub const FsDirStore = struct {
         var tmp_buf: [max_name_bytes + 8]u8 = undefined;
         const tmp_name = std.fmt.bufPrint(&tmp_buf, "{s}.tmp", .{name}) catch
             return error.StoreIo;
-        const file = self.dir.createFile(tmp_name, .{
-            .truncate = true,
-            .mode = 0o600,
-        }) catch |err| return map_fs_error(err);
+        self.dir.deleteFile(tmp_name) catch {};
+        const fd = p.openat(self.dir.fd, tmp_name, .{
+            .ACCMODE = .WRONLY,
+            .CREAT = true,
+            .EXCL = true,
+            .CLOEXEC = true,
+            .NOFOLLOW = true,
+        }, 0o600) catch |err| return map_fs_error(err);
+        const file = std.fs.File{ .handle = fd };
         errdefer self.dir.deleteFile(tmp_name) catch {};
         {
             defer file.close();
@@ -183,11 +188,13 @@ pub const FsDirStore = struct {
             const peak = std.math.add(u64, used, growth) catch return error.DiskBudgetExceeded;
             if (peak > self.disk_budget_bytes) return error.DiskBudgetExceeded;
         }
-        const file = self.dir.createFile(name, .{
-            .truncate = false,
-            .read = true,
-            .mode = 0o600,
-        }) catch |err| return map_fs_error(err);
+        const fd = p.openat(self.dir.fd, name, .{
+            .ACCMODE = .RDWR,
+            .CREAT = true,
+            .CLOEXEC = true,
+            .NOFOLLOW = true,
+        }, 0o600) catch |err| return map_fs_error(err);
+        const file = std.fs.File{ .handle = fd };
         defer file.close();
         var written: usize = 0;
         while (written < data.len) {
@@ -412,6 +419,7 @@ pub const FsDirStore = struct {
             if (count >= out.len) break;
             if (entry.kind != .file) continue;
             if (entry.name.len == 0 or entry.name.len >= max_name_bytes) continue;
+            if (!is_owned_filename(entry.name)) continue;
             @memcpy(out[count][0..entry.name.len], entry.name);
             lens[count] = @intCast(entry.name.len);
             count += 1;
