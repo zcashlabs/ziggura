@@ -15,10 +15,11 @@ const admission = @import("../mempool/root.zig").admission;
 const tx_lookup = @import("../storage/root.zig").tx_query;
 const Archive = @import("../storage/root.zig").tx_archive.Archive;
 const Utxos = @import("../state/root.zig").utxo_stats.Stats;
+const mining = @import("mining.zig");
 const regtest = @import("regtest/root.zig");
 
-pub const Error = node.Error || tx_lookup.Error || regtest.CandidateError || admission.Error ||
-    typed_admission.Error || bridge.Error || error{
+pub const Error = node.Error || tx_lookup.Error || regtest.CandidateError || mining.Error ||
+    admission.Error || typed_admission.Error || bridge.Error || error{
     AlreadyConfirmed,
     QueryIndexUnavailable,
     GenerateLimit,
@@ -30,6 +31,7 @@ pub const Memory = struct {
     validation: admission.Workspace,
     typed: typed_admission.Workspace,
     assembly: regtest.Workspace,
+    public_assembly: mining.Workspace,
     raw: [c.max_block]u8,
     generated: [max_generated]c.Hash,
     replay: reorg.Queue,
@@ -49,6 +51,7 @@ pub fn Service(comptime Host: type) type {
         changes: u64,
         replay_failures: u64,
         template_source: ?regtest.TemplateSource,
+        mining_payout: ?mining.Payout,
         utxos: ?*Utxos,
 
         pub fn init(self: *Self, host: *Host, memory: *Memory, seed: u64) Error!void {
@@ -71,6 +74,7 @@ pub fn Service(comptime Host: type) type {
             self.changes = 0;
             self.replay_failures = 0;
             self.template_source = null;
+            self.mining_payout = null;
             self.utxos = null;
             memory.replay.reset();
             self.event_count = 0;
@@ -269,14 +273,39 @@ pub fn Service(comptime Host: type) type {
         pub fn candidate(self: *Self) Error![]const u8 {
             const h = self.host;
             if (h.network != .regtest) return error.PrivateNetworkOnly;
+            return self.candidate_at(0);
+        }
+
+        /// Builds a read-only block template at timestamp `now` for Regtest, Testnet, or Mainnet.
+        pub fn candidate_at(self: *Self, now: u32) Error![]const u8 {
+            const h = self.host;
             try self.refresh();
             const mem = self.memory;
+            const pool = &self.pending.pool;
+            if (h.network != .regtest) {
+                const payout = self.mining_payout orelse return error.MiningAddressRequired;
+                var nonce: [32]u8 = @splat(0);
+                std.mem.writeInt(u64, nonce[0..8], self.salt ^ 0xb727aab5d9a1df90, .little);
+                const bytes = try mining.candidate(
+                    &h.head,
+                    payout,
+                    now,
+                    self.salt,
+                    nonce,
+                    pool,
+                    &h.index,
+                    &mem.public_assembly,
+                    &mem.raw,
+                );
+                assert(bytes.len <= mem.raw.len);
+                assert(self.pending.stamp.same(h.index.stamp));
+                return bytes;
+            }
             const params = regtest.Params{
                 .tag = self.salt,
                 .nonce = self.salt ^ 0xb727aab5d9a1df90,
             };
             const template = if (h.head.modern) &regtest.modern_template else &regtest.template;
-            const pool = &self.pending.pool;
             const bytes = if (self.template_source) |source|
                 try source.build(source.context, &h.head, params, pool, &mem.assembly)
             else

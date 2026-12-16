@@ -842,17 +842,30 @@ test "negative cases: public nets, bad candidates, missing metadata, buffer limi
     defer testing.allocator.free(out_buf);
     var pool = pool_mem.init();
 
-    // Public networks (mainnet, testnet) are strictly rejected for both encode and info.
-    for ([_]rules.Network{ .mainnet, .testnet }) |net| {
-        const pub_chain = try headers.Chain.init(net);
-        var pub_idx = idx_mem.init(pub_chain.tip);
-        const pub_state = try ledger.State.init(net, &pub_idx);
-        try testing.expectError(error.PrivateNetworkOnly, tpl.info(&pub_state, &pool, out_buf));
-        try testing.expectError(
-            error.PrivateNetworkOnly,
-            tpl.encode(&pub_state, @embedFile("../../testdata/mainnet/main-1.bin"), &pool, out_buf),
-        );
-    }
+    // Public networks (mainnet, testnet) now encode getmininginfo and validate real candidates.
+    const main_chain = try headers.Chain.init(.mainnet);
+    var main_idx = idx_mem.init(main_chain.tip);
+    const main_state = try ledger.State.init(.mainnet, &main_idx);
+    const main_info = try tpl.info(&main_state, &pool, out_buf);
+    try testing.expect(std.mem.indexOf(u8, main_info, "\"chain\":\"main\"") != null);
+    const main_tpl = try tpl.encode(
+        &main_state,
+        @embedFile("../../testdata/mainnet/main-1.bin"),
+        &pool,
+        out_buf,
+    );
+    try testing.expect(std.mem.indexOf(u8, main_tpl, "\"height\":1") != null);
+
+    const test_chain = try headers.Chain.init(.testnet);
+    var test_idx = idx_mem.init(test_chain.tip);
+    const test_state = try ledger.State.init(.testnet, &test_idx);
+    const test_info = try tpl.info(&test_state, &pool, out_buf);
+    try testing.expect(std.mem.indexOf(u8, test_info, "\"chain\":\"test\"") != null);
+    // Cross-network candidate (Mainnet block 1 on Testnet parent) must fail closed.
+    try testing.expectError(
+        error.WrongParent,
+        tpl.encode(&test_state, @embedFile("../../testdata/mainnet/main-1.bin"), &pool, out_buf),
+    );
 
     const reg_chain = try headers.Chain.init(.regtest);
     var reg_idx = idx_mem.init(reg_chain.tip);

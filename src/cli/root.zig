@@ -8,6 +8,7 @@ const offline = @import("offline.zig");
 const simulation = @import("simulation.zig");
 
 const history = @import("history.zig");
+const miner = @import("miner.zig");
 const help = @embedFile("usage.txt");
 
 pub fn main() void {
@@ -43,6 +44,10 @@ fn dispatch() !void {
     }
     if (std.mem.eql(u8, operation, "history")) {
         return history.run(allocator, &args, requested orelse session.default_workers(), fast_sync);
+    }
+    if (std.mem.eql(u8, operation, "miner")) {
+        if (fast_sync) return error.InvalidArguments;
+        return miner.run(&args);
     }
     if (std.meta.stringToEnum(chain.Operation, operation)) |op| {
         if (fast_sync and op == .verify) return error.InvalidArguments;

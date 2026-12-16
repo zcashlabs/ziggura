@@ -82,7 +82,7 @@ class Rpc:
 
 @contextlib.contextmanager
 def serve(binary, chain, upstream=0, network="regtest", seeds=(), port=0, discover=False,
-          *, workers=None, startup_limit=LIMIT, propagate=False):
+          *, workers=None, startup_limit=LIMIT, propagate=False, extra_args=()):
     command = [binary]
     if workers is not None:
         command.extend(["--workers", str(workers)])
@@ -91,6 +91,7 @@ def serve(binary, chain, upstream=0, network="regtest", seeds=(), port=0, discov
         command.append("--propagate")
     if discover:
         command.append("--discover")
+    command.extend(map(str, extra_args))
     node = None
     with subprocess.Popen(command, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True) as process:

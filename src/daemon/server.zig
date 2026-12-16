@@ -11,6 +11,7 @@ const archive = @import("../storage/root.zig").tx_archive;
 const utxo = @import("../state/root.zig").utxo_stats;
 const clock = @import("tcp.zig");
 const node = @import("../node/root.zig").host;
+const node_mining = @import("../node/root.zig").mining;
 const rpc = @import("../rpc/root.zig").server;
 const Allocator = std.mem.Allocator;
 const Slots = stream.Slots;
@@ -41,6 +42,8 @@ pub const Config = struct {
     seed_count: u8 = 0,
     discover: bool = false,
     propagate: bool = false,
+    miner_address: ?[]const u8 = null,
+    miner_pq_lock: ?[]const u8 = null,
 
     pub fn parse(args: *std.process.ArgIterator) !Config {
         const peer = args.next() orelse return error.MissingPort;
@@ -56,32 +59,58 @@ pub const Config = struct {
             }
         }
         while (args.next()) |arg| {
-            if (std.mem.eql(u8, arg, "--propagate")) {
-                if (config.propagate) return error.DuplicateOption;
-                config.propagate = true;
-                continue;
-            }
-            if (std.mem.eql(u8, arg, "--discover")) {
-                if (config.discover) return error.DuplicateOption;
-                config.discover = true;
-                continue;
-            }
-            if (config.seed_count == config.seeds.len) return error.SeedLimit;
-            const split = std.mem.indexOfScalar(u8, arg, '@') orelse return error.InvalidSeed;
-            const id = try @import("udp/client.zig").node_id(arg[0..split]);
-            const address = endpoints.parse(arg[split + 1 ..]) catch return error.InvalidSeed;
-            const target = try endpoints.to_peer(address);
-            for (config.seeds[0..config.seed_count]) |known| {
-                if (known.target.eql(target)) return error.DuplicateEndpoint;
-                if (std.mem.eql(u8, &known.id, &id)) return error.DuplicateIdentity;
-            }
-            config.seeds[config.seed_count] = .{ .id = id, .target = target };
-            config.seed_count += 1;
+            if (try config.parse_flag(arg, args)) continue;
+            try config.add_seed(arg);
         }
         try config.validate(config.peer_port, config.rpc_port);
         assert(config.peer_port == 0 or config.peer_port != config.rpc_port);
         assert(config.seed_count <= config.seeds.len);
         return config;
+    }
+
+    fn parse_flag(self: *Config, arg: []const u8, args: *std.process.ArgIterator) !bool {
+        assert(arg.len > 0);
+        if (std.mem.eql(u8, arg, "--propagate")) {
+            if (self.propagate) return error.DuplicateOption;
+            self.propagate = true;
+            return true;
+        }
+        if (std.mem.eql(u8, arg, "--discover")) {
+            if (self.discover) return error.DuplicateOption;
+            self.discover = true;
+            return true;
+        }
+        if (std.mem.eql(u8, arg, "--miner-address")) {
+            if (self.miner_address != null or self.miner_pq_lock != null) {
+                return error.DuplicateOption;
+            }
+            self.miner_address = args.next() orelse return error.MissingAddress;
+            return true;
+        }
+        if (std.mem.eql(u8, arg, "--miner-pq-lock")) {
+            if (self.miner_address != null or self.miner_pq_lock != null) {
+                return error.DuplicateOption;
+            }
+            self.miner_pq_lock = args.next() orelse return error.MissingAddress;
+            return true;
+        }
+        assert(self.seed_count <= self.seeds.len);
+        return false;
+    }
+
+    fn add_seed(self: *Config, arg: []const u8) !void {
+        if (self.seed_count == self.seeds.len) return error.SeedLimit;
+        const split = std.mem.indexOfScalar(u8, arg, '@') orelse return error.InvalidSeed;
+        const id = try @import("udp/client.zig").node_id(arg[0..split]);
+        const address = endpoints.parse(arg[split + 1 ..]) catch return error.InvalidSeed;
+        const target = try endpoints.to_peer(address);
+        for (self.seeds[0..self.seed_count]) |known| {
+            if (known.target.eql(target)) return error.DuplicateEndpoint;
+            if (std.mem.eql(u8, &known.id, &id)) return error.DuplicateIdentity;
+        }
+        self.seeds[self.seed_count] = .{ .id = id, .target = target };
+        self.seed_count += 1;
+        assert(self.seed_count <= self.seeds.len);
     }
 
     fn validate(self: Config, peer: u16, api: u16) !void {
@@ -214,6 +243,7 @@ const Loop = struct {
         const memory = try archive.bind(data[utxo_bytes..], .{});
         self.history = try archive.Archive.init(memory, salt);
         try self.owner.init_with_history(host, &self.state, salt, &self.history);
+        try configure_mining(&self.owner, host.network, config);
         try self.attach_utxos(data[0..utxo_bytes], std.crypto.random.int(u64));
         if (!self.owner.indexed) {
             std.debug.print("Transaction index unavailable. Admission is disabled.\n", .{});
@@ -262,6 +292,21 @@ const Loop = struct {
         ));
     }
 };
+
+fn configure_mining(
+    owner: *service.Production,
+    network: anytype,
+    config: Config,
+) !void {
+    assert(owner.mining_payout == null);
+    if (config.miner_address == null and config.miner_pq_lock == null) return;
+    owner.mining_payout = try node_mining.parse_payout(
+        network,
+        config.miner_address,
+        config.miner_pq_lock,
+    );
+    assert(owner.mining_payout != null);
+}
 
 pub fn run(host: *node.Production, dir: std.fs.Dir, config: Config) !void {
     assert(!host.stopped);
