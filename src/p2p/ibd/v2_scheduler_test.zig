@@ -32,7 +32,8 @@ fn make_regtest_block(
     const hdr_len = w.pos;
     assert(hdr_len == 177);
     const hash = c.sha256d(dst[0..hdr_len]);
-    w.compact(0) catch unreachable;
+    w.compact(1) catch unreachable;
+    w.put(&[_]u8{0} ** 10) catch unreachable;
     return .{ .raw = dst[0..w.pos], .hash = hash };
 }
 

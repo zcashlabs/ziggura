@@ -720,12 +720,11 @@ const Runner = struct {
             };
             if (rd.bytes == 0 and !rd.fin) return true;
             var off: usize = 0;
-            while (off < rd.bytes or (rd.bytes == 0 and rd.fin)) {
-                const fin_here = rd.fin and (off == rd.bytes);
+            while (off < rd.bytes) {
                 const res = cn.exchange.feed_stream_data(
                     sid,
                     cn.rx_chunk[off..rd.bytes],
-                    fin_here,
+                    false,
                     now_ms,
                     source,
                 ) catch {
@@ -738,7 +737,20 @@ const Runner = struct {
                 if (rejected) return true;
                 if (res.consumed == 0) break;
             }
-            if (rd.fin) return true;
+            if (rd.fin) {
+                const res = cn.exchange.feed_stream_data(
+                    sid,
+                    &.{},
+                    true,
+                    now_ms,
+                    source,
+                ) catch {
+                    self.drop_conn(slot, now_ms, false);
+                    return false;
+                };
+                _ = self.handle_v2_event(slot, mux, res.event, arena, now_ms);
+                return true;
+            }
         }
         return true;
     }
@@ -778,7 +790,7 @@ const Runner = struct {
             .blocks_done => |ending| self.engine.on_blocks_done(slot, ending, now_ms),
             .range_unavailable => |ending| {
                 if (!self.engine.on_range_unavailable(slot, ending, now_ms)) {
-                    self.drop_conn(slot, now_ms, false);
+                    self.drop_conn(slot, now_ms, true);
                     return false;
                 }
             },
