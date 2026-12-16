@@ -8,6 +8,7 @@ const net = @import("socket.zig");
 const stream = @import("clients.zig");
 const service = @import("../node/root.zig").service;
 const archive = @import("../storage/root.zig").tx_archive;
+const transparent = @import("../storage/root.zig").transparent;
 const utxo = @import("../state/root.zig").utxo_stats;
 const clock = @import("tcp.zig");
 const node = @import("../node/root.zig").host;
@@ -44,6 +45,10 @@ pub const Config = struct {
     propagate: bool = false,
     miner_address: ?[]const u8 = null,
     miner_pq_lock: ?[]const u8 = null,
+    transparent_index: bool = false,
+    spent_index: bool = false,
+    index_dir: ?[]const u8 = null,
+    index_disk_budget_mb: u64 = 0,
 
     pub fn parse(args: *std.process.ArgIterator) !Config {
         const peer = args.next() orelse return error.MissingPort;
@@ -94,6 +99,34 @@ pub const Config = struct {
             self.miner_pq_lock = args.next() orelse return error.MissingAddress;
             return true;
         }
+        return self.parse_index_flag(arg, args);
+    }
+
+    fn parse_index_flag(self: *Config, arg: []const u8, args: *std.process.ArgIterator) !bool {
+        assert(arg.len > 0);
+        if (std.mem.eql(u8, arg, "--transparent-index")) {
+            if (self.transparent_index) return error.DuplicateOption;
+            self.transparent_index = true;
+            return true;
+        }
+        if (std.mem.eql(u8, arg, "--spent-index")) {
+            if (self.spent_index) return error.DuplicateOption;
+            self.spent_index = true;
+            return true;
+        }
+        if (std.mem.eql(u8, arg, "--index-dir")) {
+            if (self.index_dir != null) return error.DuplicateOption;
+            self.index_dir = args.next() orelse return error.InvalidArguments;
+            return true;
+        }
+        if (std.mem.eql(u8, arg, "--index-disk-budget-mb")) {
+            if (self.index_disk_budget_mb != 0) return error.DuplicateOption;
+            const raw = args.next() orelse return error.InvalidArguments;
+            const mb = try std.fmt.parseUnsigned(u64, raw, 10);
+            if (mb == 0) return error.InvalidArguments;
+            self.index_disk_budget_mb = mb;
+            return true;
+        }
         assert(self.seed_count <= self.seeds.len);
         return false;
     }
@@ -115,6 +148,9 @@ pub const Config = struct {
 
     fn validate(self: Config, peer: u16, api: u16) !void {
         if (peer != 0 and peer == api) return error.ConflictingPorts;
+        if (self.spent_index and !self.transparent_index) return error.InvalidArguments;
+        const has_idx_opt = self.index_dir != null or self.index_disk_budget_mb != 0;
+        if (has_idx_opt and !self.transparent_index) return error.InvalidArguments;
         if (self.upstream) |address| {
             if (address.eql(net.address(peer)) or address.eql(net.address(api))) {
                 return error.SelfConnection;
@@ -159,6 +195,10 @@ const Loop = struct {
     owner: service.Production,
     history: archive.Archive,
     utxos: utxo.Stats,
+    transparent_idx: transparent.TransparentIndex,
+    transparent_store: transparent.FsDirStore,
+    transparent_dir: ?std.fs.Dir,
+    transparent_map: ?[]align(std.heap.page_size_min) u8,
     slots: Slots,
     udp: datagram.Endpoint,
     timer: std.time.Timer,
@@ -226,6 +266,73 @@ const Loop = struct {
         }
     }
 
+    // 512 MiB MAP_NORESERVE I/O scratch: zero RSS until touched, safely covers a full
+    // default 4,194,304-event L0 segment (postings + dicts + spents) and 5:1 compaction.
+    const transparent_io_bytes: usize = 512 * 1024 * 1024;
+
+    fn open_transparent(self: *Loop, dir: std.fs.Dir, config: Config, salt: u64) !void {
+        self.transparent_dir = null;
+        self.transparent_map = null;
+        if (!config.transparent_index) return;
+        const limits = transparent.Limits{
+            .enable_spent_index = config.spent_index,
+            .enable_compaction = true,
+        };
+        const arena_bytes = try transparent.needed_bytes(limits);
+        const total = std.mem.alignForward(usize, arena_bytes, 8) + transparent_io_bytes;
+        const mapped = try p.mmap(
+            null,
+            total,
+            p.PROT.READ | p.PROT.WRITE,
+            reserve_flags,
+            -1,
+            0,
+        );
+        errdefer p.munmap(mapped);
+
+        const idx_dir = if (config.index_dir) |custom_path|
+            try std.fs.cwd().makeOpenPath(custom_path, .{ .iterate = true })
+        else
+            try dir.makeOpenPath(".ziggura-transparent", .{ .iterate = true });
+        errdefer {
+            var d = idx_dir;
+            d.close();
+        }
+        const budget = std.math.mul(u64, config.index_disk_budget_mb, 1024 * 1024) catch
+            return error.InvalidArguments;
+        const backing = try transparent.bind(mapped[0..arena_bytes], limits);
+        self.transparent_idx = try transparent.TransparentIndex.init(backing, limits, salt);
+        self.transparent_store = transparent.FsDirStore.init(idx_dir, budget);
+        self.transparent_dir = idx_dir;
+        self.transparent_map = mapped;
+
+        const io_off = std.mem.alignForward(usize, arena_bytes, 8);
+        self.owner.attach_transparent(
+            &self.transparent_idx,
+            &self.transparent_store,
+            mapped[io_off..][0..transparent_io_bytes],
+        );
+        if (self.transparent_idx.status != .ready) {
+            std.debug.print("Transparent index unavailable for this chain.\n", .{});
+        }
+        assert(self.transparent_map != null);
+    }
+
+    fn close_transparent(self: *Loop) void {
+        if (self.transparent_map == null) return;
+        assert(self.transparent_dir != null);
+        if (!self.owner.host.stopped) self.owner.flush_transparent();
+        self.owner.transparent = null;
+        self.owner.transparent_store = null;
+        self.owner.transparent_io = &.{};
+        self.transparent_store.deinit();
+        if (self.transparent_dir) |*d| d.close();
+        self.transparent_dir = null;
+        if (self.transparent_map) |m| p.munmap(m);
+        self.transparent_map = null;
+        assert(self.transparent_map == null);
+    }
+
     fn run(self: *Loop, host: *node.Production, dir: std.fs.Dir, config: Config) !void {
         // Reserve virtual address space once. Only bucket heads and the
         // prefix of entries needed by the selected chain are written.
@@ -245,6 +352,8 @@ const Loop = struct {
         try self.owner.init_with_history(host, &self.state, salt, &self.history);
         try configure_mining(&self.owner, host.network, config);
         try self.attach_utxos(data[0..utxo_bytes], std.crypto.random.int(u64));
+        try self.open_transparent(dir, config, std.crypto.random.int(u64));
+        defer self.close_transparent();
         if (!self.owner.indexed) {
             std.debug.print("Transaction index unavailable. Admission is disabled.\n", .{});
         }

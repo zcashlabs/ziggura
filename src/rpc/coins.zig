@@ -34,6 +34,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const c = @import("../common/root.zig").codec;
 const tx = @import("../chain/root.zig").transaction;
+const chain_addr = @import("../chain/root.zig").address;
 const rules = @import("../chain/root.zig").rules;
 const idx = @import("../state/root.zig").index;
 const catalog = @import("../storage/root.zig").catalog;
@@ -46,17 +47,10 @@ const json = @import("wire/json.zig");
 
 const Op = script_vm.Op;
 
-const mainnet_p2pkh_prefix = [2]u8{ 0x1c, 0xb8 };
-const mainnet_p2sh_prefix = [2]u8{ 0x1c, 0xbd };
-const testnet_p2pkh_prefix = [2]u8{ 0x1d, 0x25 };
-const testnet_p2sh_prefix = [2]u8{ 0x1c, 0xba };
-
-const b58_alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-const max_base58_addr_bytes: u32 = 40;
+const max_base58_addr_bytes: u32 = chain_addr.max_base58_addr_bytes;
 const hex_lower = "0123456789abcdef";
 
 comptime {
-    assert(b58_alphabet.len == 58);
     assert(v7.tx_version == 7);
     assert(script_vm.max_script_size == 10_000);
     assert(script_vm.max_element_size == 520);
@@ -337,27 +331,19 @@ fn write_script_pub_key(
 
 fn classify_script(script: []const u8) ScriptInfo {
     assert(script.len <= c.max_block);
-    if (script.len == 25 and
-        script[0] == Op.dup and
-        script[1] == Op.hash160 and
-        script[2] == 0x14 and
-        script[23] == Op.equalverify and
-        script[24] == Op.checksig)
-    {
-        return .{ .kind = .pubkeyhash, .hash160 = script[3..23].* };
-    }
-    if (script.len == 23 and
-        script[0] == Op.hash160 and
-        script[1] == 0x14 and
-        script[22] == Op.equal)
-    {
-        return .{ .kind = .scripthash, .hash160 = script[2..22].* };
+    if (chain_addr.classify_legacy_script(script)) |key| {
+        const legacy = key.to_legacy();
+        const kind: ScriptType = if (legacy.kind == @intFromEnum(chain_addr.AddrKind.p2pkh))
+            .pubkeyhash
+        else
+            .scripthash;
+        assert(kind == .pubkeyhash or kind == .scripthash);
+        return .{ .kind = kind, .hash160 = legacy.hash };
     }
     if (is_p2pk(script)) return .{ .kind = .pubkey };
     if (is_nulldata(script)) return .{ .kind = .nulldata };
     if (is_multisig(script)) return .{ .kind = .multisig };
-    assert(script.len != 23 or script[0] != Op.hash160 or script[1] != 0x14 or
-        script[22] != Op.equal);
+    assert(chain_addr.classify_legacy_script(script) == null);
     return .{ .kind = .nonstandard };
 }
 
@@ -466,46 +452,10 @@ pub fn encode_transparent_address(
     out: *[max_base58_addr_bytes]u8,
 ) []const u8 {
     assert(kind == .pubkeyhash or kind == .scripthash);
-    const prefix = if (kind == .pubkeyhash)
-        (if (network == .mainnet) mainnet_p2pkh_prefix else testnet_p2pkh_prefix)
-    else
-        (if (network == .mainnet) mainnet_p2sh_prefix else testnet_p2sh_prefix);
-
-    var payload: [26]u8 = undefined;
-    payload[0] = prefix[0];
-    payload[1] = prefix[1];
-    @memcpy(payload[2..22], &hash160);
-    const checksum = c.sha256d(payload[0..22]);
-    @memcpy(payload[22..26], checksum[0..4]);
-
-    var digits: [max_base58_addr_bytes]u8 = @splat(0);
-    var digits_len: usize = 0;
-    for (payload) |byte| {
-        var carry: u32 = byte;
-        var j: usize = 0;
-        while (j < digits_len or carry != 0) : (j += 1) {
-            assert(j < digits.len);
-            const acc: u32 = @as(u32, digits[j]) * 256 + carry;
-            digits[j] = @intCast(acc % 58);
-            carry = acc / 58;
-        }
-        if (j > digits_len) digits_len = j;
-    }
-
-    var written: usize = 0;
-    for (payload) |byte| {
-        if (byte != 0) break;
-        out[written] = '1';
-        written += 1;
-    }
-    var k = digits_len;
-    while (k > 0) {
-        k -= 1;
-        out[written] = b58_alphabet[digits[k]];
-        written += 1;
-    }
-    assert(written >= 34 and written <= 36);
-    return out[0..written];
+    const addr_kind: chain_addr.AddrKind = if (kind == .pubkeyhash) .p2pkh else .p2sh;
+    const encoded = chain_addr.encode_base58(network, addr_kind, hash160, out);
+    assert(encoded.len >= 34 and encoded.len <= 36);
+    return encoded;
 }
 
 // =============================================================================

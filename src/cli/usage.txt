@@ -24,7 +24,8 @@ ziggura 0.1.0-dev    local research node
   simulate SEED [CASES]            replay selected network and crash cases
   powercut SEED [STEPS]            test reordered, short and failed disk operations
   daemon NETWORK LOG PORT RPC_PORT [DURATION_MS [TCP_PEER [QUIC_ID@PEER ...]]]
-    options after TCP_PEER          --discover, --propagate, --miner-address ADDR, --miner-pq-lock HEX
+    options after TCP_PEER          --discover, --propagate, --miner-address ADDR, --miner-pq-lock HEX,
+                                    --transparent-index, --spent-index, --index-dir PATH, --index-disk-budget-mb N
   init NETWORK LOG                 create a new chain at genesis
   status NETWORK LOG               reopen and verify the selected chain
   import NETWORK LOG BLOCK...      verify and commit from raw block files

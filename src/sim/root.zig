@@ -31,5 +31,6 @@ test {
     _ = property;
     _ = quic;
     _ = @import("models/checkpoint_dst_test.zig");
+    _ = @import("models/transparent_test.zig");
     _ = @import("quic/swarm.zig");
 }

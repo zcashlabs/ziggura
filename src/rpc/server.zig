@@ -7,6 +7,7 @@ const c = @import("../common/root.zig").codec;
 const rpc = @import("wire/root.zig");
 const query = @import("query/root.zig");
 const control = @import("control/root.zig");
+const addresses = @import("addresses.zig");
 const coins = @import("coins.zig");
 const subtrees = @import("subtrees.zig");
 const inventory = @import("pool.zig");
@@ -69,6 +70,7 @@ pub const Workspace = struct {
     reader: query.Workspace,
     pool: inventory.Workspace,
     control_work: control.Workspace,
+    address_work: addresses.Workspace,
     unconfirmed: block_tx.BlockTx,
     response_json: [rpc.max_server_json_bytes]u8,
 
@@ -216,16 +218,37 @@ pub const Workspace = struct {
     ) Response {
         assert(owner.pending.stamp.same(owner.host.index.stamp));
         assert(!owner.host.stopped);
+        return switch (call.*) {
+            .gettxout,
+            .getbestblockheightandhash,
+            .z_getsubtreesbyindex,
+            => self.dispatch_state(owner, call),
+            .getaddressbalance,
+            .getaddressutxos,
+            .getaddresstxids,
+            .getaddressdeltas,
+            .getaddressmempool,
+            .getspentinfo,
+            => self.dispatch_address(owner, call),
+            else => self.dispatch_stats(owner, call, now, peers),
+        };
+    }
+
+    fn dispatch_stats(
+        self: *Workspace,
+        owner: anytype,
+        call: *const rpc.ControlCall,
+        now: u32,
+        peers: []const rpc.PeerInfo,
+    ) Response {
+        assert(owner.pending.stamp.same(owner.host.index.stamp));
+        assert(!owner.host.stopped);
         const head = &owner.host.head;
         const cat = &owner.host.catalog;
         const win = if (owner.indexed) &owner.lookup.window else null;
         const full = if (owner.indexed) owner.lookup.full else null;
         const dst = &self.response_json;
         return switch (call.*) {
-            .gettxout,
-            .getbestblockheightandhash,
-            .z_getsubtreesbyindex,
-            => self.dispatch_state(owner, call),
             .getdifficulty => blk: {
                 const diff = control.difficulty_at(head, now) catch |err|
                     break :blk .{ .failure = control.to_rpc_error(err) };
@@ -274,6 +297,7 @@ pub const Workspace = struct {
                 ) catch |err| break :blk .{ .failure = control.to_rpc_error(err) };
                 break :blk .{ .value = .{ .network_info = out } };
             },
+            else => unreachable,
         };
     }
 
@@ -319,6 +343,27 @@ pub const Workspace = struct {
             },
             else => unreachable,
         };
+    }
+
+    fn dispatch_address(
+        self: *Workspace,
+        owner: anytype,
+        call: *const rpc.ControlCall,
+    ) Response {
+        assert(!owner.host.stopped);
+        assert(owner.pending.stamp.same(owner.host.index.stamp));
+        const buf = &self.response_json;
+        const result: addresses.Error![]const u8 = switch (call.*) {
+            .getaddressbalance => |p| addresses.encode_balance(&self.address_work, owner, p, buf),
+            .getaddressutxos => |p| addresses.encode_utxos(&self.address_work, owner, p, buf),
+            .getaddresstxids => |p| addresses.encode_txids(&self.address_work, owner, p, buf),
+            .getaddressdeltas => |p| addresses.encode_deltas(&self.address_work, owner, p, buf),
+            .getaddressmempool => |p| addresses.encode_mempool(&self.address_work, owner, p, buf),
+            .getspentinfo => |p| addresses.encode_spent_info(owner, p, buf),
+            else => unreachable,
+        };
+        const out = result catch |err| return .{ .failure = addresses.to_rpc_error(err) };
+        return .{ .value = .{ .address_result = out } };
     }
 
     fn template(self: *Workspace, owner: anytype, call: *const rpc.Call, now: u32) Response {

@@ -18,6 +18,7 @@ pub const max_params: u32 = 4;
 pub const max_work_id_bytes: u32 = 128;
 pub const max_submit_params_bytes: u32 = 256;
 pub const max_template_request_bytes: u32 = 4_096;
+pub const max_address_request_bytes: u32 = 4_096;
 pub const max_generate_blocks: u32 = 10_000;
 /// Maximum `getblockstats` stat-filter elements allowed in `[target, [stats...]]` under
 /// `rpc_wire_json.max_container_items` (32 total container items: 2 outer + 30 inner).
@@ -183,7 +184,7 @@ pub const Call = union(Method) {
     getmininginfo: void,
 };
 
-/// Authenticated local owner control and chain-statistics RPC methods.
+/// Authenticated local owner control, chain-statistics, and transparent-index RPC methods.
 pub const ControlMethod = enum(u8) {
     getdifficulty,
     getblockstats,
@@ -194,16 +195,22 @@ pub const ControlMethod = enum(u8) {
     gettxout,
     getbestblockheightandhash,
     z_getsubtreesbyindex,
+    getaddressbalance,
+    getaddressutxos,
+    getaddresstxids,
+    getaddressdeltas,
+    getaddressmempool,
+    getspentinfo,
 
     pub fn name(self: ControlMethod) []const u8 {
-        comptime assert(std.meta.fields(ControlMethod).len == 9);
+        comptime assert(std.meta.fields(ControlMethod).len == 15);
         const result = @tagName(self);
         assert(result.len >= 8);
         return result;
     }
 
     pub fn parse(text: []const u8) ?ControlMethod {
-        comptime assert(std.meta.fields(ControlMethod).len == 9);
+        comptime assert(std.meta.fields(ControlMethod).len == 15);
         if (text.len < 8 or text.len > 25) return null;
         inline for (std.meta.fields(ControlMethod)) |field| {
             if (std.mem.eql(u8, text, field.name)) {
@@ -343,6 +350,12 @@ pub const ControlCall = union(ControlMethod) {
     gettxout: GetTxOutParams,
     getbestblockheightandhash: void,
     z_getsubtreesbyindex: GetSubtreesParams,
+    getaddressbalance: []const u8,
+    getaddressutxos: []const u8,
+    getaddresstxids: []const u8,
+    getaddressdeltas: []const u8,
+    getaddressmempool: []const u8,
+    getspentinfo: []const u8,
 };
 
 /// Unified endpoint call covering both core (`Call`) and local control (`ControlCall`) RPCs.
@@ -437,7 +450,27 @@ pub fn decode_control_call(
         .z_getsubtreesbyindex => .{
             .z_getsubtreesbyindex = try decode_z_getsubtreesbyindex(&args),
         },
+        .getaddressbalance => .{ .getaddressbalance = try decode_address_param(&args, false) },
+        .getaddressutxos => .{ .getaddressutxos = try decode_address_param(&args, false) },
+        .getaddresstxids => .{ .getaddresstxids = try decode_address_param(&args, false) },
+        .getaddressdeltas => .{ .getaddressdeltas = try decode_address_param(&args, false) },
+        .getaddressmempool => .{ .getaddressmempool = try decode_address_param(&args, false) },
+        .getspentinfo => .{ .getspentinfo = try decode_address_param(&args, true) },
     };
+}
+
+fn decode_address_param(args: *const ArgList, object_only: bool) ParamError![]const u8 {
+    assert(args.count <= max_params);
+    if (args.count != 1) return error.InvalidParams;
+    const span = args.items[0];
+    if (object_only) {
+        if (span.kind != .object) return error.InvalidParams;
+    } else if (span.kind != .object and span.kind != .string) {
+        return error.InvalidParams;
+    }
+    if (span.raw.len > max_address_request_bytes) return error.ParamsTooLarge;
+    assert(span.raw.len >= 2);
+    return span.raw;
 }
 
 fn parse_arg_list(params_span: ?json.Span) ParamError!ArgList {
@@ -1038,6 +1071,16 @@ fn write_control_call_params(w: *json.Writer, call: ControlCall) json.Error!void
                 try w.put_byte(',');
                 try w.put_int(u16, lim);
             }
+        },
+        .getaddressbalance,
+        .getaddressutxos,
+        .getaddresstxids,
+        .getaddressdeltas,
+        .getaddressmempool,
+        .getspentinfo,
+        => |raw| {
+            if (raw.len > max_address_request_bytes) return error.LimitExceeded;
+            try w.put_raw(raw);
         },
     }
     try w.put_byte(']');

@@ -374,7 +374,28 @@ pub const Reply = union(enum) {
     height_and_hash: []const u8,
     /// Server-produced canonical JSON object for `z_getsubtreesbyindex` ONLY.
     subtrees: []const u8,
+    /// Server-produced canonical JSON object or array for `getaddress*` / `getspentinfo`.
+    address_result: []const u8,
 };
+
+/// Validates that `raw` is a single bounded, canonical server-produced RFC 8259 JSON object
+/// or array with no leading/trailing whitespace and bounded nesting/item count.
+pub fn validate_server_json_value(raw: []const u8) json.Error!void {
+    if (raw.len < 2) return error.MalformedJson;
+    if (raw.len > max_server_json_bytes) return error.LimitExceeded;
+    const is_obj = raw[0] == '{' and raw[raw.len - 1] == '}';
+    const is_arr = raw[0] == '[' and raw[raw.len - 1] == ']';
+    if (!is_obj and !is_arr) return error.MalformedJson;
+    var sc = try json.Scanner.init(raw);
+    const span = try sc.scan_value_bounded(json.max_scan_items);
+    try sc.expect_eof();
+    if ((is_obj and span.kind != .object) or (is_arr and span.kind != .array)) {
+        return error.MalformedJson;
+    }
+    if (span.raw.len != raw.len) return error.MalformedJson;
+    assert(sc.pos == raw.len);
+    assert(is_obj or is_arr);
+}
 
 /// Validates that `raw` is a single bounded, canonical server-produced RFC 8259 JSON object
 /// with no leading/trailing whitespace, no trailing tokens, and bounded nesting/item count.
@@ -557,6 +578,10 @@ fn write_reply_value(w: *json.Writer, reply: Reply) Error!void {
         .height_and_hash,
         .subtrees,
         => |raw_obj| try write_validated_server_object(w, raw_obj),
+        .address_result => |raw_val| {
+            try validate_server_json_value(raw_val);
+            try w.put_raw(raw_val);
+        },
     }
     assert(w.pos > before);
     assert(w.pos <= w.bytes.len);
