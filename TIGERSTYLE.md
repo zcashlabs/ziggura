@@ -27,8 +27,8 @@ Every rule in this table is enforced automatically on every `tools/zig build che
 | Dynamic heap | `std.heap.*` restricted to `startup` files only (all core memory is static or caller-owned) | `tools/lint/discipline.zig` |
 | Layer DAG | Strict 17-layer acyclic DAG; cross-layer imports MUST go through `<layer>/root.zig` | `tools/lint/architecture.zig` |
 | Formatting | `zig fmt --check` clean | `build.zig` |
-| Debug stack frames | Max project function stack frame `< 192 KiB` (`196,608` B) in Debug builds | `tools/lint/stack_check.py` |
-| Determinism | Debug and ReleaseSafe produce bit-for-bit identical simulator transcripts | `tools/check.py` |
+| Debug stack frames | Max project function stack frame `< 192 KiB` (`196,608` B) in Debug builds | `tools/lint/stack_check.zig` |
+| Determinism | Debug and ReleaseSafe produce bit-for-bit identical simulator transcripts | `tools/check.zig` |
 
 ---
 
@@ -115,14 +115,12 @@ Before committing or opening a PR:
 # 1. Style, formatting, architecture DAG, discipline, unit tests, audit, and 12 traces
 tools/zig build check -Doptimize=ReleaseSafe -j4 --summary all
 
-# 2. Full verification driver: Debug + ReleaseSafe stack check (< 192 KiB) and determinism
-python3 tools/check.py --jobs 4
+# 2. Full verification driver: Debug + ReleaseSafe stack check (< 192 KiB), audit, and determinism
+tools/zig build verify -- --jobs 4
 
 # 3. Cross-compile check (ARM64)
 tools/zig build -Dtarget=aarch64-linux-gnu -Doptimize=ReleaseSafe -j4
 
 # 4. Core CLI & node E2E tests
-python3 -B -m tools.tests.node.early_history_test --bin .lab/check-release/bin/ziggura
-python3 -B -m tools.tests.node.daemon_test --bin .lab/check-release/bin/ziggura
-python3 -B -m tools.tests.network.pin_test --bin .lab/check-release/bin/ziggura
+tools/zig build e2e -- --bin .lab/check-release/bin/ziggura all
 ```
