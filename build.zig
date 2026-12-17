@@ -32,6 +32,74 @@ pub fn build(b: *std.Build) void {
     verify.dependOn(&audit.step);
     verify.dependOn(traces(b, node));
     index_load(b, target, optimize);
+    zig_tools(b);
+}
+
+fn zig_tools(b: *std.Build) void {
+    const host = b.graph.host;
+    const count_prefix_mod = b.createModule(.{
+        .root_source_file = b.path("tools/audit/count_prefix.zig"),
+        .optimize = .ReleaseSafe,
+        .target = host,
+    });
+
+    const stack_exe = b.addExecutable(.{
+        .name = "stack-check",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/lint/stack_check.zig"),
+            .optimize = .ReleaseSafe,
+            .target = host,
+        }),
+    });
+    const stack_run = b.addRunArtifact(stack_exe);
+    if (b.args) |args| stack_run.addArgs(args);
+    b.step("stack-check", "Check x86-64 Debug stack frame bounds (< 192 KiB)").dependOn(&stack_run.step);
+
+    const prefix_exe = b.addExecutable(.{
+        .name = "count-prefix",
+        .root_module = count_prefix_mod,
+    });
+    const prefix_run = b.addRunArtifact(prefix_exe);
+    if (b.args) |args| prefix_run.addArgs(args);
+    b.step("count-prefix", "Run independent Mainnet Sprout prefix oracle").dependOn(&prefix_run.step);
+
+    const e2e_exe = b.addExecutable(.{
+        .name = "e2e",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/e2e/main.zig"),
+            .optimize = .ReleaseSafe,
+            .target = host,
+            .imports = &.{.{ .name = "count_prefix", .module = count_prefix_mod }},
+        }),
+    });
+    const e2e_run = b.addRunArtifact(e2e_exe);
+    if (b.args) |args| e2e_run.addArgs(args);
+    b.step("e2e", "Run native Zig node and network E2E suites").dependOn(&e2e_run.step);
+
+    const verify_exe = b.addExecutable(.{
+        .name = "verify-driver",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/check.zig"),
+            .optimize = .ReleaseSafe,
+            .target = host,
+            .imports = &.{.{ .name = "count_prefix", .module = count_prefix_mod }},
+        }),
+    });
+    const verify_run = b.addRunArtifact(verify_exe);
+    if (b.args) |args| verify_run.addArgs(args);
+    b.step("verify", "Run full ReleaseSafe+Debug stack check, audit, and determinism driver").dependOn(&verify_run.step);
+
+    const diff_exe = b.addExecutable(.{
+        .name = "diff-zakura",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/fuzz/diff_zakura.zig"),
+            .optimize = .ReleaseSafe,
+            .target = host,
+        }),
+    });
+    const diff_run = b.addRunArtifact(diff_exe);
+    if (b.args) |args| diff_run.addArgs(args);
+    b.step("diff-zakura", "Run differential consensus fuzzer against sibling ../zakura").dependOn(&diff_run.step);
 }
 
 fn style_checks(b: *std.Build) *std.Build.Step {
