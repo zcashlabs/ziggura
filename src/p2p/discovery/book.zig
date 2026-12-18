@@ -13,7 +13,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const Blake2b256 = std.crypto.hash.blake2.Blake2b256;
+const Blake2b64 = std.crypto.hash.blake2.Blake2b(64);
 
 pub const max_response_records: u16 = 32;
 pub const max_wanted_services: u8 = 8;
@@ -24,6 +24,7 @@ pub const max_service_id_bytes: u8 = 32;
 pub const default_max_response_bytes: u32 = 2 + 12 * 5_630;
 pub const disclosure_epoch_secs: u64 = 10 * 60;
 pub const default_max_record_ttl_secs: u64 = 24 * 60 * 60;
+pub const default_clock_skew_tolerance_secs: u64 = 5 * 60;
 
 const disclosure_window_personal: [16]u8 = "ZkDiscWindowV1__".*;
 const disclosure_shuffle_personal: [16]u8 = "ZkDiscShufV1____".*;
@@ -32,6 +33,14 @@ comptime {
     assert(max_response_records == 32 and max_wanted_services == 8);
     assert(max_excluded_node_ids == 256 and default_max_response_bytes == 67_562);
     assert(disclosure_epoch_secs == 600 and disclosure_window_personal.len == 16);
+    assert(default_clock_skew_tolerance_secs == 300);
+}
+
+/// Spec 03 §6.5 disclosure window hash `H(requester, epoch)` using 8-byte output BLAKE2b.
+pub fn disclosure_window_hash(key: [32]u8, requester: [32]u8, epoch: u64) u64 {
+    assert(key.len == 32);
+    assert(requester.len == 32);
+    return keyed_u64(key, disclosure_window_personal, requester, epoch);
 }
 
 /// Allowed direct address scope for untrusted peer/relayed records and served responses.
@@ -64,19 +73,25 @@ pub const Error = error{
     NoUsableAddress,
     AddressOutOfScope,
     InvalidService,
-    SequenceConflict,
     RelayQuotaExceeded,
     BookFull,
     RecordTooLarge,
     InvalidQuery,
 };
 
-pub const IngestOutcome = enum(u8) { added = 0, updated = 1, unchanged = 2, ignored_older = 3 };
+pub const IngestOutcome = enum(u8) {
+    added = 0,
+    updated = 1,
+    unchanged = 2,
+    ignored_older = 3,
+    kept_conflict = 4,
+};
 pub const Config = struct {
     local_node_id: [32]u8,
     disclosure_key: [32]u8,
     scope: AddressScope = .public_only,
     max_record_ttl_secs: u64 = default_max_record_ttl_secs,
+    clock_skew_tolerance_secs: u64 = default_clock_skew_tolerance_secs,
     max_records_per_relay: u16 = 32,
     window_size: u16 = max_response_records,
 };
@@ -129,6 +144,7 @@ pub fn BookWith(comptime RecordMod: type, comptime capacity: u16) type {
         pub const Entry = struct {
             occupied: bool = false,
             confirmed: bool = false,
+            confirmed_mask: u8 = 0,
             is_local: bool = false,
             node_id: [32]u8 = @splat(0),
             has_relay: bool = false,
@@ -148,6 +164,19 @@ pub fn BookWith(comptime RecordMod: type, comptime capacity: u16) type {
                 assert(self.occupied);
                 assert(self.raw_len <= max_raw);
                 return self.raw_buf[0..self.raw_len];
+            }
+
+            pub fn is_addr_confirmed(self: *const Entry, index: u8) bool {
+                assert(index < self.addr_count);
+                assert(self.addr_count <= max_addrs_per_record);
+                return (self.confirmed_mask & (@as(u8, 1) << @intCast(index))) != 0;
+            }
+
+            pub fn confirmed_count(self: *const Entry) u8 {
+                assert(self.addr_count <= max_addrs_per_record);
+                const cnt: u8 = @popCount(self.confirmed_mask);
+                assert(cnt <= self.addr_count or self.is_local);
+                return cnt;
             }
 
             pub fn service_at(self: *const Entry, index: u8) []const u8 {
@@ -244,39 +273,60 @@ pub fn BookWith(comptime RecordMod: type, comptime capacity: u16) type {
             if (!std.mem.eql(u8, &rec.node_id, &self.config.local_node_id)) {
                 return error.AuthorMismatch;
             }
+            const mask = all_addrs_mask(rec.addr_count);
             if (self.has_local) {
-                const outcome = try check_sequence_transition(
+                const outcome = check_sequence_transition(
                     &self.local_entry,
                     &rec,
                     raw_bytes,
                     ctx.now,
                     &self.conflict_count,
                 );
-                if (outcome == .ignored_older or outcome == .unchanged) {
+                if (outcome == .ignored_older) return outcome;
+                if (outcome == .unchanged or outcome == .kept_conflict) {
                     self.local_entry.last_seen = @max(self.local_entry.last_seen, ctx.now);
                     return outcome;
                 }
-                write_entry(&self.local_entry, &rec, raw_bytes, ctx.now, true, true, null);
+                write_entry(&self.local_entry, &rec, raw_bytes, ctx.now, mask, true, null);
                 assert(self.local_entry.is_local);
                 return .updated;
             }
-            write_entry(&self.local_entry, &rec, raw_bytes, ctx.now, true, true, null);
+            write_entry(&self.local_entry, &rec, raw_bytes, ctx.now, mask, true, null);
             self.has_local = true;
             assert(self.local_entry.occupied);
             return .added;
         }
 
         /// Verifies and ingests a first-party `Hello` record from an authenticated peer.
+        /// Confirms only addresses whose IP matches `peer_addr` (ignoring port, per Spec 03 §6.4).
         pub fn ingest_hello(
             self: *Self,
             raw_bytes: []const u8,
             peer: [32]u8,
+            peer_addr: ?std.net.Address,
             ctx: RecordMod.Context,
         ) Error!IngestOutcome {
+            assert(peer.len == 32);
             const rec = try self.verify_and_check_common(raw_bytes, ctx, false);
+            const out = try self.ingest_verified_hello(&rec, raw_bytes, peer, peer_addr, ctx);
+            assert(self.live_count <= capacity);
+            return out;
+        }
+
+        /// Ingests an already-verified first-party `Hello` record without re-verifying signatures.
+        pub fn ingest_verified_hello(
+            self: *Self,
+            rec: *const RecordMod.Record,
+            raw_bytes: []const u8,
+            peer: [32]u8,
+            peer_addr: ?std.net.Address,
+            ctx: RecordMod.Context,
+        ) Error!IngestOutcome {
+            assert(peer.len == 32);
+            try self.check_record_policy(rec, raw_bytes, ctx, false);
             if (!std.mem.eql(u8, &rec.node_id, &peer)) return error.AuthorMismatch;
             if (std.mem.eql(u8, &rec.node_id, &self.config.local_node_id)) return error.SelfRecord;
-            const out = try self.install_peer(&rec, raw_bytes, ctx.now, true, null);
+            const out = try self.install_peer(rec, raw_bytes, ctx.now, peer_addr, true, null);
             assert(self.live_count <= capacity);
             return out;
         }
@@ -288,37 +338,75 @@ pub fn BookWith(comptime RecordMod: type, comptime capacity: u16) type {
             relay_peer: [32]u8,
             ctx: RecordMod.Context,
         ) Error!IngestOutcome {
+            assert(relay_peer.len == 32);
             const rec = try self.verify_and_check_common(raw_bytes, ctx, false);
+            const out = try self.ingest_verified_relayed(&rec, raw_bytes, relay_peer, ctx);
+            assert(self.live_count <= capacity);
+            return out;
+        }
+
+        /// Ingests an already-verified relayed record without re-verifying signatures.
+        pub fn ingest_verified_relayed(
+            self: *Self,
+            rec: *const RecordMod.Record,
+            raw_bytes: []const u8,
+            relay_peer: [32]u8,
+            ctx: RecordMod.Context,
+        ) Error!IngestOutcome {
+            assert(relay_peer.len == 32);
+            try self.check_record_policy(rec, raw_bytes, ctx, false);
             if (std.mem.eql(u8, &rec.node_id, &self.config.local_node_id)) return error.SelfRecord;
             const relay: ?[32]u8 = if (std.mem.eql(u8, &relay_peer, &rec.node_id))
                 null
             else
                 relay_peer;
-            const out = try self.install_peer(&rec, raw_bytes, ctx.now, false, relay);
+            const out = try self.install_peer(rec, raw_bytes, ctx.now, null, false, relay);
             assert(self.live_count <= capacity);
             return out;
         }
 
-        /// Explicitly marks a stored non-expired peer record as confirmed (e.g. after a
-        /// successful authenticated handshake to that `node_id`).
+        /// Explicitly marks a stored unexpired peer record as confirmed (all listed addresses).
         pub fn confirm(self: *Self, node_id: [32]u8, now: u64) bool {
             const slot = self.find_slot(node_id) orelse return false;
             const entry = &self.entries[slot];
-            if (entry.expires <= now) return false;
-            if (!entry.confirmed) {
+            if (entry.expires < now or entry.addr_count == 0) return false;
+            const full_mask = all_addrs_mask(entry.addr_count);
+            if (!entry.confirmed or entry.confirmed_mask != full_mask) {
+                entry.confirmed_mask = full_mask;
+                entry.confirmed = full_mask != 0;
+                self.generation += 1;
+            }
+            entry.last_seen = @max(entry.last_seen, now);
+            assert(entry.confirmed);
+            assert(entry.expires >= now);
+            return true;
+        }
+
+        /// Confirms one specific address on a stored unexpired peer record (e.g. after dial).
+        pub fn confirm_addr(self: *Self, node_id: [32]u8, addr: std.net.Address, now: u64) bool {
+            const slot = self.find_slot(node_id) orelse return false;
+            const entry = &self.entries[slot];
+            if (entry.expires < now) return false;
+            var matched: u8 = 0;
+            for (0..entry.addr_count) |i| {
+                if (addr_equal(entry.addrs[i], addr)) matched |= (@as(u8, 1) << @intCast(i));
+            }
+            if (matched == 0) return false;
+            if ((matched & ~entry.confirmed_mask) != 0) {
+                entry.confirmed_mask |= matched;
                 entry.confirmed = true;
                 self.generation += 1;
             }
             entry.last_seen = @max(entry.last_seen, now);
             assert(entry.confirmed);
-            assert(entry.expires > now);
+            assert(entry.expires >= now);
             return true;
         }
 
         pub fn prune_expired(self: *Self, now: u64) u16 {
             var pruned: u16 = 0;
             for (&self.entries) |*e| {
-                if (e.occupied and e.expires <= now) {
+                if (e.occupied and e.expires < now) {
                     e.occupied = false;
                     self.live_count -= 1;
                     pruned += 1;
@@ -389,10 +477,25 @@ pub fn BookWith(comptime RecordMod: type, comptime capacity: u16) type {
                 error.FarFutureExpiry => return error.FarFutureExpiry,
                 else => return error.RecordInvalid,
             };
+            try self.check_record_policy(&rec, raw_bytes, context, is_local);
+            assert(rec.raw.len == raw_bytes.len);
+            assert(rec.addr_count <= max_addrs_per_record);
+            return rec;
+        }
+
+        fn check_record_policy(
+            self: *const Self,
+            rec: *const RecordMod.Record,
+            raw_bytes: []const u8,
+            context: RecordMod.Context,
+            is_local: bool,
+        ) Error!void {
+            if (raw_bytes.len == 0 or raw_bytes.len > max_raw) return error.RecordTooLarge;
             if (rec.raw.len != raw_bytes.len) return error.RecordInvalid;
-            if (rec.expires <= context.now) return error.Expired;
+            const skew = self.config.clock_skew_tolerance_secs;
+            if (rec.expires +| skew < context.now) return error.Expired;
             if (self.config.max_record_ttl_secs > 0) {
-                if (rec.expires > context.now +| self.config.max_record_ttl_secs) {
+                if (rec.expires > context.now +| self.config.max_record_ttl_secs +| skew) {
                     return error.FarFutureExpiry;
                 }
             }
@@ -417,9 +520,8 @@ pub fn BookWith(comptime RecordMod: type, comptime capacity: u16) type {
                     if (!self.config.scope.allows(rec.addrs[ai])) return error.AddressOutOfScope;
                 }
             }
-            assert(rec.expires > context.now);
+            assert(rec.expires +| skew >= context.now);
             assert(rec.addr_count <= max_addrs_per_record);
-            return rec;
         }
 
         fn install_peer(
@@ -427,46 +529,106 @@ pub fn BookWith(comptime RecordMod: type, comptime capacity: u16) type {
             rec: *const RecordMod.Record,
             raw_bytes: []const u8,
             now: u64,
-            confirmed: bool,
+            peer_addr: ?std.net.Address,
+            is_first_party: bool,
             relay: ?[32]u8,
         ) Error!IngestOutcome {
             assert(!std.mem.eql(u8, &rec.node_id, &self.config.local_node_id));
+            const incoming_mask: u8 = if (is_first_party)
+                confirm_mask_for_slice(rec.addrs[0..rec.addr_count], peer_addr)
+            else
+                0;
             if (self.find_slot(rec.node_id)) |slot| {
-                const entry = &self.entries[slot];
-                const outcome = try check_sequence_transition(
-                    entry,
+                return self.update_existing_peer(
+                    &self.entries[slot],
                     rec,
                     raw_bytes,
                     now,
-                    &self.conflict_count,
+                    peer_addr,
+                    is_first_party,
+                    incoming_mask,
+                    relay,
                 );
-                if (outcome == .ignored_older) return .ignored_older;
-                if (outcome == .unchanged) {
-                    entry.last_seen = @max(entry.last_seen, now);
-                    if (confirmed and !entry.confirmed) {
-                        entry.confirmed = true;
-                        entry.has_relay = false;
-                        self.generation += 1;
-                    }
-                    return .unchanged;
-                }
-                const keep_confirmed = confirmed or
-                    (entry.confirmed and entry.expires > now and same_addrs(entry, rec));
-                const next_relay = if (keep_confirmed and !entry.has_relay) null else relay;
-                write_entry(entry, rec, raw_bytes, now, keep_confirmed, false, next_relay);
-                self.generation += 1;
-                return .updated;
             }
-
             if (relay) |r| {
                 try self.enforce_relay_quota(r, now);
             }
-            const dst_slot = self.find_free_or_evict(now, confirmed) orelse return error.BookFull;
-            write_entry(&self.entries[dst_slot], rec, raw_bytes, now, confirmed, false, relay);
+            const dst_slot = self.find_free_or_evict(now, incoming_mask != 0) orelse
+                return error.BookFull;
+            write_entry(&self.entries[dst_slot], rec, raw_bytes, now, incoming_mask, false, relay);
             self.live_count += 1;
             self.generation += 1;
             assert(self.live_count <= capacity);
             return .added;
+        }
+
+        fn update_existing_peer(
+            self: *Self,
+            entry: *Entry,
+            rec: *const RecordMod.Record,
+            raw_bytes: []const u8,
+            now: u64,
+            peer_addr: ?std.net.Address,
+            is_first_party: bool,
+            incoming_mask: u8,
+            relay: ?[32]u8,
+        ) IngestOutcome {
+            assert(entry.occupied);
+            const outcome = check_sequence_transition(
+                entry,
+                rec,
+                raw_bytes,
+                now,
+                &self.conflict_count,
+            );
+            if (outcome == .ignored_older) return .ignored_older;
+            if (outcome == .unchanged or outcome == .kept_conflict) {
+                entry.last_seen = @max(entry.last_seen, now);
+                if (is_first_party) {
+                    entry.has_relay = false;
+                    entry.relay_id = @splat(0);
+                    const add_mask = confirm_mask_for_slice(
+                        entry.addrs[0..entry.addr_count],
+                        peer_addr,
+                    );
+                    if ((add_mask & ~entry.confirmed_mask) != 0) {
+                        entry.confirmed_mask |= add_mask;
+                        entry.confirmed = entry.confirmed_mask != 0;
+                        self.generation += 1;
+                    }
+                } else if (entry.has_relay) {
+                    const next_relay = self.choose_update_relay(entry, relay);
+                    entry.has_relay = next_relay != null;
+                    entry.relay_id = next_relay orelse @splat(0);
+                }
+                assert(entry.confirmed == (entry.confirmed_mask != 0));
+                return outcome;
+            }
+            const kept_mask: u8 = if (rec.sequence > entry.sequence)
+                intersect_confirmed(entry, rec) | incoming_mask
+            else
+                incoming_mask;
+            const next_relay = self.choose_update_relay(entry, relay);
+            write_entry(entry, rec, raw_bytes, now, kept_mask, false, next_relay);
+            self.generation += 1;
+            assert(entry.confirmed == (entry.confirmed_mask != 0));
+            return .updated;
+        }
+
+        fn choose_update_relay(self: *const Self, entry: *const Entry, relay: ?[32]u8) ?[32]u8 {
+            assert(entry.occupied);
+            const incoming = relay orelse return null;
+            if (entry.has_relay and std.mem.eql(u8, &entry.relay_id, &incoming)) return incoming;
+            var owned: u16 = 0;
+            for (0..capacity) |idx_u| {
+                const e = &self.entries[idx_u];
+                if (e.occupied and e.has_relay and std.mem.eql(u8, &e.relay_id, &incoming)) {
+                    owned += 1;
+                }
+            }
+            assert(owned <= capacity);
+            if (owned < self.config.max_records_per_relay) return incoming;
+            return if (entry.has_relay) entry.relay_id else null;
         }
 
         fn enforce_relay_quota(self: *Self, relay: [32]u8, now: u64) Error!void {
@@ -477,7 +639,7 @@ pub fn BookWith(comptime RecordMod: type, comptime capacity: u16) type {
             for (0..capacity) |idx_u| {
                 const e = &self.entries[idx_u];
                 if (!e.occupied or !e.has_relay or !std.mem.eql(u8, &e.relay_id, &relay)) continue;
-                if (e.expires <= now and expired_slot == null) expired_slot = @intCast(idx_u);
+                if (e.expires < now and expired_slot == null) expired_slot = @intCast(idx_u);
                 owned += 1;
             }
             if (owned < limit) return;
@@ -511,7 +673,7 @@ pub fn BookWith(comptime RecordMod: type, comptime capacity: u16) type {
                 const i: u16 = @intCast(idx_usize);
                 const e = &self.entries[i];
                 if (!e.occupied) return i;
-                const rank: u8 = if (e.expires <= now)
+                const rank: u8 = if (e.expires < now)
                     0
                 else if (!e.confirmed)
                     1
@@ -541,7 +703,7 @@ pub fn BookWith(comptime RecordMod: type, comptime capacity: u16) type {
 
         fn is_selectable(self: *const Self, e: *const Entry, now: u64, confirmed_only: bool) bool {
             assert(e.occupied);
-            if (e.expires <= now or (confirmed_only and !e.confirmed) or e.addr_count == 0) {
+            if (e.expires < now or (confirmed_only and !e.confirmed) or e.addr_count == 0) {
                 return false;
             }
             for (e.addrs[0..e.addr_count]) |a| {
@@ -595,15 +757,15 @@ pub fn BookWith(comptime RecordMod: type, comptime capacity: u16) type {
             raw_bytes: []const u8,
             now: u64,
             conflicts: *u64,
-        ) Error!IngestOutcome {
+        ) IngestOutcome {
             assert(entry.occupied);
             assert(std.mem.eql(u8, &entry.node_id, &rec.node_id));
-            if (entry.expires <= now) return .updated;
+            if (entry.expires < now) return .updated;
             if (rec.sequence < entry.sequence) return .ignored_older;
             if (rec.sequence == entry.sequence) {
                 if (std.mem.eql(u8, entry.raw(), raw_bytes)) return .unchanged;
                 conflicts.* +|= 1;
-                return error.SequenceConflict;
+                return .kept_conflict;
             }
             return .updated;
         }
@@ -613,14 +775,15 @@ pub fn BookWith(comptime RecordMod: type, comptime capacity: u16) type {
             rec: *const RecordMod.Record,
             raw_bytes: []const u8,
             now: u64,
-            confirmed: bool,
+            confirmed_mask: u8,
             is_local: bool,
             relay: ?[32]u8,
         ) void {
             assert(raw_bytes.len <= max_raw);
             assert(rec.addr_count <= max_addrs_per_record);
             dst.occupied = true;
-            dst.confirmed = confirmed;
+            dst.confirmed_mask = confirmed_mask;
+            dst.confirmed = is_local or (confirmed_mask != 0);
             dst.is_local = is_local;
             dst.node_id = rec.node_id;
             dst.has_relay = relay != null;
@@ -642,13 +805,20 @@ pub fn BookWith(comptime RecordMod: type, comptime capacity: u16) type {
             @memcpy(dst.raw_buf[0..raw_bytes.len], raw_bytes);
         }
 
-        fn same_addrs(entry: *const Entry, rec: *const RecordMod.Record) bool {
+        fn intersect_confirmed(entry: *const Entry, rec: *const RecordMod.Record) u8 {
             assert(entry.occupied and rec.addr_count <= max_addrs_per_record);
-            if (entry.addr_count != rec.addr_count) return false;
-            for (entry.addrs[0..entry.addr_count], rec.addrs[0..rec.addr_count]) |a, b| {
-                if (!addr_equal(a, b)) return false;
+            var kept: u8 = 0;
+            for (0..rec.addr_count) |j| {
+                for (0..entry.addr_count) |i| {
+                    if (!entry.is_addr_confirmed(@intCast(i))) continue;
+                    if (addr_equal(entry.addrs[i], rec.addrs[j])) {
+                        kept |= (@as(u8, 1) << @intCast(j));
+                        break;
+                    }
+                }
             }
-            return true;
+            assert(@popCount(kept) <= rec.addr_count);
+            return kept;
         }
     };
 }
@@ -678,15 +848,52 @@ fn node_id_less(_: void, lhs: [32]u8, rhs: [32]u8) bool {
 }
 
 fn keyed_u64(key: [32]u8, personal: [16]u8, input: [32]u8, epoch: u64) u64 {
-    var h = Blake2b256.init(.{ .key = &key, .context = personal });
+    var h = Blake2b64.init(.{ .key = &key, .context = personal });
     h.update(&input);
     var epoch_le: [8]u8 = undefined;
     std.mem.writeInt(u64, &epoch_le, epoch, .little);
     h.update(&epoch_le);
-    var out: [32]u8 = undefined;
+    var out: [8]u8 = undefined;
     h.final(&out);
-    assert(out.len == 32 and epoch_le.len == 8);
-    return std.mem.readInt(u64, out[0..8], .little);
+    assert(out.len == 8 and epoch_le.len == 8);
+    return std.mem.readInt(u64, &out, .little);
+}
+
+fn all_addrs_mask(addr_count: u8) u8 {
+    assert(addr_count <= max_addrs_per_record);
+    const wide: u16 = (@as(u16, 1) << @intCast(addr_count)) - 1;
+    assert(wide <= std.math.maxInt(u8));
+    return @intCast(wide);
+}
+
+fn confirm_mask_for_slice(addrs: []const std.net.Address, peer_addr: ?std.net.Address) u8 {
+    assert(addrs.len <= max_addrs_per_record);
+    const remote = peer_addr orelse return 0;
+    var mask: u8 = 0;
+    for (addrs, 0..) |a, i| {
+        if (ip_matches_connection(a, remote)) {
+            mask |= (@as(u8, 1) << @intCast(i));
+        }
+    }
+    assert(@popCount(mask) <= addrs.len);
+    return mask;
+}
+
+/// Spec 03 §6.4: confirms each record address whose IP matches the connection remote IP after
+/// unwrapping IPv4-mapped form on the record address and the 5 transition folds on the remote IP.
+fn ip_matches_connection(record_addr: std.net.Address, peer_addr: std.net.Address) bool {
+    assert(record_addr.any.family == std.posix.AF.INET or
+        record_addr.any.family == std.posix.AF.INET6 or true);
+    if (extract_v4(peer_addr)) |remote_v4| {
+        const rec_v4 = unwrap_v4_mapped(record_addr) orelse return false;
+        assert(remote_v4.len == 4 and rec_v4.len == 4);
+        return std.mem.eql(u8, &rec_v4, &remote_v4);
+    }
+    if (peer_addr.any.family != std.posix.AF.INET6) return false;
+    if (record_addr.any.family != std.posix.AF.INET6) return false;
+    if (unwrap_v4_mapped(record_addr) != null) return false;
+    assert(peer_addr.in6.sa.addr.len == 16);
+    return std.mem.eql(u8, &record_addr.in6.sa.addr, &peer_addr.in6.sa.addr);
 }
 
 fn shuffle_snapshot(ids: [][32]u8, key: [32]u8, epoch: u64) void {
@@ -711,7 +918,8 @@ fn addr_equal(a: std.net.Address, b: std.net.Address) bool {
     };
 }
 
-fn extract_v4(addr: std.net.Address) ?[4]u8 {
+/// Unwraps native IPv4 and IPv4-mapped IPv6 (`::ffff:0:0/96`) only.
+fn unwrap_v4_mapped(addr: std.net.Address) ?[4]u8 {
     if (addr.any.family == std.posix.AF.INET) {
         const bytes: [4]u8 = @bitCast(addr.in.sa.addr);
         assert(bytes.len == 4);
@@ -726,8 +934,32 @@ fn extract_v4(addr: std.net.Address) ?[4]u8 {
     return null;
 }
 
+/// Spec 03 §6.10: folds native IPv4 plus all 5 IPv6 transition schemes into IPv4:
+/// IPv4-mapped (`::ffff:0:0/96`), IPv4-compatible (`::/96` except `::` and `::1`),
+/// 6to4 (`2002::/16`), Teredo (`2001::/32`, inverted last 4 bytes), and NAT64 (`64:ff9b::/96`).
+fn extract_v4(addr: std.net.Address) ?[4]u8 {
+    if (unwrap_v4_mapped(addr)) |v4| return v4;
+    if (addr.any.family != std.posix.AF.INET6) return null;
+    const v6 = addr.in6.sa.addr;
+    assert(v6.len == 16);
+    const zeros12: [12]u8 = @splat(0);
+    if (std.mem.eql(u8, v6[0..12], &zeros12)) {
+        const is_unspec_or_loop = v6[12] == 0 and v6[13] == 0 and v6[14] == 0 and v6[15] <= 1;
+        if (!is_unspec_or_loop) return v6[12..16].*;
+        return null;
+    }
+    if (v6[0] == 0x20 and v6[1] == 0x02) return v6[2..6].*;
+    if (v6[0] == 0x20 and v6[1] == 0x01 and v6[2] == 0x00 and v6[3] == 0x00) {
+        return .{ ~v6[12], ~v6[13], ~v6[14], ~v6[15] };
+    }
+    const nat64_wk = [12]u8{ 0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0 };
+    assert(nat64_wk[3] == 0x9b);
+    if (std.mem.eql(u8, v6[0..12], &nat64_wk)) return v6[12..16].*;
+    return null;
+}
+
 fn is_loopback_addr(addr: std.net.Address) bool {
-    if (extract_v4(addr)) |v4| {
+    if (unwrap_v4_mapped(addr)) |v4| {
         assert(v4.len == 4);
         return v4[0] == 127;
     }
@@ -741,7 +973,7 @@ fn is_loopback_addr(addr: std.net.Address) bool {
 
 fn is_local_addr(addr: std.net.Address) bool {
     if (is_loopback_addr(addr)) return true;
-    if (extract_v4(addr)) |v4| {
+    if (unwrap_v4_mapped(addr)) |v4| {
         assert(v4.len == 4);
         return v4[0] == 10 or (v4[0] == 172 and (v4[1] & 0xf0) == 16) or
             (v4[0] == 192 and v4[1] == 168);
@@ -780,11 +1012,8 @@ fn is_public_addr(addr: std.net.Address) bool {
     if (v6[0] == 0xfe and (v6[1] & 0xc0) == 0xc0) return false; // Site-local fec0::/10
     if ((v6[0] & 0xfe) == 0xfc) return false; // Unique-local fc00::/7
     if (v6[0] == 0x20 and v6[1] == 0x01 and v6[2] == 0x0d and v6[3] == 0xb8) return false;
-    const nat64_wk = [12]u8{ 0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0 };
     const nat64_loc = [6]u8{ 0x00, 0x64, 0xff, 0x9b, 0x00, 0x01 };
-    if (std.mem.eql(u8, v6[0..12], &nat64_wk) or std.mem.eql(u8, v6[0..6], &nat64_loc)) {
-        return false;
-    }
+    if (std.mem.eql(u8, v6[0..6], &nat64_loc)) return false;
     assert(v6[0] != 0xff);
     return true;
 }

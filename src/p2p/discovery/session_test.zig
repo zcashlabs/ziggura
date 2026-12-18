@@ -246,7 +246,7 @@ test "end-to-end discovery exchange over StreamMux pair with isolation and summa
     defer testing.allocator.free(raw_buf);
     const svcs = [_][]const u8{ wire.service_id_discovery, wire.service_id_block_sync };
     const rec_3 = try sign_record(raw_buf, id_3, 5, test_now_s + 3600, &addr_3, &svcs);
-    _ = try book_s.ingest_hello(rec_3, id_3.node_id, test_ctx());
+    _ = try book_s.ingest_hello(rec_3, id_3.node_id, addr_3[0], test_ctx());
 
     const cli_mux = try MuxRig.create(.client, 128 * 1024, 128 * 1024);
     defer cli_mux.destroy();
@@ -261,13 +261,17 @@ test "end-to-end discovery exchange over StreamMux pair with isolation and summa
     defer testing.allocator.destroy(srv);
     try cli.init(book_c, id_s.node_id, .client, 1_000, test_now_s);
     try srv.init(book_s, id_c.node_id, .server, 1_000, test_now_s);
+    cli.set_peer_addr(addr_s[0]);
+    srv.set_peer_addr(addr_c[0]);
     srv.set_local_summaries(make_test_summaries());
 
     try pump_pair(cli, srv, cli_mux, srv_mux, 1_000, test_now_s, 6);
     try testing.expect(cli.stats().exchange_complete and srv.stats().exchange_complete);
     try testing.expect(!cli.owns_stream(other_sid) and !srv.owns_stream(other_sid));
     try testing.expect(book_c.get(id_s.node_id) != null and book_c.get(id_3.node_id) != null);
+    try testing.expect(book_c.get(id_s.node_id).?.confirmed);
     try testing.expect(book_s.get(id_c.node_id) != null);
+    try testing.expect(book_s.get(id_c.node_id).?.confirmed);
 
     var other_read: [32]u8 = undefined;
     const other_res = try srv_mux.mux.read_stream(other_sid, &other_read);
@@ -516,20 +520,42 @@ test "rate-limit exhaustion, in-flight limit, bounded reopen, and role guards" {
     try srv.init(book_s, id_c.node_id, .server, 1_000, test_now_s);
     try testing.expectError(error.InvalidStreamId, srv.accept(1, 1_000));
 
-    // In-flight exhaustion: 2 back-to-back GetServices before server flushes first answer.
+    // In-flight cap (Spec 03 §4.5, §4.7, §7.2): 2 open requests allowed; 3rd faults REG_CLOSE_5.
     const cm = try MuxRig.create(.client, 64 * 1024, 64 * 1024);
     defer cm.destroy();
     const sm = try MuxRig.create(.server, 64 * 1024, 64 * 1024);
     defer sm.destroy();
     const sid = try cm.mux.open_stream(.bidi);
+    var pbuf: [32]u8 = undefined;
     var fbuf: [64]u8 = undefined;
-    _ = try cm.mux.write_stream(sid, try wire.encode_stream_prelude(&fbuf, null, 65_536));
+    const pre = try wire.encode_stream_prelude(&pbuf, null, 65_536);
     const gs = try wire.encode_frame(&fbuf, &.{ .get_services = .{} }, wire.max_frame_bytes);
+    _ = try cm.mux.write_stream(sid, pre);
     _ = try cm.mux.write_stream(sid, gs);
     _ = try cm.mux.write_stream(sid, gs);
     _ = try transfer_mux(cm, sm);
     try testing.expect(try sniff_accept_discovery(srv, &sm.mux, 1_000));
-    try testing.expectError(error.InFlightLimitExceeded, srv.pump(&sm.mux, 1_000, test_now_s));
+    try srv.pump(&sm.mux, 1_000, test_now_s);
+    try testing.expectEqual(ds.Phase.active, srv.stats().phase);
+    try testing.expectEqual(@as(u32, 2), srv.stats().get_services_served);
+
+    // 3 back-to-back GetServices before server flushes -> exceeds 2-open cap -> fault.
+    const cm_over = try MuxRig.create(.client, 64 * 1024, 64 * 1024);
+    defer cm_over.destroy();
+    const sm_over = try MuxRig.create(.server, 64 * 1024, 64 * 1024);
+    defer sm_over.destroy();
+    try srv.init(book_s, id_c.node_id, .server, 1_000, test_now_s);
+    const sid_over = try cm_over.mux.open_stream(.bidi);
+    _ = try cm_over.mux.write_stream(sid_over, pre);
+    _ = try cm_over.mux.write_stream(sid_over, gs);
+    _ = try cm_over.mux.write_stream(sid_over, gs);
+    _ = try cm_over.mux.write_stream(sid_over, gs);
+    _ = try transfer_mux(cm_over, sm_over);
+    try testing.expect(try sniff_accept_discovery(srv, &sm_over.mux, 1_000));
+    try testing.expectError(
+        error.InFlightLimitExceeded,
+        srv.pump(&sm_over.mux, 1_000, test_now_s),
+    );
 
     // Bounded reopen & retirement: server resets twice before exchange completes -> retires.
     const cm2 = try MuxRig.create(.client, 32 * 1024, 32 * 1024);
@@ -555,7 +581,7 @@ test "rate-limit exhaustion, in-flight limit, bounded reopen, and role guards" {
     try testing.expectEqual(@as(?u64, null), cli.next_wake_ms(reopen_at));
 }
 
-test "inbound HELLO cadence bucket exhaustion fails closed at 43rd message" {
+test "inbound HELLO cadence bucket exhaustion pauses reader until refill (D5)" {
     const id_c = try make_identity(61);
     defer testing.allocator.destroy(id_c);
     const id_s = try make_identity(62);
@@ -586,21 +612,266 @@ test "inbound HELLO cadence bucket exhaustion fails closed at 43rd message" {
     const rec_c = try sign_record(raw_buf, id_c, 1, test_now_s + 3600, &addr, &svcs);
     const hello_frame = try wire.encode_frame(fbuf, &.{ .hello = rec_c }, wire.max_frame_bytes);
 
-    var hit_limit = false;
     var rx_drain: [4096]u8 = undefined;
     for (0..ds.cadence_capacity + 1) |_| {
         const n = try cm.mux.write_stream(sid, hello_frame);
         try testing.expectEqual(@as(u32, @intCast(hello_frame.len)), n);
         _ = try transfer_mux(cm, sm);
-        srv.pump(&sm.mux, 1_000, test_now_s) catch |err| {
-            try testing.expectEqual(error.RateLimitExceeded, err);
-            hit_limit = true;
-            break;
-        };
+        try srv.pump(&sm.mux, 1_000, test_now_s);
         _ = try transfer_mux(sm, cm);
         _ = cm.mux.read_stream(sid, &rx_drain) catch {};
     }
-    try testing.expect(hit_limit);
+    // 43rd message paused reader without closing session (Spec 03 §3, §5.1, §7.3).
+    try testing.expectEqual(ds.Phase.active, srv.stats().phase);
+    try testing.expectEqual(@as(u32, 0), srv.stats().protocol_errors);
     try testing.expectEqual(@as(u32, ds.cadence_capacity), srv.stats().hellos_received);
-    try testing.expectEqual(srv.stats().hellos_received, srv.stats().hellos_accepted);
+    try testing.expectEqual(@as(u32, ds.cadence_capacity), srv.stats().hellos_accepted);
+    try testing.expect(srv.stats().cadence_pauses >= 1);
+    // Repeated byte-identical Hellos skipped signature verification (D4).
+    try testing.expectEqual(@as(u32, ds.cadence_capacity - 1), srv.stats().sig_verifies_skipped);
+
+    // Still paused 1 ms before refill, resumes cleanly at refill boundary (+7,000 ms).
+    const refill_at: u64 = 1_000 + ds.cadence_refill_ms;
+    try testing.expectEqual(refill_at, srv.next_wake_ms(1_000).?);
+    try srv.pump(&sm.mux, refill_at - 1, test_now_s + 6);
+    try testing.expectEqual(@as(u32, ds.cadence_capacity), srv.stats().hellos_received);
+    try srv.pump(&sm.mux, refill_at, test_now_s + 7);
+    try testing.expectEqual(@as(u32, ds.cadence_capacity + 1), srv.stats().hellos_received);
+    try testing.expectEqual(ds.Phase.active, srv.stats().phase);
+}
+
+fn build_unknown_key_record(
+    out: []u8,
+    key_byte: u8,
+    network_id: u32,
+    expires: u64,
+) !struct { raw: []const u8, node_id: [32]u8 } {
+    var pos: usize = 4;
+    out[pos] = 1; // 1 unknown key entry (tag = 99)
+    pos += 1;
+    std.mem.writeInt(u16, out[pos..][0..2], 99, .little);
+    pos += 2;
+    @memset(out[pos..][0..32], key_byte);
+    pos += 32;
+    std.mem.writeInt(u16, out[pos..][0..2], 0, .little); // 0 addrs
+    pos += 2;
+    std.mem.writeInt(u16, out[pos..][0..2], 0, .little); // 0 services
+    pos += 2;
+    std.mem.writeInt(u16, out[pos..][0..2], 5, .little); // protocol_min
+    pos += 2;
+    std.mem.writeInt(u16, out[pos..][0..2], 5, .little); // protocol_max
+    pos += 2;
+    std.mem.writeInt(u32, out[pos..][0..4], network_id, .little);
+    pos += 4;
+    @memcpy(out[pos..][0..32], &test_chain);
+    pos += 32;
+    std.mem.writeInt(u64, out[pos..][0..8], 1, .little); // seq
+    pos += 8;
+    std.mem.writeInt(u64, out[pos..][0..8], expires, .little);
+    pos += 8;
+    const body_len: u32 = @intCast(pos - 4);
+    std.mem.writeInt(u32, out[0..4], body_len, .little);
+    @memset(out[pos..][0..64], 0xaa);
+    pos += 64;
+    const parsed = try discovery_record.parse(out[0..pos]);
+    std.debug.assert(parsed.ed25519_key == null);
+    std.debug.assert(parsed.ml_dsa_fingerprint == null);
+    return .{ .raw = out[0..pos], .node_id = parsed.node_id };
+}
+
+test "D3/D4: Hello check order, equivocation non-fault, and round requires Hello" {
+    const id_c = try make_identity(71);
+    defer testing.allocator.destroy(id_c);
+    const id_s = try make_identity(72);
+    defer testing.allocator.destroy(id_s);
+    const addr = [_]std.net.Address{std.net.Address.initIp4(.{ 127, 0, 0, 1 }, 9701)};
+
+    const book_s = try init_book_with_local(id_s, &addr, 32);
+    defer testing.allocator.destroy(book_s);
+    const book_c = try init_book_with_local(id_c, &addr, 32);
+    defer testing.allocator.destroy(book_c);
+
+    // Wrong network + no supported key in Hello -> closes DISCO_CLOSE_7 (Spec 03 §5.4 step 2).
+    var urec_buf: [512]u8 = undefined;
+    var fbuf: [1024]u8 = undefined;
+    const bad_net_nokey = try build_unknown_key_record(&urec_buf, 0x33, 2, test_now_s + 3600);
+    const bad_net_frame = try wire.encode_frame(
+        &fbuf,
+        &.{ .hello = bad_net_nokey.raw },
+        wire.max_frame_bytes,
+    );
+    try expect_srv_err(
+        book_s,
+        bad_net_nokey.node_id,
+        bad_net_frame,
+        false,
+        error.UntrustedRecord,
+    );
+
+    // Matching network + no supported key in Hello -> dropped harmlessly (no close).
+    const ok_net_nokey = try build_unknown_key_record(&urec_buf, 0x34, 1, test_now_s + 3600);
+    const ok_net_frame = try wire.encode_frame(
+        &fbuf,
+        &.{ .hello = ok_net_nokey.raw },
+        wire.max_frame_bytes,
+    );
+    const srv = try testing.allocator.create(ds.Session);
+    defer testing.allocator.destroy(srv);
+    const cm = try MuxRig.create(.client, 64 * 1024, 64 * 1024);
+    defer cm.destroy();
+    const sm = try MuxRig.create(.server, 64 * 1024, 64 * 1024);
+    defer sm.destroy();
+    try srv.init(book_s, ok_net_nokey.node_id, .server, 1_000, test_now_s);
+    const sid0 = try cm.mux.open_stream(.bidi);
+    var pbuf: [32]u8 = undefined;
+    _ = try cm.mux.write_stream(sid0, try wire.encode_stream_prelude(&pbuf, null, 65_536));
+    _ = try cm.mux.write_stream(sid0, ok_net_frame);
+    _ = try transfer_mux(cm, sm);
+    try testing.expect(try sniff_accept_discovery(srv, &sm.mux, 1_000));
+    try srv.pump(&sm.mux, 1_000, test_now_s);
+    try testing.expectEqual(ds.Phase.active, srv.stats().phase);
+    try testing.expectEqual(@as(u32, 1), srv.stats().hellos_dropped);
+
+    // Equivocating Hello (same seq, different bytes) does NOT close session (D3).
+    const raw_buf = try testing.allocator.alloc(u8, wire.record_max_bytes);
+    defer testing.allocator.free(raw_buf);
+    const big_buf = try testing.allocator.alloc(u8, 16 * 1024);
+    defer testing.allocator.free(big_buf);
+    const svcs = [_][]const u8{wire.service_id_discovery};
+    const h1 = try sign_record(raw_buf, id_c, 7, test_now_s + 3600, &addr, &svcs);
+    const fh1 = try wire.encode_frame(big_buf, &.{ .hello = h1 }, wire.max_frame_bytes);
+
+    const cm2 = try MuxRig.create(.client, 64 * 1024, 64 * 1024);
+    defer cm2.destroy();
+    const sm2 = try MuxRig.create(.server, 64 * 1024, 64 * 1024);
+    defer sm2.destroy();
+    try srv.init(book_s, id_c.node_id, .server, 1_000, test_now_s);
+    const sid1 = try cm2.mux.open_stream(.bidi);
+    _ = try cm2.mux.write_stream(sid1, try wire.encode_stream_prelude(&pbuf, null, 65_536));
+    _ = try cm2.mux.write_stream(sid1, fh1);
+    _ = try transfer_mux(cm2, sm2);
+    try testing.expect(try sniff_accept_discovery(srv, &sm2.mux, 1_000));
+    try srv.pump(&sm2.mux, 1_000, test_now_s);
+
+    const h1_eq = try sign_record(raw_buf, id_c, 7, test_now_s + 3601, &addr, &svcs);
+    const fh1_eq = try wire.encode_frame(big_buf, &.{ .hello = h1_eq }, wire.max_frame_bytes);
+    _ = try cm2.mux.write_stream(sid1, fh1_eq);
+    _ = try transfer_mux(cm2, sm2);
+    try srv.pump(&sm2.mux, 1_000, test_now_s);
+    try testing.expectEqual(ds.Phase.active, srv.stats().phase);
+    try testing.expectEqual(@as(u64, 1), book_s.conflict_count);
+
+    // Round completion requires peer Hello (Spec 03 §5.3): Peers + Services alone stays false.
+    const cli = try testing.allocator.create(ds.Session);
+    defer testing.allocator.destroy(cli);
+    const cm3 = try MuxRig.create(.client, 64 * 1024, 64 * 1024);
+    defer cm3.destroy();
+    const sm3 = try MuxRig.create(.server, 64 * 1024, 64 * 1024);
+    defer sm3.destroy();
+    try cli.init(book_c, id_s.node_id, .client, 1_000, test_now_s);
+    try cli.pump(&cm3.mux, 1_000, test_now_s);
+    _ = try transfer_mux(cm3, sm3);
+    const csid = cli.stream_id.?;
+    const ep = try wire.encode_frame(big_buf, &.{ .peers = &.{} }, wire.max_frame_bytes);
+    _ = try sm3.mux.write_stream(csid, ep);
+    const es = try wire.encode_frame(big_buf, &.{ .services = .{
+        .node_id = id_s.node_id,
+        .expires_at_unix_secs = test_now_s + 30,
+        .summaries = &.{},
+    } }, wire.max_frame_bytes);
+    _ = try sm3.mux.write_stream(csid, es);
+    _ = try transfer_mux(sm3, cm3);
+    try cli.pump(&cm3.mux, 1_000, test_now_s);
+    try testing.expect(!cli.stats().exchange_complete);
+
+    const hs_raw = try sign_record(raw_buf, id_s, 1, test_now_s + 3600, &addr, &svcs);
+    const hs_frame = try wire.encode_frame(big_buf, &.{ .hello = hs_raw }, wire.max_frame_bytes);
+    _ = try sm3.mux.write_stream(csid, hs_frame);
+    _ = try transfer_mux(sm3, cm3);
+    try cli.pump(&cm3.mux, 1_000, test_now_s);
+    try testing.expect(cli.stats().exchange_complete);
+}
+
+test "D6: Services 300s skew grace, clear on stale, and 8-summary opaque + tag-1 cache" {
+    const id_c = try make_identity(81);
+    defer testing.allocator.destroy(id_c);
+    const id_s = try make_identity(82);
+    defer testing.allocator.destroy(id_s);
+    const addr = [_]std.net.Address{std.net.Address.initIp4(.{ 127, 0, 0, 1 }, 9801)};
+    const book_c = try init_book_with_local(id_c, &addr, 32);
+    defer testing.allocator.destroy(book_c);
+
+    const cli = try testing.allocator.create(ds.Session);
+    defer testing.allocator.destroy(cli);
+    const cm = try MuxRig.create(.client, 64 * 1024, 64 * 1024);
+    defer cm.destroy();
+    const sm = try MuxRig.create(.server, 64 * 1024, 64 * 1024);
+    defer sm.destroy();
+    try cli.init(book_c, id_s.node_id, .client, 1_000, test_now_s);
+    try cli.pump(&cm.mux, 1_000, test_now_s);
+    _ = try transfer_mux(cm, sm);
+    const sid = cli.stream_id.?;
+
+    // Build 8 summaries: tag 1 (retired header_sync v1) + tag 2 + tag 3 + tag 4 + 4 opaque tags.
+    var hs1_buf: [64]u8 = undefined;
+    var hs2_buf: [64]u8 = undefined;
+    var ds_buf: [16]u8 = undefined;
+    var bs_buf: [64]u8 = undefined;
+    const sample = make_test_summaries();
+    const hs1_bytes = try wire.encode_header_sync_summary(&hs1_buf, sample.header_sync.?);
+    const env_tag1 = wire.SummaryEnvelope{
+        .service_id = wire.service_id_header_sync_retired,
+        .summary_tag = wire.summary_tag_header_sync_retired,
+        .summary_bytes = hs1_bytes,
+    };
+    const env_ds = try wire.make_discovery_envelope(&ds_buf, sample.discovery);
+    const env_bs = try wire.make_block_sync_envelope(&bs_buf, sample.block_sync.?);
+    const env_hs = try wire.make_header_sync_envelope(&hs2_buf, sample.header_sync.?);
+    const envs = [_]wire.SummaryEnvelope{
+        env_tag1,
+        env_ds,
+        env_bs,
+        env_hs,
+        .{ .service_id = "custom.a.v1", .summary_tag = 100, .summary_bytes = "alpha" },
+        .{ .service_id = "custom.b.v1", .summary_tag = 101, .summary_bytes = "beta" },
+        .{ .service_id = "custom.c.v1", .summary_tag = 102, .summary_bytes = "gamma" },
+        .{ .service_id = "custom.d.v1", .summary_tag = 103, .summary_bytes = "delta" },
+    };
+
+    var fbuf: [4096]u8 = undefined;
+    // Skew grace: now - 299 <= now is accepted with effective expiry now + 30 s.
+    const grace_msg = wire.Message{ .services = .{
+        .node_id = id_s.node_id,
+        .expires_at_unix_secs = test_now_s - 299,
+        .summaries = &envs,
+    } };
+    const gf = try wire.encode_frame(&fbuf, &grace_msg, wire.max_frame_bytes);
+    _ = try sm.mux.write_stream(sid, gf);
+    _ = try transfer_mux(sm, cm);
+    try cli.pump(&cm.mux, 1_000, test_now_s);
+
+    const ps = cli.peer_summaries(test_now_s).?;
+    try testing.expectEqual(test_now_s + ds.summary_ttl_secs, ps.expires_at_unix_secs);
+    try testing.expectEqual(@as(u8, 8), ps.summary_count);
+    try testing.expectEqual(@as(u32, 420), ps.header_sync_retired.?.best_height);
+    try testing.expectEqual(@as(u32, 420), ps.header_sync.?.best_height);
+    const op = ps.find_summary("custom.d.v1", 103).?;
+    try testing.expectEqualSlices(u8, "delta", op.summary_bytes());
+
+    // Advance 15s for next GetServices, then send expires_at = now - 300 -> CLEARS cache!
+    const next_ms = 1_000 + ds.send_interval_ms;
+    const next_s = test_now_s + 15;
+    try cli.pump(&cm.mux, next_ms, next_s);
+    _ = try transfer_mux(cm, sm);
+    const stale_msg = wire.Message{ .services = .{
+        .node_id = id_s.node_id,
+        .expires_at_unix_secs = next_s - ds.clock_skew_tolerance_secs,
+        .summaries = &.{env_ds},
+    } };
+    const sf = try wire.encode_frame(&fbuf, &stale_msg, wire.max_frame_bytes);
+    _ = try sm.mux.write_stream(sid, sf);
+    _ = try transfer_mux(sm, cm);
+    try cli.pump(&cm.mux, next_ms, next_s);
+    try testing.expectEqual(@as(?ds.PeerSummaries, null), cli.peer_summaries(next_s));
+    try testing.expectEqual(@as(u8, 0), cli.cached_peer_summaries.summary_count);
 }

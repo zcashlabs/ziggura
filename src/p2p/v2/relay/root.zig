@@ -445,6 +445,9 @@ pub const Relay = struct {
         if (now_ms < self.parked_until_ms) return error.ParkCooldownActive;
         if (self.phase == .parked or self.parked_until_ms > 0) {
             self.readmitted = true;
+            self.parked_until_ms = 0;
+        } else {
+            self.readmitted = false;
         }
         self.config.wire_id = new_wire_id;
         self.begin_session(new_wire_id);
@@ -609,7 +612,7 @@ pub const Relay = struct {
                     self.window = @min(self.window +| 1, cap);
                 }
             },
-            .already_present => {},
+            .already_present => self.shrink_window(),
             .rejected_cached => {
                 self.shrink_window();
                 const rej = &self.rejected;
@@ -882,6 +885,10 @@ pub const Relay = struct {
         self.peer_hello = null;
         self.hello_sent = false;
         self.have_in_flight = false;
+        if (next_phase == .ended) {
+            self.readmitted = false;
+            self.parked_until_ms = 0;
+        }
         self.phase = next_phase;
         assert(self.phase == next_phase);
     }
@@ -1030,7 +1037,7 @@ pub const Relay = struct {
         return switch (msg) {
             .hello => |h| self.handle_hello(h),
             .get_txs => |id| self.handle_get_txs(ctx, id, now_ms),
-            .not_found => |id| self.handle_not_found(id),
+            .not_found => |id| self.handle_not_found(ctx, id, now_ms),
         };
     }
 
@@ -1102,12 +1109,12 @@ pub const Relay = struct {
         };
         const srv = &self.serving;
         if (srv.contains(id)) {
-            self.fail_close(close_neutral, .requested_twice, .none);
+            self.fail_close(close_resource, .requested_twice, .none);
             self.pending_close_event = false;
             return .{ .close_connection = self.close_info.? };
         }
         if (srv.len >= self.config.local_serves) {
-            self.fail_close(close_neutral, .too_many_requests, .none);
+            self.fail_close(close_resource, .too_many_requests, .none);
             self.pending_close_event = false;
             return .{ .close_connection = self.close_info.? };
         }
@@ -1139,7 +1146,7 @@ pub const Relay = struct {
         return .{ .get_txs_received = .{ .id = id, .servable = servable } };
     }
 
-    fn handle_not_found(self: *Relay, id: TxId) Event {
+    fn handle_not_found(self: *Relay, ctx: HostContext, id: TxId, now_ms: u64) Event {
         const reqs = &self.requests;
         const req = reqs.remove(id) orelse {
             self.fail_close(close_bad_prelude, .unrequested, .relay_close_9);
@@ -1147,16 +1154,39 @@ pub const Relay = struct {
             return .{ .close_connection = self.close_info.? };
         };
         self.counters.not_found_received +|= 1;
-        if (!req.reannounced) {
+        if (req.reannounced) {
+            self.requeue_reannounced(ctx, id, req.reannounced_size, now_ms);
+        } else {
             const known = &self.known;
             known.forget(id.short_id(self.config.short_id_key));
+            const tried = &self.tried;
+            tried.insert(id);
         }
-        const tried = &self.tried;
-        tried.insert(id);
         if (req.active) self.shrink_window();
         assert(!reqs.contains(id));
-        assert(tried.contains(id));
+        assert(req.reannounced or self.tried.contains(id));
         return .{ .not_found_received = id };
+    }
+
+    fn requeue_reannounced(self: *Relay, ctx: HostContext, id: TxId, size: u32, now_ms: u64) void {
+        const pend = &self.pending;
+        const subs = &self.submissions;
+        const rej = &self.rejected;
+        assert(!self.requests.contains(id));
+        const confirmed = ctx.tx_index != null and ctx.tx_index.?.lookup(id.txid) != null;
+        if (size > self.config.local_max_tx_bytes or
+            ctx.pool.contains_wtxid(id.to_digest_ids()) or
+            confirmed or
+            rej.contains(id) or
+            subs.contains_id(id) or
+            pend.contains(id))
+        {
+            return;
+        }
+        if (!pend.push(id, size, now_ms)) {
+            self.counters.have_overflow_drops +|= 1;
+        }
+        assert(pend.len <= state.max_pending_txs);
     }
 
     fn handle_have(
@@ -1206,8 +1236,7 @@ pub const Relay = struct {
             return;
         }
         const confirmed = ctx.tx_index != null and ctx.tx_index.?.lookup(entry.id.txid) != null;
-        if (entry.size == 0 or
-            entry.size > self.config.local_max_tx_bytes or
+        if (entry.size > self.config.local_max_tx_bytes or
             ctx.pool.contains_wtxid(entry.id.to_digest_ids()) or
             confirmed or
             rej.contains(entry.id) or

@@ -5,6 +5,8 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const crypto = @import("../../crypto/root.zig");
+const rules = @import("../../chain/root.zig").rules;
 const codec = @import("codec.zig");
 
 /// Stream kind, stream version, and capability bit for header sync v9.
@@ -19,8 +21,20 @@ pub const msg_headers: u16 = 3;
 pub const msg_headers_outcome: u16 = 4;
 
 /// Fixed serialized block header sizes by network profile.
+pub const header_prefix_bytes: u32 = 140;
+pub const common_solution_bytes: u32 = 1_344;
+pub const regtest_solution_bytes: u32 = 36;
 pub const common_header_bytes: u32 = 1_487;
 pub const regtest_header_bytes: u32 = 177;
+
+/// Canonical depth-32 empty Orchard / Ironwood note commitment tree root (Spec 04 §4.1).
+pub const empty_orchard_root: [32]u8 = .{
+    0xae, 0x29, 0x35, 0xf1, 0xdf, 0xd8, 0xa2, 0x4a,
+    0xed, 0x7c, 0x70, 0xdf, 0x7d, 0xe3, 0xa6, 0x68,
+    0xeb, 0x7a, 0x49, 0xb1, 0x31, 0x98, 0x80, 0xdd,
+    0xe2, 0xbb, 0xd9, 0x03, 0x1a, 0xe5, 0xd8, 0x2f,
+};
+pub const empty_ironwood_root: [32]u8 = empty_orchard_root;
 
 /// Protocol bounds for Stream 5, Version 9.
 pub const max_message_bytes: u32 = 2 * 1024 * 1024;
@@ -130,6 +144,9 @@ fn rules_for(comptime header_bytes: u32) [4]codec.MessageRule {
 }
 
 comptime {
+    assert(header_prefix_bytes + 3 + common_solution_bytes == common_header_bytes);
+    assert(header_prefix_bytes + 1 + regtest_solution_bytes == regtest_header_bytes);
+    assert(is_canonical_pallas_fp(&empty_orchard_root));
     assert(tree_aux_v1_bytes == 156);
     assert(status_payload_bytes == 4 + 32 + 4 + 32 + 32 + 4 + 4 + 2 + 4 + 4);
     assert(subscribe_min_bytes == 1 + 8 + 4 + 32 + 52 + 1 + 4 + 4 + 1);
@@ -624,6 +641,102 @@ fn decode_subscribe(
     return update;
 }
 
+/// Validates all schema-1 `TreeAuxRecordV1` entries in `page` against `network`'s exact
+/// NU5 / NU6.3 activation schedule (Spec 04 §4.1 `HSYNC_CLOSE_6`).
+pub fn validate_tree_aux_for_network(
+    page: *const HeadersPage,
+    network: rules.Network,
+) codec.CodecError!void {
+    assert(page.count >= 1);
+    assert(page.count <= max_range);
+    if (page.tree_aux_schema == .none) return;
+    for (0..page.count) |i| {
+        const expected_h = page.common_ancestor_height + 1 + @as(u32, @intCast(i));
+        const off = i * tree_aux_v1_bytes;
+        const raw = page.tree_aux_section[off .. off + tree_aux_v1_bytes][0..tree_aux_v1_bytes];
+        const h = std.mem.readInt(u32, raw[0..4], .little);
+        if (h != expected_h) return error.OutOfRange;
+        const ep = rules.epoch(network, expected_h);
+        try check_tree_aux_defaults(raw, ep.at_least(.nu5), ep.at_least(.nu6_3));
+    }
+}
+
+/// Returns whether `bytes` is a canonical little-endian Jubjub base field element (`< q_J`).
+pub fn is_canonical_jubjub_fq(bytes: *const [32]u8) bool {
+    const val = std.mem.readInt(u256, bytes, .little);
+    comptime assert(crypto.jubjub.fq_modulus > 0);
+    assert(bytes.len == 32);
+    return val < crypto.jubjub.fq_modulus;
+}
+
+/// Returns whether `bytes` is a canonical little-endian Pallas base field element (`< q_P`).
+pub fn is_canonical_pallas_fp(bytes: *const [32]u8) bool {
+    const val = std.mem.readInt(u256, bytes, .little);
+    comptime assert(crypto.pallas.fp_modulus > 0);
+    assert(bytes.len == 32);
+    return val < crypto.pallas.fp_modulus;
+}
+
+fn validate_wire_header(raw: []const u8, header_bytes: u32) codec.CodecError!void {
+    assert(raw.len == header_bytes);
+    assert(header_bytes == common_header_bytes or header_bytes == regtest_header_bytes);
+    const version = std.mem.readInt(u32, raw[0..4], .little);
+    if ((version & 0x8000_0000) != 0 or version < 4) return error.OutOfRange;
+    var sol_reader = codec.BoundedReader.init(raw[header_prefix_bytes..]);
+    const sol_len = try sol_reader.read_compact_size();
+    const expected_sol: u64 = if (header_bytes == regtest_header_bytes)
+        regtest_solution_bytes
+    else
+        common_solution_bytes;
+    if (sol_len != expected_sol or sol_reader.remaining() != expected_sol) {
+        return error.OutOfRange;
+    }
+}
+
+fn check_tree_aux_defaults(
+    raw: *const [tree_aux_v1_bytes]u8,
+    nu5_active: bool,
+    nu6_3_active: bool,
+) codec.CodecError!void {
+    assert(raw.len == tree_aux_v1_bytes);
+    assert(!nu6_3_active or nu5_active);
+    const zero_hash = [_]u8{0} ** 32;
+    if (!nu5_active) {
+        if (!std.mem.eql(u8, raw[36..68], &empty_orchard_root)) return error.OutOfRange;
+        if (std.mem.readInt(u64, raw[108..116], .little) != 0) return error.OutOfRange;
+        if (!std.mem.eql(u8, raw[124..156], &zero_hash)) return error.OutOfRange;
+    }
+    if (!nu6_3_active) {
+        if (!std.mem.eql(u8, raw[68..100], &empty_ironwood_root)) return error.OutOfRange;
+        if (std.mem.readInt(u64, raw[116..124], .little) != 0) return error.OutOfRange;
+    }
+}
+
+fn validate_tree_aux_decode(
+    raw: *const [tree_aux_v1_bytes]u8,
+    expected_height: u32,
+    header_bytes: u32,
+) codec.CodecError!void {
+    assert(expected_height <= codec.height_max);
+    assert(header_bytes == common_header_bytes or header_bytes == regtest_header_bytes);
+    const h = std.mem.readInt(u32, raw[0..4], .little);
+    if (h > codec.height_max) return error.HeightOutOfRange;
+    if (h != expected_height) return error.OutOfRange;
+    if (!is_canonical_jubjub_fq(raw[4..36])) return error.OutOfRange;
+    if (!is_canonical_pallas_fp(raw[36..68])) return error.OutOfRange;
+    if (!is_canonical_pallas_fp(raw[68..100])) return error.OutOfRange;
+
+    const nu5_active = if (header_bytes == regtest_header_bytes)
+        false
+    else
+        rules.epoch(.mainnet, h).at_least(.nu5) or rules.epoch(.testnet, h).at_least(.nu5);
+    const nu6_3_active = if (header_bytes == regtest_header_bytes)
+        false
+    else
+        rules.epoch(.mainnet, h).at_least(.nu6_3) or rules.epoch(.testnet, h).at_least(.nu6_3);
+    try check_tree_aux_defaults(raw, nu5_active, nu6_3_active);
+}
+
 fn decode_headers(reader: *codec.BoundedReader, header_bytes: u32) codec.CodecError!HeadersPage {
     const subscription_id = try reader.read_u64();
     if (subscription_id == 0) return error.OutOfRange;
@@ -646,14 +759,17 @@ fn decode_headers(reader: *codec.BoundedReader, header_bytes: u32) codec.CodecEr
     const tree_aux_section = sections[sizes_end..];
 
     for (0..count) |i| {
+        const hdr_off = i * header_bytes;
+        try validate_wire_header(headers_section[hdr_off .. hdr_off + header_bytes], header_bytes);
         const sz = std.mem.readInt(u32, body_sizes_section[i * 4 .. i * 4 + 4][0..4], .little);
         if (sz > codec.max_block_bytes) return error.OutOfRange;
     }
     if (tree_aux_schema == .v1) {
         for (0..count) |i| {
             const off = i * tree_aux_v1_bytes;
-            const h = std.mem.readInt(u32, tree_aux_section[off .. off + 4][0..4], .little);
-            if (h > codec.height_max) return error.HeightOutOfRange;
+            const rec = tree_aux_section[off .. off + tree_aux_v1_bytes][0..tree_aux_v1_bytes];
+            const expected_h = common_ancestor_height + 1 + @as(u32, @intCast(i));
+            try validate_tree_aux_decode(rec, expected_h, header_bytes);
         }
     }
     assert(headers_section.len == count * header_bytes);
@@ -804,24 +920,24 @@ test "header sync headers page with real mainnet headers and schema-1 tree aux r
     const sizes = [_]u32{ 1_692, 1_617 };
     const aux = [_]TreeAuxRecordV1{
         .{
-            .height = 0,
+            .height = 1,
             .sapling_root = [_]u8{0x01} ** 32,
-            .orchard_root = [_]u8{0x02} ** 32,
-            .ironwood_root = [_]u8{0x03} ** 32,
+            .orchard_root = empty_orchard_root,
+            .ironwood_root = empty_ironwood_root,
             .sapling_tx_count = 0,
             .orchard_tx_count = 0,
             .ironwood_tx_count = 0,
             .auth_data_root = [_]u8{0x00} ** 32,
         },
         .{
-            .height = 1,
+            .height = 2,
             .sapling_root = [_]u8{0x04} ** 32,
-            .orchard_root = [_]u8{0x05} ** 32,
-            .ironwood_root = [_]u8{0x06} ** 32,
+            .orchard_root = empty_orchard_root,
+            .ironwood_root = empty_ironwood_root,
             .sapling_tx_count = 1,
-            .orchard_tx_count = 2,
-            .ironwood_tx_count = 3,
-            .auth_data_root = [_]u8{0x07} ** 32,
+            .orchard_tx_count = 0,
+            .ironwood_tx_count = 0,
+            .auth_data_root = [_]u8{0x00} ** 32,
         },
     };
 
@@ -941,6 +1057,8 @@ test "header sync rejects malformed payload lengths, bad status caps, and body-s
 
     // Headers page with body_size > 2,000,000 or mismatched section count fails closed.
     var one_reg = [_]u8{0x44} ** regtest_header_bytes;
+    std.mem.writeInt(u32, one_reg[0..4], 4, .little);
+    one_reg[header_prefix_bytes] = regtest_solution_bytes;
     const valid_sizes = [_]u32{codec.max_block_bytes};
     const valid_page = try encode_headers_frame(&buf, &HeadersInput{
         .subscription_id = 3,
@@ -969,5 +1087,163 @@ test "header sync rejects malformed payload lengths, bad status caps, and body-s
     try testing.expectError(
         error.PayloadLength,
         decode_frame(mut_page[0..valid_page.len], regtest_header_bytes, frame_cap),
+    );
+}
+
+test "header sync S1 rejects bad version, solution size, aux roots, and pre-NU5/NU6.3" {
+    var buf: [4096]u8 = undefined;
+    var hdr = [_]u8{0} ** regtest_header_bytes;
+    std.mem.writeInt(u32, hdr[0..4], 4, .little);
+    hdr[header_prefix_bytes] = regtest_solution_bytes;
+    const sizes = [_]u32{200};
+    var aux = [_]TreeAuxRecordV1{.{
+        .height = 11,
+        .sapling_root = [_]u8{0x01} ** 32,
+        .orchard_root = empty_orchard_root,
+        .ironwood_root = empty_ironwood_root,
+        .sapling_tx_count = 0,
+        .orchard_tx_count = 0,
+        .ironwood_tx_count = 0,
+        .auth_data_root = [_]u8{0} ** 32,
+    }};
+    const base_in = HeadersInput{
+        .subscription_id = 5,
+        .initial_target_tip_hash = [_]u8{0xaa} ** 32,
+        .common_ancestor_height = 10,
+        .common_ancestor_hash = [_]u8{0xbb} ** 32,
+        .reaches_initial_target = false,
+        .tree_aux_schema = .v1,
+        .headers_bytes = &hdr,
+        .body_sizes = &sizes,
+        .tree_aux_records = &aux,
+    };
+    const ok_f = try encode_headers_frame(&buf, &base_in, regtest_header_bytes);
+    _ = try decode_frame(ok_f, regtest_header_bytes, frame_cap);
+
+    // Header version < 4 and bit 31 set must fail decode.
+    std.mem.writeInt(u32, hdr[0..4], 3, .little);
+    const bad_v3 = try encode_headers_frame(&buf, &base_in, regtest_header_bytes);
+    try testing.expectError(
+        error.OutOfRange,
+        decode_frame(bad_v3, regtest_header_bytes, frame_cap),
+    );
+    std.mem.writeInt(u32, hdr[0..4], 0x8000_0004, .little);
+    const bad_v31 = try encode_headers_frame(&buf, &base_in, regtest_header_bytes);
+    try testing.expectError(
+        error.OutOfRange,
+        decode_frame(bad_v31, regtest_header_bytes, frame_cap),
+    );
+
+    // Wrong Equihash solution CompactSize must fail decode.
+    std.mem.writeInt(u32, hdr[0..4], 4, .little);
+    hdr[header_prefix_bytes] = 35;
+    const bad_sol = try encode_headers_frame(&buf, &base_in, regtest_header_bytes);
+    try testing.expectError(
+        error.OutOfRange,
+        decode_frame(bad_sol, regtest_header_bytes, frame_cap),
+    );
+    hdr[header_prefix_bytes] = regtest_solution_bytes;
+
+    // Record height mismatch must fail decode.
+    aux[0].height = 10;
+    const bad_h = try encode_headers_frame(&buf, &base_in, regtest_header_bytes);
+    try testing.expectError(
+        error.OutOfRange,
+        decode_frame(bad_h, regtest_header_bytes, frame_cap),
+    );
+    aux[0].height = 11;
+
+    // Non-canonical Jubjub sapling_root (== fq_modulus) must fail decode.
+    std.mem.writeInt(u256, &aux[0].sapling_root, crypto.jubjub.fq_modulus, .little);
+    const bad_sap = try encode_headers_frame(&buf, &base_in, regtest_header_bytes);
+    try testing.expectError(
+        error.OutOfRange,
+        decode_frame(bad_sap, regtest_header_bytes, frame_cap),
+    );
+    aux[0].sapling_root = [_]u8{0x01} ** 32;
+
+    // Non-canonical Pallas orchard_root (== fp_modulus) must fail decode.
+    std.mem.writeInt(u256, &aux[0].orchard_root, crypto.pallas.fp_modulus, .little);
+    const bad_orc_nc = try encode_headers_frame(&buf, &base_in, regtest_header_bytes);
+    try testing.expectError(
+        error.OutOfRange,
+        decode_frame(bad_orc_nc, regtest_header_bytes, frame_cap),
+    );
+    aux[0].orchard_root = empty_orchard_root;
+
+    // Pre-NU5 non-empty orchard_root, nonzero orchard_tx_count, or nonzero auth_data_root fail.
+    aux[0].orchard_root = [_]u8{0x02} ** 32;
+    const bad_pre_orc = try encode_headers_frame(&buf, &base_in, regtest_header_bytes);
+    try testing.expectError(
+        error.OutOfRange,
+        decode_frame(bad_pre_orc, regtest_header_bytes, frame_cap),
+    );
+    aux[0].orchard_root = empty_orchard_root;
+    aux[0].orchard_tx_count = 1;
+    const bad_pre_ocnt = try encode_headers_frame(&buf, &base_in, regtest_header_bytes);
+    try testing.expectError(
+        error.OutOfRange,
+        decode_frame(bad_pre_ocnt, regtest_header_bytes, frame_cap),
+    );
+    aux[0].orchard_tx_count = 0;
+    aux[0].auth_data_root = [_]u8{0x09} ** 32;
+    const bad_pre_auth = try encode_headers_frame(&buf, &base_in, regtest_header_bytes);
+    try testing.expectError(
+        error.OutOfRange,
+        decode_frame(bad_pre_auth, regtest_header_bytes, frame_cap),
+    );
+    aux[0].auth_data_root = [_]u8{0} ** 32;
+
+    // Pre-NU6.3 non-empty ironwood_root or nonzero ironwood_tx_count fail.
+    aux[0].ironwood_root = [_]u8{0x03} ** 32;
+    const bad_pre_iw = try encode_headers_frame(&buf, &base_in, regtest_header_bytes);
+    try testing.expectError(
+        error.OutOfRange,
+        decode_frame(bad_pre_iw, regtest_header_bytes, frame_cap),
+    );
+    aux[0].ironwood_root = empty_ironwood_root;
+    aux[0].ironwood_tx_count = 1;
+    const bad_pre_iwcnt = try encode_headers_frame(&buf, &base_in, regtest_header_bytes);
+    try testing.expectError(
+        error.OutOfRange,
+        decode_frame(bad_pre_iwcnt, regtest_header_bytes, frame_cap),
+    );
+
+    // Post-NU5 on Mainnet (1_687_104) passes decode and Mainnet check, but fails Testnet check!
+    var main_hdr = [_]u8{0} ** common_header_bytes;
+    std.mem.writeInt(u32, main_hdr[0..4], 4, .little);
+    main_hdr[header_prefix_bytes] = 0xfd;
+    std.mem.writeInt(
+        u16,
+        main_hdr[header_prefix_bytes + 1 ..][0..2],
+        common_solution_bytes,
+        .little,
+    );
+    const nu5_aux = [_]TreeAuxRecordV1{.{
+        .height = 1_687_104,
+        .sapling_root = [_]u8{0x01} ** 32,
+        .orchard_root = [_]u8{0x02} ** 32,
+        .ironwood_root = empty_ironwood_root,
+        .sapling_tx_count = 1,
+        .orchard_tx_count = 2,
+        .ironwood_tx_count = 0,
+        .auth_data_root = [_]u8{0x07} ** 32,
+    }};
+    const nu5_f = try encode_headers_frame(&buf, &.{
+        .subscription_id = 6,
+        .initial_target_tip_hash = [_]u8{0xcc} ** 32,
+        .common_ancestor_height = 1_687_103,
+        .common_ancestor_hash = [_]u8{0xdd} ** 32,
+        .reaches_initial_target = false,
+        .tree_aux_schema = .v1,
+        .headers_bytes = &main_hdr,
+        .body_sizes = &sizes,
+        .tree_aux_records = &nu5_aux,
+    }, common_header_bytes);
+    const nu5_dec = try decode_frame(nu5_f, common_header_bytes, frame_cap);
+    try validate_tree_aux_for_network(&nu5_dec.message.headers, .mainnet);
+    try testing.expectError(
+        error.OutOfRange,
+        validate_tree_aux_for_network(&nu5_dec.message.headers, .testnet),
     );
 }

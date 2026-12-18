@@ -20,6 +20,7 @@ pub fn run(
         .{ "bp", models.bp_model },
         .{ "groups", models.group_model },
         .{ "utxos", models.utxo_model },
+        .{ "p2p", models.p2p_spec },
     }) |entry| {
         if (all or std.mem.eql(u8, suite_name, entry[0])) {
             try check_model(allocator, entry[1], entry[0], seed, count);

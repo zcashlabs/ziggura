@@ -159,6 +159,33 @@ const PendingStream = struct {
     len: u8 = 0,
 };
 
+const ResponseGate = enum(u8) {
+    header_sync_none,
+    header_sync_live,
+    block_sync_none,
+    block_sync_live,
+
+    fn check(self: ResponseGate, msg_type: u16) Error!void {
+        assert(@intFromEnum(self) <= @intFromEnum(ResponseGate.block_sync_live));
+        assert(msg_type > 0);
+        switch (self) {
+            .header_sync_none => {
+                if (msg_type == v2.header_sync.msg_headers) return error.UnsolicitedHeaders;
+                if (msg_type == v2.header_sync.msg_headers_outcome) return error.UnexpectedOutcome;
+            },
+            .block_sync_none => {
+                if (msg_type == v2.block_sync.msg_block) return error.UnsolicitedBlock;
+                if (msg_type == v2.block_sync.msg_blocks_done or
+                    msg_type == v2.block_sync.msg_range_unavailable)
+                {
+                    return error.UnexpectedEnding;
+                }
+            },
+            .header_sync_live, .block_sync_live => {},
+        }
+    }
+};
+
 const FrameReader = struct {
     buf: []u8,
     len: usize = 0,
@@ -176,7 +203,8 @@ const FrameReader = struct {
         data: []const u8,
         inbound_cap: u32,
         msg_rules: []const v2.MessageRule,
-    ) v2.CodecError!struct { consumed: usize, frame: ?[]const u8 } {
+        gate: ResponseGate,
+    ) Error!struct { consumed: usize, frame: ?[]const u8 } {
         var offset: usize = 0;
         if (self.expected_total == null) {
             const need = v2.frame_header_bytes - self.len;
@@ -188,17 +216,21 @@ const FrameReader = struct {
                 assert(offset == data.len);
                 return .{ .consumed = offset, .frame = null };
             }
-            const eff_cap: u32 = @min(inbound_cap, @as(u32, @intCast(self.buf.len)));
-            const total = try v2.frame_size(self.buf[0..v2.frame_header_bytes], eff_cap);
+            // Spec 02 §8.3 normative header check order:
+            // 3. message_type -> 4. flags == 0 -> 5. min_len -> 6. reservation/sub -> 7. cap.
             const msg_type = std.mem.readInt(u16, self.buf[0..2], .little);
             const flags = std.mem.readInt(u16, self.buf[2..4], .little);
-            const plen = total - v2.frame_header_bytes;
-            if (flags != 0) return error.ReservedFlags;
+            const plen = std.mem.readInt(u32, self.buf[4..8], .little);
             const rule = v2.MessageRule.find(msg_rules, msg_type) orelse {
                 return error.UnknownMessageType;
             };
-            if (!rule.payload.contains(plen)) return error.PayloadLength;
-            self.expected_total = total;
+            if (flags != 0) return error.ReservedFlags;
+            if (plen < rule.payload.min) return error.PayloadLength;
+            try gate.check(msg_type);
+            const eff_cap: u32 = @min(inbound_cap, @as(u32, @intCast(self.buf.len)));
+            const max_payload = @min(eff_cap -| v2.frame_header_bytes, rule.payload.max);
+            if (plen > max_payload) return error.OversizedPayload;
+            self.expected_total = v2.frame_header_bytes + plen;
         }
         const total: usize = self.expected_total.?;
         const need = total - self.len;
@@ -480,15 +512,16 @@ pub const Exchange = struct {
     ) Error!?Action {
         assert(self.pending_len <= max_pending_streams);
         assert(self.reset_len <= max_reset_queue);
+        // Spec 02 §10.1: emit queued stream resets before the closing CONNECTION_CLOSE frame.
+        if (self.reset_len > 0) {
+            return .{ .reset_stream = self.pop_reset() };
+        }
         if (self.close_action) |close| {
             if (!self.close_emitted) {
                 self.close_emitted = true;
                 return .{ .close_connection = close };
             }
             return null;
-        }
-        if (self.reset_len > 0) {
-            return .{ .reset_stream = self.pop_reset() };
         }
         if (try self.poll_control_action(out_buf)) |act| return act;
         if (self.is_established()) {
@@ -781,14 +814,16 @@ pub const Exchange = struct {
             } };
         }
         if (prelude.request_id != null) {
-            return self.fail_connection(
+            return self.fail_stream_and_close(
+                stream_id,
                 control.close_bad_prelude,
                 .bad_prelude,
                 error.UnexpectedRequestId,
             );
         }
         if (!v2.frame_cap_carries_payload(prelude.max_frame_bytes)) {
-            return self.fail_connection(
+            return self.fail_stream_and_close(
+                stream_id,
                 control.close_bad_prelude,
                 .bad_prelude,
                 error.UndersizedFrameCap,
@@ -796,7 +831,8 @@ pub const Exchange = struct {
         }
         const peer_is_initiator = self.ctrl.config.role == .responder;
         if (!control.may_open_ordered_stream(spec.opening, peer_is_initiator)) {
-            return self.fail_connection(
+            return self.fail_stream_and_close(
+                stream_id,
                 control.close_bad_prelude,
                 .ineligible_opener,
                 error.IneligibleOpener,
@@ -826,10 +862,11 @@ pub const Exchange = struct {
         switch (spec.role) {
             .header_sync => {
                 if (self.header_stream != null) {
-                    self.enqueue_reset(stream_id, control.close_neutral);
+                    // Spec 02 §7.4 rule 1: drop duplicate inbound peer member with code 1.
+                    self.enqueue_reset(stream_id, control.close_resource);
                     return .{ .stream_rejected = .{
                         .stream_id = stream_id,
-                        .error_code = control.close_neutral,
+                        .error_code = control.close_resource,
                     } };
                 }
                 self.header_stream = active;
@@ -842,13 +879,13 @@ pub const Exchange = struct {
             },
             .block_sync => {
                 if (self.block_stream) |existing| {
-                    // Collision tiebreak: node-ID winner keeps its local stream and parks peer's;
-                    // loser adopts peer's stream and resets its own losing local stream.
+                    // Spec 02 §7.4 rule 1 / §7.5 rule 2: collision winner or duplicate inbound
+                    // resets the peer member with code 1; loser retires its own local stream (0).
                     if (!existing.opened_locally or neg.collision_winner) {
-                        self.enqueue_reset(stream_id, control.close_neutral);
+                        self.enqueue_reset(stream_id, control.close_resource);
                         return .{ .stream_rejected = .{
                             .stream_id = stream_id,
-                            .error_code = control.close_neutral,
+                            .error_code = control.close_resource,
                         } };
                     }
                     self.enqueue_reset(existing.stream_id, control.close_neutral);
@@ -883,12 +920,22 @@ pub const Exchange = struct {
             &v2.header_sync.regtest_rules
         else
             &v2.header_sync.common_rules;
-        const r = self.header_reader.feed(data, hs.inbound_frame_cap, rules_tbl) catch |err| {
-            const code = if (err == error.OversizedPayload)
-                control.close_oversize
-            else
-                control.close_bad_prelude;
-            return self.fail_connection(code, .stream_protocol_fault, err);
+        const gate: ResponseGate = if (self.headers.?.sub != null)
+            .header_sync_live
+        else
+            .header_sync_none;
+        const r = self.header_reader.feed(
+            data,
+            hs.inbound_frame_cap,
+            rules_tbl,
+            gate,
+        ) catch |err| {
+            return self.fail_stream_and_close(
+                hs.stream_id,
+                control.close_bad_prelude,
+                .stream_protocol_fault,
+                err,
+            );
         };
         if (r.frame) |frame_bytes| {
             self.last_activity_ms = now_ms;
@@ -913,7 +960,8 @@ pub const Exchange = struct {
             return .{ .consumed = r.consumed, .event = mapped };
         }
         if (fin and self.header_reader.len > 0) {
-            return self.fail_connection(
+            return self.fail_stream_and_close(
+                hs.stream_id,
                 control.close_bad_prelude,
                 .stream_protocol_fault,
                 error.UnexpectedFin,
@@ -930,16 +978,22 @@ pub const Exchange = struct {
         fin: bool,
         now_ms: u64,
     ) Error!FeedResult {
+        const gate: ResponseGate = if (self.blocks.?.has_inflight_requests())
+            .block_sync_live
+        else
+            .block_sync_none;
         const r = self.block_reader.feed(
             data,
             bs.inbound_frame_cap,
             &v2.block_sync.rules,
+            gate,
         ) catch |err| {
-            const code = if (err == error.OversizedPayload)
-                control.close_oversize
-            else
-                control.close_bad_prelude;
-            return self.fail_connection(code, .stream_protocol_fault, err);
+            return self.fail_stream_and_close(
+                bs.stream_id,
+                control.close_bad_prelude,
+                .stream_protocol_fault,
+                err,
+            );
         };
         if (r.frame) |frame_bytes| {
             self.last_activity_ms = now_ms;
@@ -949,6 +1003,12 @@ pub const Exchange = struct {
                 hs_ptr,
                 bs.inbound_frame_cap,
             ) catch |err| {
+                // Spec 05 §4.3 rule 3: unexpected block hash retires Stream 6 neutrally (reset 0)
+                // without fault-closing the connection so conformant fork peers stay reachable.
+                if (err == error.UnexpectedBlockHash) {
+                    self.retire_block_session(bs.stream_id);
+                    return err;
+                }
                 return self.fail_connection(
                     control.close_bad_prelude,
                     .stream_protocol_fault,
@@ -966,7 +1026,8 @@ pub const Exchange = struct {
             return .{ .consumed = r.consumed, .event = mapped };
         }
         if (fin and self.block_reader.len > 0) {
-            return self.fail_connection(
+            return self.fail_stream_and_close(
+                bs.stream_id,
                 control.close_bad_prelude,
                 .stream_protocol_fault,
                 error.UnexpectedFin,
@@ -1158,6 +1219,28 @@ pub const Exchange = struct {
             self.close_action = ca;
         }
         assert(self.ctrl.phase == .closed or self.close_action == null);
+    }
+
+    fn fail_stream_and_close(
+        self: *Exchange,
+        stream_id: u64,
+        reset_code: u32,
+        reason: CloseReason,
+        err: Error,
+    ) Error {
+        assert(reason != .none);
+        assert(reset_code <= control.close_unknown_stream);
+        self.enqueue_reset(stream_id, reset_code);
+        return self.fail_connection(control.close_neutral, reason, err);
+    }
+
+    fn retire_block_session(self: *Exchange, stream_id: u64) void {
+        assert(self.block_stream != null);
+        assert(self.block_stream.?.stream_id == stream_id);
+        self.enqueue_reset(stream_id, control.close_neutral);
+        self.block_stream = null;
+        self.blocks = null;
+        self.block_reader.reset();
     }
 
     fn fail_connection(self: *Exchange, code: u32, reason: CloseReason, err: Error) Error {
@@ -1684,7 +1767,10 @@ test "Stream 6 collision tiebreak, ineligible Stream 5 opener, and unknown strea
     });
     try winner.on_stream_opened(5, 25);
     const col_res = try winner.feed_stream_data(5, dup6, false, 25, null);
-    try testing.expectEqual(control.close_neutral, col_res.event.stream_rejected.error_code);
+    try testing.expectEqual(control.close_resource, col_res.event.stream_rejected.error_code);
+    const col_rst = (try winner.poll_action(null, &tx_buf)).?.reset_stream;
+    try testing.expectEqual(@as(u64, 5), col_rst.stream_id);
+    try testing.expectEqual(control.close_resource, col_rst.error_code);
     try testing.expectEqual(@as(u64, 8), winner.block_stream.?.stream_id);
 
     const illegal5 = try v2.encode_stream_prelude(&pbuf, &.{
@@ -1699,6 +1785,12 @@ test "Stream 6 collision tiebreak, ineligible Stream 5 opener, and unknown strea
         winner.feed_stream_data(9, illegal5, false, 30, null),
     );
     try testing.expect(winner.is_closed());
+    const bad_rst = (try winner.poll_action(null, &tx_buf)).?.reset_stream;
+    try testing.expectEqual(@as(u64, 9), bad_rst.stream_id);
+    try testing.expectEqual(control.close_bad_prelude, bad_rst.error_code);
+    const bad_close = (try winner.poll_action(null, &tx_buf)).?.close_connection;
+    try testing.expectEqual(control.close_neutral, bad_close.error_code);
+    try testing.expectEqual(CloseReason.ineligible_opener, bad_close.reason);
 }
 
 test "tampered candidate block body is rejected by node.accept and closes exchange" {
@@ -1993,6 +2085,11 @@ test "persistent stream with request_id or undersized cap and idle timeout fail 
         srv.feed_stream_data(4, bad_req, false, 110, null),
     );
     try testing.expect(srv.is_closed());
+    const req_rst = (try srv.poll_action(null, &tx_buf)).?.reset_stream;
+    try testing.expectEqual(@as(u64, 4), req_rst.stream_id);
+    try testing.expectEqual(control.close_bad_prelude, req_rst.error_code);
+    const req_close = (try srv.poll_action(null, &tx_buf)).?.close_connection;
+    try testing.expectEqual(control.close_neutral, req_close.error_code);
 
     // Idle timeout closes established initiator cleanly.
     try testing.expectError(
@@ -2000,6 +2097,116 @@ test "persistent stream with request_id or undersized cap and idle timeout fail 
         cli.tick(103 + control.default_idle_timeout_ms),
     );
     try testing.expect(cli.is_closed());
+}
+
+test "Spec 02 §8.3 frame header check order resets stream (2) then closes neutral (0)" {
+    var bufs_a: [3][4096]u8 = undefined;
+    var bufs_b: [3][4096]u8 = undefined;
+    var tx_buf: [4096]u8 = undefined;
+
+    const Case = struct {
+        msg_type: u16,
+        flags: u16,
+        plen: u32,
+        expected: Error,
+    };
+    const cases = [_]Case{
+        // Unknown type + nonzero flags + oversized -> UnknownMessageType wins (step 3).
+        .{ .msg_type = 99, .flags = 1, .plen = 999_999, .expected = error.UnknownMessageType },
+        // Known type + nonzero flags + oversized -> ReservedFlags wins (step 4).
+        .{ .msg_type = 1, .flags = 2, .plen = 999_999, .expected = error.ReservedFlags },
+        // Known type + flags 0 + below min_len -> PayloadLength wins (step 5).
+        .{ .msg_type = 1, .flags = 0, .plen = 4, .expected = error.PayloadLength },
+        // Response row + no live reservation + oversized -> UnsolicitedBlock wins (step 6).
+        .{ .msg_type = 3, .flags = 0, .plen = 999_999, .expected = error.UnsolicitedBlock },
+        // Known non-response row + flags 0 + >= min + > cap -> OversizedPayload (step 7).
+        .{ .msg_type = 1, .flags = 0, .plen = 999_999, .expected = error.OversizedPayload },
+    };
+
+    for (cases) |tc| {
+        var cli = try Exchange.init(
+            Config.for_network(.initiator, .regtest, [_]u8{0x01} ** 32, [_]u8{0x02} ** 32),
+            .{ .control_rx = &bufs_a[0], .header_rx = &bufs_a[1], .block_rx = &bufs_a[2] },
+        );
+        var srv = try Exchange.init(
+            Config.for_network(.responder, .regtest, [_]u8{0x02} ** 32, [_]u8{0x01} ** 32),
+            .{ .control_rx = &bufs_b[0], .header_rx = &bufs_b[1], .block_rx = &bufs_b[2] },
+        );
+        try establish_pair(&cli, &srv, &tx_buf, 100);
+        _ = (try cli.poll_action(null, &tx_buf)).?.open_stream; // Stream 5
+        const s6 = (try cli.poll_action(null, &tx_buf)).?.open_stream; // Stream 6
+        try srv.on_stream_opened(s6.stream_id, 110);
+        _ = try srv.feed_stream_data(s6.stream_id, s6.bytes, false, 110, null);
+
+        var hdr: [v2.frame_header_bytes]u8 = undefined;
+        std.mem.writeInt(u16, hdr[0..2], tc.msg_type, .little);
+        std.mem.writeInt(u16, hdr[2..4], tc.flags, .little);
+        std.mem.writeInt(u32, hdr[4..8], tc.plen, .little);
+        try testing.expectError(
+            tc.expected,
+            srv.feed_stream_data(s6.stream_id, &hdr, false, 115, null),
+        );
+        try testing.expect(srv.is_closed());
+        const rst = (try srv.poll_action(null, &tx_buf)).?.reset_stream;
+        try testing.expectEqual(s6.stream_id, rst.stream_id);
+        try testing.expectEqual(control.close_bad_prelude, rst.error_code);
+        const cls = (try srv.poll_action(null, &tx_buf)).?.close_connection;
+        try testing.expectEqual(control.close_neutral, cls.error_code);
+    }
+}
+
+test "Spec 05 §4.3 rule 3 UnexpectedBlockHash retires Stream 6 neutrally without fault-closing" {
+    var bufs_a: [3][4096]u8 = undefined;
+    var bufs_b: [3][4096]u8 = undefined;
+    var tx_buf: [4096]u8 = undefined;
+
+    var cli = try Exchange.init(
+        Config.for_network(.initiator, .regtest, [_]u8{0x01} ** 32, [_]u8{0x02} ** 32),
+        .{ .control_rx = &bufs_a[0], .header_rx = &bufs_a[1], .block_rx = &bufs_a[2] },
+    );
+    var srv = try Exchange.init(
+        Config.for_network(.responder, .regtest, [_]u8{0x02} ** 32, [_]u8{0x01} ** 32),
+        .{ .control_rx = &bufs_b[0], .header_rx = &bufs_b[1], .block_rx = &bufs_b[2] },
+    );
+    try establish_pair(&cli, &srv, &tx_buf, 100);
+    _ = (try cli.poll_action(null, &tx_buf)).?.open_stream; // Stream 5
+    const s6 = (try cli.poll_action(null, &tx_buf)).?.open_stream; // Stream 6
+
+    // Attach an expected hash at height 1 that does NOT match reg1's hash.
+    const expected_hashes = [_][32]u8{ [_]u8{0xaa} ** 32, [_]u8{0xbb} ** 32 };
+    cli.set_expected_hashes(.{
+        .hashes = &expected_hashes,
+        .mask = 1,
+        .min_height = 1,
+        .max_height = 1,
+    });
+    const st_msg = v2.block_sync.Message{ .status = .{
+        .servable_low = 0,
+        .servable_high = 2,
+        .tip_hash = [_]u8{0x77} ** 32,
+        .max_blocks_per_response = 4,
+        .max_inflight_requests = 4,
+        .max_response_bytes = 65536,
+    } };
+    const st_f = try v2.block_sync.encode_frame(&tx_buf, &st_msg, 4096);
+    _ = try cli.feed_stream_data(s6.stream_id, st_f, false, 110, null);
+    try cli.request_blocks(1, 1);
+    _ = (try cli.poll_action(null, &tx_buf)).?.send_bytes;
+
+    // Peer sends reg1 whose hash mismatches expected_hashes[1] -> neutral session retirement!
+    const blk_f = try v2.block_sync.encode_frame(&tx_buf, &.{ .block = reg1 }, 4096);
+    try testing.expectError(
+        error.UnexpectedBlockHash,
+        cli.feed_stream_data(s6.stream_id, blk_f, false, 115, null),
+    );
+    try testing.expect(cli.is_established());
+    try testing.expect(!cli.is_closed());
+    try testing.expect(cli.close_action == null);
+    try testing.expect(cli.block_stream == null);
+    try testing.expect(cli.header_stream != null);
+    const rst = (try cli.poll_action(null, &tx_buf)).?.reset_stream;
+    try testing.expectEqual(s6.stream_id, rst.stream_id);
+    try testing.expectEqual(control.close_neutral, rst.error_code);
 }
 
 test "deterministic seeded fuzzing across control, prelude, and service streams never panics" {

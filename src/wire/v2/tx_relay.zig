@@ -61,6 +61,9 @@ pub const session_prelude_bytes: u32 = v2.codec.stream_prelude_min_bytes + wire_
 /// ZIP 239 authorizing-data digest placeholder for pre-v5 legacy transactions.
 pub const legacy_auth_digest: [32]u8 = @splat(0xff);
 
+/// BLAKE2b personalization for keyed 64-bit skip-set short IDs (Spec 06 §6.3).
+pub const short_id_personalization: [16]u8 = "Zakura_TxShortId".*;
+
 /// Frame `message_type` discriminants for `tx-relay`.
 pub const msg_hello: u16 = 1;
 pub const msg_have: u16 = 2;
@@ -195,9 +198,13 @@ pub const TxId = struct {
     /// Keyed 64-bit short ID for bounded skip-sets so a peer cannot force hash collisions.
     pub fn short_id(self: TxId, key: u64) u64 {
         comptime assert(tx_id_bytes == 64);
+        comptime assert(short_id_personalization.len == 16);
         var key_bytes: [8]u8 = undefined;
         std.mem.writeInt(u64, &key_bytes, key, .little);
-        var hasher = Blake2b.init(.{ .key = &key_bytes });
+        var hasher = Blake2b.init(.{
+            .key = &key_bytes,
+            .context = short_id_personalization,
+        });
         hasher.update(&self.txid);
         hasher.update(&self.auth);
         var out: [8]u8 = undefined;
@@ -824,4 +831,32 @@ test "v2_relay_wire: ByteBucket sender and receiver rate math matches stock HAVE
     try testing.expect(!recv.try_pay(1, 2_000));
     const over_depth = have_opening_allowance_bytes + 1;
     try testing.expectEqual(@as(?u64, null), sender.ready_at_ms(over_depth, 2_000));
+}
+
+test "v2_relay_wire: TxId.short_id uses Zakura_TxShortId BLAKE2b personalization" {
+    const id = TxId{ .txid = @splat(0x42), .auth = @splat(0x7e) };
+    const key: u64 = 0x0102_0304_0506_0708;
+    var key_bytes: [8]u8 = undefined;
+    std.mem.writeInt(u64, &key_bytes, key, .little);
+
+    var personalized = Blake2b.init(.{
+        .key = &key_bytes,
+        .context = "Zakura_TxShortId".*,
+    });
+    personalized.update(&id.txid);
+    personalized.update(&id.auth);
+    var expected_out: [8]u8 = undefined;
+    personalized.final(&expected_out);
+    const expected = std.mem.readInt(u64, &expected_out, .little);
+
+    var unpersonalized = Blake2b.init(.{ .key = &key_bytes });
+    unpersonalized.update(&id.txid);
+    unpersonalized.update(&id.auth);
+    var plain_out: [8]u8 = undefined;
+    unpersonalized.final(&plain_out);
+    const plain = std.mem.readInt(u64, &plain_out, .little);
+
+    try testing.expectEqual(expected, id.short_id(key));
+    try testing.expect(expected != plain);
+    try testing.expect(id.short_id(key) != id.short_id(key ^ 1));
 }

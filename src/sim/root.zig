@@ -8,6 +8,7 @@ pub const fork_model = @import("models/fork.zig");
 pub const group_model = @import("models/group.zig");
 pub const header_model = @import("models/header.zig");
 pub const network = @import("network.zig");
+pub const p2p_spec = @import("p2p/root.zig");
 pub const powercut = @import("powercut.zig");
 pub const propagation = @import("propagation.zig");
 pub const property = @import("property/root.zig");
@@ -26,6 +27,7 @@ test {
     _ = utxo_model;
     _ = v7_model;
     _ = network;
+    _ = p2p_spec;
     _ = powercut;
     _ = propagation;
     _ = property;

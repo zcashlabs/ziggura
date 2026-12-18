@@ -20,6 +20,9 @@ const wire = @import("../../wire/root.zig").propagation.wire;
 /// Maximum live `Want` reservations held by a requester (`MAX_WANTS_INFLIGHT = 64`).
 pub const max_client_wants: u32 = wire.max_wants_inflight;
 
+/// Maximum total outstanding requested parts across all live `Want`s (`PULL_WINDOW = 64`).
+pub const pull_window_parts: u32 = 64;
+
 /// Hard ceiling of live `Want` commitments held by a server (`2 * MAX_WANTS_INFLIGHT = 128`).
 pub const max_server_wants: u32 = wire.max_wants_inflight * 2;
 
@@ -29,13 +32,22 @@ pub const request_base_timeout_ms: u64 = 8_000;
 /// Minimum transfer rate for hard deadline sizing (`100 KB/s`, stock `REQUEST_MIN_RATE_BPS`).
 pub const request_min_rate_bps: u64 = 100_000;
 
+/// Stall timeout multiplier (`4 * (8 s + bytes / 100 KB/s)` >= 32 s, Spec 07 §5.10).
+pub const stall_multiplier: u64 = 4;
+
+/// First-stall pull pause duration (`30 s`, stock `LIVENESS_COOLDOWN`, Spec 07 §5.10).
+pub const liveness_cooldown_ms: u64 = 30_000;
+
 const high_bits_mask: u8 = 0b1100_0000;
 
 comptime {
     assert(max_client_wants == 64);
+    assert(pull_window_parts == 64);
     assert(max_server_wants == 128);
     assert(request_base_timeout_ms == 8_000);
     assert(request_min_rate_bps == 100_000);
+    assert(stall_multiplier == 4);
+    assert(liveness_cooldown_ms == 30_000);
     assert(profile.w2_max_n == 86);
 }
 
@@ -244,11 +256,16 @@ pub const Client = struct {
         assert(self.count <= max_client_wants and self.next_want_id != 0);
         try validate_bitmap_syntax(requested);
         try validate_want_shape(coding, stripe, requested);
-        if (self.count >= max_client_wants) return error.TooManyWants;
+        const req_parts = requested.count();
+        if (self.count >= max_client_wants or
+            self.outstanding_parts() + req_parts > pull_window_parts)
+        {
+            return error.TooManyWants;
+        }
 
         const free_idx = try self.check_reserve_and_find_slot(block_id, coding, stripe, requested);
         const total_outstanding = self.outstanding_bytes() +|
-            (@as(u64, requested.count()) *| @as(u64, coding.part_bytes));
+            (@as(u64, req_parts) *| @as(u64, coding.part_bytes));
         const deadline_ms = compute_deadline_ms(now_ms, total_outstanding);
         const want_id = self.alloc_want_id();
 
@@ -264,6 +281,7 @@ pub const Client = struct {
         };
         self.count += 1;
         assert(self.count >= 1 and self.count <= max_client_wants);
+        assert(self.outstanding_parts() <= pull_window_parts);
         return .{
             .want_id = want_id,
             .block_id = block_id,
@@ -317,6 +335,33 @@ pub const Client = struct {
         assert(self.count <= max_client_wants);
         assert(self.next_want_id != 0);
         return self.count;
+    }
+
+    /// Total unreceived requested parts across all live outgoing `Want`s (`0..=64`).
+    pub fn outstanding_parts(self: *const Client) u32 {
+        assert(self.count <= max_client_wants);
+        var total: u32 = 0;
+        var seen: u32 = 0;
+        for (&self.entries) |*entry| {
+            if (entry.want_id == 0) continue;
+            seen += 1;
+            const remaining = entry.requested.count() - entry.received.count();
+            total += remaining;
+        }
+        assert(seen == self.count);
+        assert(total <= pull_window_parts);
+        return total;
+    }
+
+    /// Session stall duration `4 * (8 s + outstanding_bytes / 100 KB/s)` (>= 32 s, Spec 07 §5.10).
+    pub fn stall_duration_ms(self: *const Client) u64 {
+        assert(self.count <= max_client_wants);
+        const bytes = self.outstanding_bytes();
+        const transfer_ms = div_ceil_u64(bytes *| 1_000, request_min_rate_bps);
+        const base = request_base_timeout_ms +| transfer_ms;
+        const stall_ms = base *| stall_multiplier;
+        assert(stall_ms >= request_base_timeout_ms * stall_multiplier);
+        return stall_ms;
     }
 
     /// Whether any live outgoing `Want` has reached its hard deadline (`now_ms >= deadline`).

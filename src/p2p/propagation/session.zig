@@ -17,16 +17,101 @@ pub const Error = mesh.Error || channels.Error || peer.Error || wants.Error || e
     PeerClosed,
     ResponseTimeout,
     UnwantedPart,
+    DuplicateHeaderMeta,
 };
 pub const Mesh = mesh.Mesh;
 pub const Stats = mesh.Stats;
 pub const max_peers = mesh.max_peers;
 pub const capability = wire.capability;
+pub const early_control_cap: u32 = 64;
 const Mask = mesh.Mask;
 const View = peer.View;
 const Block = bp.Block;
 const frame_turns = 8;
 const push_grace_ms = 250;
+
+/// One early `StripeDone` or `BlockDone` held until its block is admitted (Spec 07 §5.6 rule 3).
+pub const EarlyControl = struct {
+    block_id: c.Hash,
+    stripe: ?u32,
+};
+
+/// 64-entry per-session control early-record buffer obeying Spec 07 §5.6 rule 3 eviction rules.
+pub const EarlyControlBuffer = struct {
+    items: [early_control_cap]EarlyControl = undefined,
+    len: u32 = 0,
+
+    pub fn clear(self: *EarlyControlBuffer) void {
+        self.len = 0;
+        assert(self.len == 0);
+        assert(self.items.len == early_control_cap);
+    }
+
+    pub fn push_block_done(self: *EarlyControlBuffer, block_id: c.Hash) void {
+        assert(self.len <= early_control_cap);
+        var write_idx: u32 = 0;
+        var i: u32 = 0;
+        while (i < self.len) : (i += 1) {
+            const entry = self.items[i];
+            if (entry.stripe != null and mesh.same(entry.block_id, block_id)) continue;
+            self.items[write_idx] = entry;
+            write_idx += 1;
+        }
+        self.len = write_idx;
+        if (self.len == early_control_cap) {
+            const evict_idx = self.oldest_stripe_done() orelse 0;
+            self.remove_at(evict_idx);
+        }
+        self.items[self.len] = .{ .block_id = block_id, .stripe = null };
+        self.len += 1;
+        assert(self.len <= early_control_cap);
+    }
+
+    pub fn push_stripe_done(self: *EarlyControlBuffer, block_id: c.Hash, stripe: u32) void {
+        assert(self.len <= early_control_cap);
+        if (self.len == early_control_cap) {
+            const evict_idx = self.oldest_stripe_done() orelse return;
+            self.remove_at(evict_idx);
+        }
+        self.items[self.len] = .{ .block_id = block_id, .stripe = stripe };
+        self.len += 1;
+        assert(self.len <= early_control_cap);
+    }
+
+    pub fn take_next(self: *EarlyControlBuffer, block_id: c.Hash) ?EarlyControl {
+        assert(self.len <= early_control_cap);
+        var i: u32 = 0;
+        while (i < self.len) : (i += 1) {
+            if (mesh.same(self.items[i].block_id, block_id)) {
+                const entry = self.items[i];
+                self.remove_at(i);
+                assert(self.len < early_control_cap);
+                return entry;
+            }
+        }
+        return null;
+    }
+
+    fn oldest_stripe_done(self: *const EarlyControlBuffer) ?u32 {
+        assert(self.len <= early_control_cap);
+        var i: u32 = 0;
+        while (i < self.len) : (i += 1) {
+            if (self.items[i].stripe != null) return i;
+        }
+        assert(i == self.len);
+        return null;
+    }
+
+    fn remove_at(self: *EarlyControlBuffer, idx: u32) void {
+        assert(idx < self.len and self.len <= early_control_cap);
+        var j: u32 = idx;
+        while (j + 1 < self.len) : (j += 1) {
+            self.items[j] = self.items[j + 1];
+        }
+        self.len -= 1;
+        assert(self.len < early_control_cap);
+    }
+};
 
 pub const Session = struct {
     pipe: channels.Channels,
@@ -39,7 +124,10 @@ pub const Session = struct {
     client: wants.Client,
     server: wants.Server,
     end_pending: bool,
-    early_done: ?c.Hash,
+    early_control: EarlyControlBuffer,
+    stall_strikes: u8,
+    stall_since_ms: u64,
+    pull_paused_until_ms: u64,
     next_work_ms: ?u64,
     grace: ?struct { id: c.Hash, until: u64 },
 
@@ -71,7 +159,10 @@ pub const Session = struct {
         self.client.init();
         self.server.init();
         self.end_pending = false;
-        self.early_done = null;
+        self.early_control.clear();
+        self.stall_strikes = 0;
+        self.stall_since_ms = 0;
+        self.pull_paused_until_ms = 0;
         self.next_work_ms = null;
         self.grace = null;
         assert(self.client.pending() == 0);
@@ -90,7 +181,8 @@ pub const Session = struct {
         assert(self.slot < max_peers);
         var next = self.pipe.next_wake_ms(now_ms);
         if (self.next_work_ms) |target| earlier(&next, target);
-        if (self.client.next_deadline_ms()) |d| earlier(&next, d);
+        if (self.stall_deadline_ms()) |d| earlier(&next, d);
+        if (self.pull_paused_until_ms > now_ms) earlier(&next, self.pull_paused_until_ms);
         if (self.grace) |g| if (g.until > now_ms) earlier(&next, g.until);
         if (self.shared.claim) |claim| {
             earlier(&next, self.shared.route.next_wake());
@@ -131,7 +223,9 @@ pub const Session = struct {
         const pipe = &self.pipe;
         assert(self.stats.negotiated);
         const state = &owner.host.head;
+        self.views.advance_top(state.chain.height);
         self.shared.expire(state, now_ms, &self.stats);
+        self.sync_retired();
         self.next_work_ms = null;
         for (0..frame_turns) |_| {
             try self.pipe.pump(mux, now_ms);
@@ -156,12 +250,45 @@ pub const Session = struct {
                 self.pipe.consume_data();
                 progressed = true;
             }
-            if (self.client.expired(now_ms)) return error.ResponseTimeout;
+            if (self.check_stall(now_ms)) return error.ResponseTimeout;
             if (try self.queue(state, now_ms)) progressed = true;
             if (!progressed) return;
         }
         self.next_work_ms = now_ms;
         assert(self.pipe.is_active());
+    }
+
+    pub fn stall_deadline_ms(self: *const Session) ?u64 {
+        assert(self.slot < max_peers);
+        if (self.client.pending() == 0) return null;
+        const deadline = self.stall_since_ms +| self.client.stall_duration_ms();
+        assert(deadline >= self.stall_since_ms);
+        return deadline;
+    }
+
+    /// Two-strike stall policy (Spec 07 §5.10): strike 1 pauses pulls for 30 s; strike 2 closes.
+    pub fn check_stall(self: *Session, now_ms: u64) bool {
+        assert(self.slot < max_peers);
+        const deadline = self.stall_deadline_ms() orelse return false;
+        if (now_ms < deadline) return false;
+        self.stall_strikes +|= 1;
+        if (self.stall_strikes == 1) {
+            self.pull_paused_until_ms = now_ms +| wants.liveness_cooldown_ms;
+            self.stall_since_ms = now_ms;
+            if (self.shared.claim != null) self.shared.route.release(self.slot);
+            assert(self.pull_paused_until_ms >= now_ms);
+            return false;
+        }
+        assert(self.stall_strikes >= 2);
+        return true;
+    }
+
+    fn sync_retired(self: *Session) void {
+        assert(self.slot < max_peers);
+        const rid = self.shared.retired orelse return;
+        if (self.views.find_retired(rid) != null or self.views.is_dropped(rid)) return;
+        self.views.retire(rid, self.shared.retired_height, self.shared.retired_parts);
+        assert(self.views.retired_count <= peer.max_retired_records);
     }
 
     fn control(self: *Session, head: *const ledger.State, msg: wire.ControlMessage) Error!void {
@@ -173,37 +300,45 @@ pub const Session = struct {
                     const parts = &known.parts;
                     break :blk parts.coding;
                 } else null;
-                const old = b == null and self.views.find(want.block_id) != null;
+                const old = b == null and
+                    (self.views.find_retired(want.block_id) != null or
+                        self.views.find(want.block_id) != null);
                 try self.server.admit(want, coding, old);
                 self.stats.requests_received +|= 1;
                 assert(self.server.pending() > 0);
             },
             .block_done => |done| {
-                const v = self.views.find(done.block_id) orelse {
-                    self.early_done = done.block_id;
+                if (self.views.find_retired(done.block_id) != null) return;
+                const b = self.shared.find(head, done.block_id);
+                const v = self.views.find(done.block_id);
+                if (b == null or v == null or v.?.dropped) {
+                    self.early_control.push_block_done(done.block_id);
                     return;
-                };
-                try v.done(null, self.shared.find(head, done.block_id));
+                }
+                try v.?.done(null, b);
             },
             .stripe_done => |done| {
-                const v = self.views.find(done.block_id) orelse return;
-                try v.done(done.stripe, self.shared.find(head, done.block_id));
+                if (self.views.find_retired(done.block_id) != null) return;
+                const b = self.shared.find(head, done.block_id);
+                const v = self.views.find(done.block_id);
+                if (b == null or v == null or v.?.dropped) {
+                    self.early_control.push_stripe_done(done.block_id, done.stripe);
+                    return;
+                }
+                try v.?.done(done.stripe, b);
             },
         }
         assert(self.stats.negotiated);
     }
 
-    fn view(self: *Session, id: c.Hash) *View {
-        const v = self.views.ensure(id);
-        if (self.early_done) |done| {
-            if (mesh.same(id, done)) {
-                v.block_done = true;
-                self.early_done = null;
-            }
+    fn replay_early_control(self: *Session, v: *View, current: ?*const Block) Error!void {
+        assert(v.knows());
+        var count: u32 = 0;
+        while (count < early_control_cap) : (count += 1) {
+            const entry = self.early_control.take_next(v.id) orelse break;
+            try v.done(entry.stripe, current);
         }
-        assert(mesh.same(id, v.id));
-        assert(self.views.count != 0);
-        return v;
+        assert(count <= early_control_cap);
     }
 
     fn data(
@@ -217,20 +352,14 @@ pub const Session = struct {
         assert(self.pipe.is_active());
         const shared = self.shared;
         switch (msg.*) {
-            .header_meta => |*meta| {
-                const status = try shared.admit(owner, meta, now_ms, now, allow, &self.stats);
-                const id = c.sha256d(meta.header);
-                const v = self.view(id);
-                v.header_received = true;
-                if (status == .deferred or status == .fallback) v.dropped = true;
-                assert(v.knows());
-            },
+            .header_meta => |*meta| try self.handle_header_meta(owner, meta, now_ms, now, allow),
             .have => |have| {
-                const v = self.views.find(have.block_id) orelse return error.UnknownBlock;
+                if (try self.views.charge_retired(have.block_id, have.count, 0)) return;
                 const b = shared.find(&owner.host.head, have.block_id) orelse {
-                    return v.drop(have.count, 0);
+                    return self.views.charge_dropped(have.block_id, have.count, 0);
                 };
-                if (v.dropped) return v.drop(have.count, 0);
+                const v = self.views.find(have.block_id) orelse return error.UnknownBlock;
+                if (v.dropped) return self.views.charge_dropped(have.block_id, have.count, 0);
                 const previous = v.pushes;
                 try v.have(have, b, mesh.same(b.proposer, self.remote));
                 const pushes = v.pushes & ~previous;
@@ -241,10 +370,45 @@ pub const Session = struct {
             .part => |*part| try self.receive(owner, part, now_ms, now),
             .want_end => |end| {
                 try self.client.finish(end);
+                self.stall_since_ms = if (self.client.pending() > 0) now_ms else 0;
                 if (shared.claim != null) shared.route.finish(self.slot, end.want_id);
             },
         }
         assert(self.stats.negotiated);
+    }
+
+    fn handle_header_meta(
+        self: *Session,
+        owner: anytype,
+        meta: *const wire.HeaderMetaView,
+        now_ms: u64,
+        now: u32,
+        allow: bool,
+    ) Error!void {
+        assert(self.pipe.is_active());
+        if (meta.header.len != 177) return error.WrongSolution;
+        const id = c.sha256d(meta.header);
+        if (self.views.find_retired(id)) |rec| {
+            if (rec.header_received) return error.DuplicateHeaderMeta;
+            rec.header_received = true;
+            rec.header_crossed = true;
+            return;
+        }
+        if (self.views.find(id)) |existing| {
+            if (existing.header_received) return error.DuplicateHeaderMeta;
+        }
+        const status = try self.shared.admit(owner, meta, now_ms, now, allow, &self.stats);
+        self.views.advance_top(owner.host.head.chain.height);
+        self.sync_retired();
+        const v = self.views.ensure(id);
+        v.header_received = true;
+        if (status == .deferred or status == .fallback) {
+            v.dropped = true;
+            self.views.mark_dropped(id);
+        } else {
+            try self.replay_early_control(v, self.shared.find(&owner.host.head, id));
+        }
+        assert(v.knows());
     }
 
     fn receive(
@@ -254,12 +418,17 @@ pub const Session = struct {
         now_ms: u64,
         now: u32,
     ) Error!void {
+        if (try self.views.charge_retired(p.block_id, 0, 1)) return;
+        const b = self.shared.find(&owner.host.head, p.block_id) orelse {
+            return self.views.charge_dropped(p.block_id, 0, 1);
+        };
         const v = self.views.find(p.block_id) orelse return error.UnknownBlock;
-        const b = self.shared.find(&owner.host.head, p.block_id) orelse return v.drop(0, 1);
         const parts = &b.parts;
-        if (v.dropped) return v.drop(0, 1);
+        if (v.dropped) return self.views.charge_dropped(p.block_id, 0, 1);
         const bit = try v.validate(p, b);
-        try self.client.attribute(p.block_id, p.index, (v.pushes & bit) != 0);
+        const pushed = (v.pushes & bit) != 0;
+        try self.client.attribute(p.block_id, p.index, pushed);
+        if (!pushed) self.stall_since_ms = now_ms;
         assert(v.received & bit == 0);
         if (b.phase == .assembled) {
             // Ordered push traffic can cross a BlockDone. Check late proofs as well.
@@ -273,7 +442,12 @@ pub const Session = struct {
             self.stats.parts_received +|= 1;
         } else {
             const result = try self.shared.receive(owner, p, now_ms, now, &self.stats);
-            if (result == .fallback) v.dropped = true;
+            self.views.advance_top(owner.host.head.chain.height);
+            if (result == .fallback) {
+                v.dropped = true;
+                self.views.mark_dropped(p.block_id);
+                self.sync_retired();
+            }
         }
         v.received |= bit;
         assert(v.knows());
@@ -284,11 +458,12 @@ pub const Session = struct {
         assert(pipe.is_active());
         const offer = self.shared.offer(state);
         if (offer) |b| {
-            const v = self.view(b.id);
+            const v = self.views.ensure(b.id);
             if (!v.knows() and pipe.can_send_data()) {
                 const meta = try b.metadata();
                 try pipe.send_header_meta(&meta);
                 v.header_sent = true;
+                try self.replay_early_control(v, b);
                 self.stats.headers_sent +|= 1;
                 return true;
             }
@@ -312,11 +487,15 @@ pub const Session = struct {
     }
 
     fn pull(self: *Session, now: u64) Error!bool {
+        if (now < self.pull_paused_until_ms) return false;
         const claim = self.shared.claim orelse return false;
         const b = self.shared.pending().?;
         const parts = &b.parts;
         const v = self.views.find(b.id) orelse return false;
-        if (v.dropped or !v.knows() or self.client.pending() >= wire.max_wants_inflight) {
+        const room = wants.pull_window_parts -| self.client.outstanding_parts();
+        if (v.dropped or !v.knows() or
+            self.client.pending() >= wire.max_wants_inflight or room == 0)
+        {
             return false;
         }
         const coding = parts.coding;
@@ -327,16 +506,22 @@ pub const Session = struct {
         const flags = route.select(self.slot, coding.k, claim.received, available & ~v.requested);
         if (flags == 0) return false;
         var request = wire.WantBitmap.empty;
+        var selected: Mask = 0;
         var rest = flags;
-        while (rest != 0) : (rest &= rest - 1) {
-            const marked = request.set(@ctz(rest));
+        var taken: u32 = 0;
+        while (rest != 0 and taken < room) : (taken += 1) {
+            const slot: u32 = @ctz(rest);
+            rest &= rest - 1;
+            const marked = request.set(slot);
             assert(marked);
+            selected |= mesh.mask(slot);
         }
         assert(request.count() <= coding.k - parts.count);
         const want = try self.client.reserve(b.id, coding, 0, request, now);
+        if (self.client.pending() == 1) self.stall_since_ms = now;
         try self.pipe.send_want(want);
-        route.reserve(self.slot, want.want_id, flags, now);
-        v.requested |= flags;
+        route.reserve(self.slot, want.want_id, selected, now);
+        v.requested |= selected;
         self.stats.requests_sent +|= 1;
         return true;
     }

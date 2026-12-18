@@ -54,7 +54,7 @@ pub const ml_dsa_65_sig_bytes: u32 = mldsa.signature_bytes;
 pub const composite_sig_bytes: u32 = ed25519_sig_bytes + ml_dsa_65_sig_bytes;
 pub const ml_dsa_handshake_context = "Zakura TLS 1.3 Ed25519+ML-DSA-65 v1";
 pub const max_node_keys: u8 = 32;
-pub const max_earlier_node_ids: u8 = max_node_keys - 1;
+pub const max_earlier_node_ids: u8 = max_node_keys - 2;
 pub const node_key_entry_bytes: u32 = 2 + key_bytes;
 pub const max_node_key_list_bytes: u32 = 1 + @as(u32, max_node_keys) * node_key_entry_bytes;
 pub const max_credential_key_bytes: u32 = 2_592;
@@ -88,6 +88,7 @@ comptime {
     assert(client_cert_verify_context.len == 33);
     assert(cert_verify_content_bytes == 130);
     assert(max_node_key_list_bytes == 1_089);
+    assert(max_earlier_node_ids == 30);
     assert(max_credential_key_bytes < fingerprint_only_flag);
     assert(ml_dsa_65_key_bytes == 1_952);
     assert(ml_dsa_65_sig_bytes == 3_309);
@@ -409,6 +410,7 @@ pub const NodeKeyList = struct {
         assert(self.count >= 1);
         assert(self.count <= max_node_keys);
         const shortest = self.shortest_prefix_keeping(required_tags) orelse return 0;
+        assert(shortest >= 2);
         var out_count: u8 = 0;
         var prefix_len: u8 = shortest;
         while (prefix_len < self.count) : (prefix_len += 1) {
@@ -421,6 +423,7 @@ pub const NodeKeyList = struct {
 
     fn shortest_prefix_keeping(self: *const NodeKeyList, required_tags: []const u16) ?u8 {
         assert(self.count >= 1);
+        if (required_tags.len < 2) return null;
         var shortest: u8 = 1;
         for (required_tags) |tag| {
             var found: ?u8 = null;
@@ -434,6 +437,7 @@ pub const NodeKeyList = struct {
             const pos = found orelse return null;
             if (pos > shortest) shortest = pos;
         }
+        if (shortest < 2) return null;
         assert(shortest <= self.count);
         return shortest;
     }
@@ -1156,6 +1160,46 @@ test "Zakura full composite Ed25519+ML-DSA-65 KAT and TLS-8 earlier IDs" {
     try testing.expectEqual(@as(u8, 2), count);
     try testing.expectEqualSlices(u8, &ident.node_id, &earlier[0]);
     try testing.expectEqualSlices(u8, &compute_node_id(list4.entries[0..3]), &earlier[1]);
+}
+
+test "Spec 01 §4.7 MAX_EARLIER_NODE_IDS is 30: 32-key list yields 30 and 31 fails closed" {
+    try testing.expectEqual(@as(u8, 30), max_earlier_node_ids);
+    const rfc_pk = parse_hex_32(
+        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+    );
+    var entries33: [max_node_keys + 1]KeyListEntry = undefined;
+    entries33[0] = .{ .tag = ed25519_key_tag, .value = rfc_pk };
+    entries33[1] = .{ .tag = ml_dsa_65_key_tag, .value = [_]u8{0x33} ** key_bytes };
+    for (2..entries33.len) |i| {
+        entries33[i] = .{
+            .tag = @intCast(ml_dsa_65_key_tag + i - 1),
+            .value = [_]u8{@intCast(i)} ** key_bytes,
+        };
+    }
+
+    // 32 entries with s = 2 signing tags produces exactly 30 earlier IDs (31 total proven IDs).
+    const list32 = try NodeKeyList.from_entries(entries33[0..max_node_keys]);
+    var earlier: [max_earlier_node_ids][key_bytes]u8 = undefined;
+    const count = list32.earlier_ids(&composite_key_tags, &earlier);
+    try testing.expectEqual(@as(u8, 30), count);
+    try testing.expectEqualSlices(u8, &compute_node_id(list32.entries[0..2]), &earlier[0]);
+    try testing.expectEqualSlices(u8, &compute_node_id(list32.entries[0..31]), &earlier[29]);
+    try testing.expect(list32.proves_dialed_id(list32.id, &composite_key_tags));
+    try testing.expect(list32.proves_dialed_id(earlier[0], &composite_key_tags));
+    try testing.expect(list32.proves_dialed_id(earlier[29], &composite_key_tags));
+    try testing.expect(!list32.proves_dialed_id(
+        compute_node_id(list32.entries[0..1]),
+        &composite_key_tags,
+    ));
+
+    // 33-entry list (which would yield 31 earlier IDs) and s < 2 queries fail closed.
+    try testing.expectError(error.InvalidEntryCount, NodeKeyList.from_entries(&entries33));
+    try testing.expectEqual(@as(u8, 0), list32.earlier_ids(&.{ed25519_key_tag}, &earlier));
+    try testing.expectEqual(
+        @as(u8, 0),
+        list32.earlier_ids(&.{ ed25519_key_tag, ed25519_key_tag }, &earlier),
+    );
+    try testing.expect(!list32.proves_dialed_id(list32.id, &.{ed25519_key_tag}));
 }
 
 test "seeded malformed byte fuzzing of credential, SPKI, and key-list decoders never panics" {

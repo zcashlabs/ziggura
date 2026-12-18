@@ -36,12 +36,13 @@ pub const Book = discovery_book.Book(book_capacity);
 pub const default_record_ttl_secs: u64 = 24 * 60 * 60;
 pub const default_refresh_lead_secs: u64 = 10 * 60;
 
-/// Exact set of native services advertised on loopback (discovery, header/block sync, tx relay).
+/// Lexicographically sorted native services advertised on loopback (Spec 03 §6.3).
 pub const advertised_services = [_][]const u8{
+    v2_relay_wire.service_id,
+    record.service_block_sync,
     record.service_discovery,
     record.service_header_sync,
-    record.service_block_sync,
-    v2_relay_wire.service_id,
+    record.service_service_discovery,
 };
 
 const seq_magic = "ZKdseq01";
@@ -56,7 +57,10 @@ comptime {
     assert(book_capacity == 64);
     assert(default_record_ttl_secs == record.default_max_record_ttl);
     assert(default_refresh_lead_secs < default_record_ttl_secs);
-    assert(advertised_services.len == 4);
+    assert(advertised_services.len == 5);
+    for (1..advertised_services.len) |i| {
+        assert(std.mem.order(u8, advertised_services[i - 1], advertised_services[i]) == .lt);
+    }
     assert(seq_magic.len == 8);
     assert(seq_seal_domain.len == 16);
     assert(seq_file_bytes == 84);

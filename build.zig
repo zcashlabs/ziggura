@@ -175,7 +175,7 @@ fn index_load(
     load.dependOn(&b.addRunArtifact(tool).step);
 }
 
-const Suite = enum { core, headers, pool, v7, forks, bp, groups, utxos, all };
+const Suite = enum { core, headers, pool, v7, forks, bp, groups, utxos, p2p, all };
 
 fn deterministic(b: *std.Build, node: *std.Build.Step.Compile) void {
     const seed = b.option(u64, "seed", "First deterministic case seed") orelse 0;

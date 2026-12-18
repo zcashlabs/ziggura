@@ -714,6 +714,105 @@ test "real Mainnet blocks 0..10 extension and real NU7 recording rejection" {
     );
 }
 
+test "S3: draining subscription enforces credit, parent, and linkage checks" {
+    var entries: [10]catalog.Entry = undefined;
+    var bodies: [10 * regtest_cap]u8 = undefined;
+    var cat = try catalog.Catalog.init(.regtest, &entries, &bodies);
+    try extend_regtest_catalog(&cat, 2, 19);
+
+    const target = codec_chain.sha256d("draining-strict-target");
+    var planner = try locator.Planner.init(&cat, .{ .page_window_headers = 1 });
+    try planner.on_peer_status(&cat, .{
+        .work_anchor_height = 0,
+        .work_anchor_hash = cat.entries[0].hash,
+        .selected_tip_height = 5,
+        .selected_tip_hash = target,
+        .suffix_cumulative_work = @splat(0),
+        .oldest_retained_height = 0,
+        .max_headers_per_response = 4,
+        .max_subscriptions = 1,
+        .max_message_bytes = 65_536,
+        .tree_aux_schema_mask = 0,
+    });
+    const open = (try planner.poll_action(&cat)).open_subscription;
+    planner.reset_for_tip(&cat);
+    try testing.expect(planner.has_draining());
+
+    var page_buf: [2048]u8 = undefined;
+    const h0 = try cat.header(0);
+    // 1. Over-credit draining page (count=2 when credit=1) fails CreditExhausted.
+    var two_hdrs: [2 * 177]u8 = undefined;
+    @memcpy(two_hdrs[0..177], h0);
+    @memcpy(two_hdrs[177..], h0);
+    const f_over = try v2.header_sync.encode_headers_frame(&page_buf, &.{
+        .subscription_id = open.subscription_id,
+        .initial_target_tip_hash = target,
+        .common_ancestor_height = 2,
+        .common_ancestor_hash = cat.tip(),
+        .reaches_initial_target = false,
+        .tree_aux_schema = .none,
+        .headers_bytes = &two_hdrs,
+        .body_sizes = &.{ 200, 200 },
+        .tree_aux_records = &.{},
+    }, 177);
+    const d_over = try v2.header_sync.decode_frame(f_over, 177, v2.header_sync.frame_cap);
+    try testing.expectError(
+        error.CreditExhausted,
+        planner.on_headers_page(
+            &cat,
+            &d_over.message.headers,
+            @intCast(f_over.len - 8),
+            test_now_seconds,
+        ),
+    );
+
+    // 2. Wrong parent on draining page fails InvalidParent.
+    const f_par = try v2.header_sync.encode_headers_frame(&page_buf, &.{
+        .subscription_id = open.subscription_id,
+        .initial_target_tip_hash = target,
+        .common_ancestor_height = 2,
+        .common_ancestor_hash = [_]u8{0xef} ** 32,
+        .reaches_initial_target = false,
+        .tree_aux_schema = .none,
+        .headers_bytes = h0,
+        .body_sizes = &.{200},
+        .tree_aux_records = &.{},
+    }, 177);
+    const d_par = try v2.header_sync.decode_frame(f_par, 177, v2.header_sync.frame_cap);
+    try testing.expectError(
+        error.InvalidParent,
+        planner.on_headers_page(
+            &cat,
+            &d_par.message.headers,
+            @intCast(f_par.len - 8),
+            test_now_seconds,
+        ),
+    );
+
+    // 3. Broken header linkage on draining page fails InvalidLinkage.
+    const f_lnk = try v2.header_sync.encode_headers_frame(&page_buf, &.{
+        .subscription_id = open.subscription_id,
+        .initial_target_tip_hash = target,
+        .common_ancestor_height = 2,
+        .common_ancestor_hash = cat.tip(),
+        .reaches_initial_target = false,
+        .tree_aux_schema = .none,
+        .headers_bytes = h0,
+        .body_sizes = &.{200},
+        .tree_aux_records = &.{},
+    }, 177);
+    const d_lnk = try v2.header_sync.decode_frame(f_lnk, 177, v2.header_sync.frame_cap);
+    try testing.expectError(
+        error.InvalidLinkage,
+        planner.on_headers_page(
+            &cat,
+            &d_lnk.message.headers,
+            @intCast(f_lnk.len - 8),
+            test_now_seconds,
+        ),
+    );
+}
+
 test "restarted peer with finalized oldest_retained_height > 0 syncs from genesis via Grant" {
     const peer_total: u32 = 340;
     const finalized_anchor: u32 = 240;

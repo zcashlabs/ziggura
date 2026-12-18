@@ -510,7 +510,7 @@ pub const ControlState = struct {
                 @as(u32, @intCast(self.rx_buf.len - control_length_bytes)),
             );
             const plen = read_control_length(self.rx_buf[0..control_length_bytes], cap) catch {
-                return self.fail(close_oversize, .control_oversize, error.OversizedPayload);
+                return self.fail(close_neutral, .control_oversize, error.OversizedPayload);
             };
             self.expected_payload_len = plen;
         }
@@ -696,4 +696,25 @@ test "control handshake rejects wrong chain, identity mismatch, trailing bytes, 
     // Timeout after control_timeout_ms closes cleanly.
     try testing.expectError(error.ControlTimeout, init_ctrl.tick(100 + default_control_timeout_ms));
     try testing.expectEqual(Phase.closed, init_ctrl.phase);
+}
+
+test "Spec 02 §4.1 zero-length and >16384 control frames close with close_neutral (0)" {
+    const id_a = [_]u8{0x11} ** 32;
+    const id_b = [_]u8{0x22} ** 32;
+    var rx_buf: [512]u8 = undefined;
+    var len_hdr: [4]u8 = undefined;
+
+    for ([_]u32{ 0, v2.handshake.max_control_payload_bytes + 1 }) |bad_len| {
+        var resp = try ControlState.init(
+            Config.for_network(.responder, .mainnet, id_b, id_a),
+            &rx_buf,
+        );
+        try resp.start(100, [_]u8{0x03} ** 32);
+        try resp.accept_control_stream(0, 105);
+        std.mem.writeInt(u32, &len_hdr, bad_len, .little);
+        try testing.expectError(error.OversizedPayload, resp.feed(0, &len_hdr, false, 110));
+        try testing.expectEqual(Phase.closed, resp.phase);
+        try testing.expectEqual(close_neutral, resp.close_action.?.error_code);
+        try testing.expectEqual(CloseReason.control_oversize, resp.close_action.?.reason);
+    }
 }

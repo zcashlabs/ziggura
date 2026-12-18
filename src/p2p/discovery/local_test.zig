@@ -110,12 +110,17 @@ test "loopback record verifies across networks and leaves identity file intact" 
         try testing.expectEqualSlices(u8, &id.node_id, &verified.node_id);
         try testing.expectEqual(@as(u8, 1), verified.addr_count);
         try testing.expect(verified.addrs[0].eql(std.net.Address.initIp4(.{ 127, 0, 0, 1 }, port)));
-        try testing.expectEqual(@as(u8, 4), verified.service_count);
+        try testing.expectEqual(@as(u8, 5), verified.service_count);
         try testing.expect(verified.has_service(dr.service_discovery));
         try testing.expect(verified.has_service(dr.service_header_sync));
         try testing.expect(verified.has_service(dr.service_block_sync));
+        try testing.expect(verified.has_service(dr.service_service_discovery));
         try testing.expect(verified.has_service("tx-relay"));
-        try testing.expect(!verified.has_service(dr.service_service_discovery));
+        const svc_slice = verified.service_slice();
+        for (1..svc_slice.len) |si| {
+            const ord = std.mem.order(u8, svc_slice[si - 1], svc_slice[si]);
+            try testing.expectEqual(std.math.Order.lt, ord);
+        }
         try testing.expectEqual(base_now, verified.sequence);
         try testing.expectEqual(base_now + local.default_record_ttl_secs, verified.expires);
 
@@ -210,17 +215,18 @@ test "independent reopen same identity new port stays monotonic across restarts"
     const ctx = local.context_for(.regtest, base_now);
     const raw1 = book1.local_record().?.raw();
     const raw2 = book2.local_record().?.raw();
+    const peer_ip = std.net.Address.initIp4(.{ 127, 0, 0, 1 }, 18233);
     try testing.expectEqual(
         discovery_book.IngestOutcome.added,
-        try peer_book.ingest_hello(raw1, id_a.node_id, ctx),
+        try peer_book.ingest_hello(raw1, id_a.node_id, peer_ip, ctx),
     );
     try testing.expectEqual(
         discovery_book.IngestOutcome.updated,
-        try peer_book.ingest_hello(raw2, id_a.node_id, ctx),
+        try peer_book.ingest_hello(raw2, id_a.node_id, peer_ip, ctx),
     );
     try testing.expectEqual(
         discovery_book.IngestOutcome.ignored_older,
-        try peer_book.ingest_hello(raw1, id_a.node_id, ctx),
+        try peer_book.ingest_hello(raw1, id_a.node_id, peer_ip, ctx),
     );
     try testing.expectEqual(@as(u16, 19001), peer_book.get(id_a.node_id).?.addrs[0].getPort());
 

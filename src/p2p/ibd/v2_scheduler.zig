@@ -26,6 +26,8 @@ pub const header_window_bytes: u32 = 4 * 1024 * 1024;
 pub const header_timeout_ms: u64 = 4_000;
 pub const hedge_stall_ms: u64 = 1_500;
 pub const peer_stall_ms: u64 = 10_000;
+pub const unavailable_avoid_ms: u64 = 50;
+pub const floor_avoid_cooldown_ms: u64 = 8_000;
 pub const max_strikes: u8 = 3;
 
 comptime {
@@ -81,6 +83,9 @@ pub const PeerSlot = struct {
     ewma_ms: u32 = 150,
     last_progress_ms: u64 = 0,
     last_block_progress_ms: u64 = 0,
+    avoid_start: u32 = 0,
+    avoid_end: u32 = 0,
+    avoid_until_ms: u64 = 0,
     strikes: u8 = 0,
     caught_up: bool = false,
 
@@ -123,6 +128,22 @@ pub const PeerSlot = struct {
             if (start <= r_end and r.start_height <= end) return true;
         }
         return false;
+    }
+
+    pub fn avoids(self: *const PeerSlot, start: u32, count: u32, now_ms: u64) bool {
+        assert(count > 0);
+        assert(self.ranges_len <= max_peer_ranges);
+        if (now_ms >= self.avoid_until_ms or self.avoid_end < self.avoid_start) return false;
+        const end = start +| (count - 1);
+        return start <= self.avoid_end and self.avoid_start <= end;
+    }
+
+    pub fn set_avoid(self: *PeerSlot, start: u32, count: u32, until_ms: u64) void {
+        assert(count > 0);
+        assert(self.ranges_len <= max_peer_ranges);
+        self.avoid_start = start;
+        self.avoid_end = start +| (count - 1);
+        self.avoid_until_ms = until_ms;
     }
 };
 
@@ -678,7 +699,7 @@ pub const V2Engine = struct {
                 const next_ws = &self.window[(h + run) & t.window_mask];
                 if (next_ws.height != h + run or next_ws.state != .pending) break;
             }
-            const peer_slot = self.pick_peer_for_range(h, 1, t.no_peer) orelse return null;
+            const peer_slot = self.pick_peer_for_range(h, 1, t.no_peer, now_ms) orelse return null;
             const p = &self.peers[peer_slot];
             const adaptive = self.adaptive_range_len(p.max_blocks_per_response);
             var count = @min(run, adaptive);
@@ -693,15 +714,19 @@ pub const V2Engine = struct {
         return null;
     }
 
+    /// Floor-watchdog revocation (Spec 05 §6.3 rule 5): revokes a stalled head-zone range
+    /// from its current owner and reassigns exclusive ownership to another peer so no height
+    /// is ever owned by two peers at once; the revoked request stays on the wire and any late
+    /// body from the previous owner is dropped cleanly.
     fn pick_hedge_range(self: *V2Engine, now_ms: u64) ?RangeAssignment {
         const limit = @min(self.window_filled_height, self.committed_height + t.head_zone);
         var h = self.committed_height + 1;
         while (h <= limit) : (h += 1) {
             const ws = &self.window[h & t.window_mask];
-            if (ws.height != h or ws.state != .assigned or ws.hedge_peer != t.no_peer) continue;
+            if (ws.height != h or ws.state != .assigned) continue;
             if (now_ms < ws.assigned_ms + hedge_stall_ms) continue;
             const exclude = ws.primary_peer;
-            const peer_slot = self.pick_peer_for_range(h, 1, exclude) orelse continue;
+            const peer_slot = self.pick_peer_for_range(h, 1, exclude, now_ms) orelse continue;
             const p = &self.peers[peer_slot];
             var run: u32 = 1;
             const cap = @min(
@@ -711,10 +736,13 @@ pub const V2Engine = struct {
             while (run < cap) : (run += 1) {
                 const nws = &self.window[(h + run) & t.window_mask];
                 if (nws.height != h + run or nws.state != .assigned) break;
-                if (nws.hedge_peer != t.no_peer or nws.primary_peer != exclude) break;
+                if (nws.primary_peer != exclude) break;
                 if (!p.covers(h, run + 1) or p.overlaps_active(h, run + 1)) break;
             }
             if (!p.covers(h, run) or p.overlaps_active(h, run)) continue;
+            if (exclude < max_peers and self.peers[exclude].active) {
+                self.peers[exclude].set_avoid(h, run, now_ms +| floor_avoid_cooldown_ms);
+            }
             self.record_assignment(peer_slot, h, run, true, now_ms);
             self.stats.hedges_issued +|= 1;
             self.stats.batches_sent +|= 1;
@@ -728,7 +756,7 @@ pub const V2Engine = struct {
         slot: u8,
         start: u32,
         count: u32,
-        is_hedge: bool,
+        is_revocation: bool,
         now_ms: u64,
     ) void {
         assert(slot < max_peers and count > 0);
@@ -747,20 +775,28 @@ pub const V2Engine = struct {
             const h = start + @as(u32, @intCast(i));
             const ws = &self.window[h & t.window_mask];
             assert(ws.height == h);
-            if (is_hedge) {
-                ws.hedge_peer = slot;
+            ws.state = .assigned;
+            ws.primary_peer = slot;
+            ws.hedge_peer = t.no_peer;
+            ws.assigned_ms = now_ms;
+            if (is_revocation) {
                 ws.hedge_ms = now_ms;
-            } else {
-                ws.state = .assigned;
-                ws.primary_peer = slot;
-                ws.assigned_ms = now_ms;
+                ws.retries +|= 1;
             }
         }
     }
 
-    fn pick_peer_for_range(self: *const V2Engine, start: u32, min_count: u32, exclude: u8) ?u8 {
+    fn pick_peer_for_range(
+        self: *const V2Engine,
+        start: u32,
+        min_count: u32,
+        exclude: u8,
+        now_ms: u64,
+    ) ?u8 {
         var best: ?u8 = null;
         var best_cost: u64 = std.math.maxInt(u64);
+        var fallback: ?u8 = null;
+        var fallback_cost: u64 = std.math.maxInt(u64);
         for (0..max_peers) |i| {
             const slot: u8 = @intCast(i);
             if (slot == exclude) continue;
@@ -768,13 +804,19 @@ pub const V2Engine = struct {
             if (!p.can_request()) continue;
             if (!p.covers(start, min_count) or p.overlaps_active(start, min_count)) continue;
             const cost: u64 = @as(u64, p.ewma_ms) * (1 + @as(u64, p.ranges_len));
-            if (cost < best_cost) {
+            if (p.avoids(start, min_count, now_ms)) {
+                if (cost < fallback_cost) {
+                    fallback_cost = cost;
+                    fallback = slot;
+                }
+            } else if (cost < best_cost) {
                 best_cost = cost;
                 best = slot;
             }
         }
-        assert(best == null or best.? < max_peers);
-        return best;
+        const chosen = best orelse fallback;
+        assert(chosen == null or chosen.? < max_peers);
+        return chosen;
     }
 
     fn adaptive_range_len(self: *const V2Engine, peer_cap: u32) u32 {
@@ -804,6 +846,8 @@ pub const V2Engine = struct {
         const expected = self.hashes[h & t.hash_queue_mask];
         if (!std.mem.eql(u8, &expected, &cand.header_hash)) return false;
         const parsed = block.Parsed.parse(cand.bytes, self.network) catch return false;
+        // `rules.epoch(.regtest, h)` hardcodes `.canopy` and would reject modern regtest
+        // NU5/NU6.3/NU8 v5/v6/v7 blocks; full epoch-aware inspection runs in `host.accept_group`.
         if (self.network != .regtest) {
             _ = parsed.inspect(.{ .network = self.network, .height = h }) catch return false;
         }
@@ -811,6 +855,7 @@ pub const V2Engine = struct {
         if (h > self.window_filled_height) return true;
         const ws = &self.window[h & t.window_mask];
         if (ws.height != h or ws.state == .ready) return true;
+        if (ws.state == .assigned and ws.primary_peer != slot) return true;
         const dst = arena.slice_mut(h);
         @memcpy(dst[0..cand.bytes.len], cand.bytes);
         ws.state = .ready;
@@ -864,6 +909,9 @@ pub const V2Engine = struct {
         assert(p.ranges_len < max_peer_ranges);
     }
 
+    /// Handles `RangeUnavailable` as a non-fault (Spec 05 §4.5 rule 4 & §6.4 rule 4):
+    /// releases the range, avoids retrying it on `slot` for 50 ms so other peers pick it up
+    /// first, never charges strikes, and keeps the peer connected.
     pub fn on_range_unavailable(
         self: *V2Engine,
         slot: u8,
@@ -878,8 +926,8 @@ pub const V2Engine = struct {
         p.in_flight_blocks -|= (r.count -| r.received);
         remove_active_range(p, idx);
         self.release_range_slots(slot, r.start_height, r.count);
+        p.set_avoid(r.start_height, r.count, now_ms +| unavailable_avoid_ms);
         p.last_progress_ms = now_ms;
-        p.strikes +|= 1;
         if (r.start_height == self.committed_height + 1 and
             r.start_height <= self.window_filled_height)
         {
@@ -887,14 +935,14 @@ pub const V2Engine = struct {
             if (ws.height == r.start_height) {
                 ws.notfound_count +|= 1;
                 if (ws.notfound_count >= t.max_notfound_rollbacks and
-                    self.pick_peer_for_range(r.start_height, 1, slot) == null)
+                    self.pick_peer_for_range(r.start_height, 1, slot, now_ms) == null)
                 {
                     self.rollback_discovered(self.committed_height);
                 }
             }
         }
         assert(p.ranges_len < max_peer_ranges);
-        return p.strikes < max_strikes;
+        return true;
     }
 
     pub fn tick(self: *V2Engine, now_ms: u64) ?u8 {
