@@ -18,6 +18,8 @@ const CountingAllocator = struct {
     parent: std.mem.Allocator,
     allocs: u32 = 0,
     frees: u32 = 0,
+    resizes: u32 = 0,
+    remaps: u32 = 0,
 
     fn allocator(self: *CountingAllocator) std.mem.Allocator {
         assert(self.frees <= self.allocs);
@@ -56,6 +58,7 @@ const CountingAllocator = struct {
         const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
         assert(memory.len > 0);
         assert(self.frees <= self.allocs);
+        self.resizes += 1;
         return self.parent.rawResize(memory, alignment, new_len, ret_addr);
     }
 
@@ -69,6 +72,7 @@ const CountingAllocator = struct {
         const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
         assert(memory.len > 0);
         assert(self.frees <= self.allocs);
+        self.remaps += 1;
         return self.parent.rawRemap(memory, alignment, new_len, ret_addr);
     }
 
@@ -107,6 +111,8 @@ test "p2p_relay: deterministic multi-case sweep covers all suites with zero hot-
     const r1 = try relay.run_detailed(counter.allocator(), seed, cases, &fail, .none, &tel);
     try testing.expectEqual(@as(u32, 1), counter.allocs);
     try testing.expectEqual(@as(u32, 1), counter.frees);
+    try testing.expectEqual(@as(u32, 0), counter.resizes);
+    try testing.expectEqual(@as(u32, 0), counter.remaps);
     try testing.expectEqual(seed, r1.seed);
     try testing.expectEqual(cases, r1.cases);
     try testing.expect(r1.steps >= cases);

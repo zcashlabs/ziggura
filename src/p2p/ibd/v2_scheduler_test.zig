@@ -187,6 +187,19 @@ test "p2p/ibd/v2: multi-peer range pipelining, stall hedging, disconnect, and qu
     try testing.expectEqual(@as(u32, 1), hedge.start_height);
     try testing.expect(hedge.slot != r0.slot);
     try testing.expectEqual(@as(u64, 1), eng.stats.hedges_issued);
+    // Spec 05 §6.3: floor-watchdog revokes exclusively (no dual-peer ownership).
+    try testing.expectEqual(hedge.slot, eng.window[1 & t.window_mask].primary_peer);
+    try testing.expectEqual(t.no_peer, eng.window[1 & t.window_mask].hedge_peer);
+
+    // Late body from revoked peer r0.slot is dropped cleanly without faulting or buffering.
+    const late_cand = exchange.CandidateBlock{
+        .height = 1,
+        .header_hash = hashes[1],
+        .parent_hash = hashes[0],
+        .bytes = blocks_buf[1][0..lens[1]],
+    };
+    try testing.expect(eng.on_candidate_block(r0.slot, &late_cand, 1_800, arena));
+    try testing.expectEqual(t.SlotState.assigned, eng.window[1 & t.window_mask].state);
 
     // Disconnect r0.slot mid-range; hedge.slot delivers heights 1..32 cleanly.
     eng.on_disconnect(r0.slot, 2_000);
@@ -298,7 +311,7 @@ test "p2p/ibd/v2: Stream 6 interleaved multi-range disambiguation via ExpectedHa
     try testing.expectEqual(@as(u32, 1), ev1.candidate_block.height);
 }
 
-test "p2p/ibd/v2: RangeUnavailable strike limit and quarantine_bad_block" {
+test "p2p/ibd/v2: RangeUnavailable non-fault reassignment and quarantine_bad_block" {
     const eng = try testing.allocator.create(sched.V2Engine);
     defer testing.allocator.destroy(eng);
     var arena_val = try t.Arena.map();
@@ -317,25 +330,46 @@ test "p2p/ibd/v2: RangeUnavailable strike limit and quarantine_bad_block" {
 
     eng.init(.regtest, 0, hashes[0], hashes[0], 4, arena);
     ready_v2_peer(eng, 0, 4, hashes[4], 4, 100);
+    ready_v2_peer(eng, 1, 4, hashes[4], 4, 100);
     for (1..5) |h| arena.hashes[h] = hashes[h];
     eng.discovered_height = 4;
     eng.fill_window();
 
-    // Three RangeUnavailable responses exhaust max_strikes and signal disconnect.
-    for (0..sched.max_strikes) |attempt| {
-        const a = eng.next_range_assignment(200 + attempt * 10) orelse
-            return error.TestUnexpectedResult;
+    // Spec 05 §4.5 rule 4: RangeUnavailable is non-fault (0 strikes, keep=true) and
+    // reassigns the range to another peer first.
+    const first = eng.next_range_assignment(200) orelse return error.TestUnexpectedResult;
+    const keep_first = eng.on_range_unavailable(
+        first.slot,
+        .{ .start_height = first.start_height, .count = first.count },
+        205,
+    );
+    try testing.expect(keep_first);
+    try testing.expectEqual(@as(u8, 0), eng.peers[first.slot].strikes);
+    const second = eng.next_range_assignment(210) orelse return error.TestUnexpectedResult;
+    try testing.expect(second.slot != first.slot);
+    try testing.expect(eng.on_range_unavailable(
+        second.slot,
+        .{ .start_height = second.start_height, .count = second.count },
+        215,
+    ));
+    eng.on_disconnect(1, 220);
+
+    // Repeated sole-peer RangeUnavailable still triggers rollback_discovered without strikes.
+    for (0..t.max_notfound_rollbacks) |attempt| {
+        const a = eng.next_range_assignment(300 + attempt * 10) orelse break;
         const keep = eng.on_range_unavailable(
             a.slot,
             .{ .start_height = a.start_height, .count = a.count },
-            205 + attempt * 10,
+            305 + attempt * 10,
         );
-        try testing.expectEqual(attempt + 1 < sched.max_strikes, keep);
+        try testing.expect(keep);
+        try testing.expectEqual(@as(u8, 0), eng.peers[a.slot].strikes);
     }
 
     try testing.expectEqual(@as(u32, 0), eng.discovered_height);
 
     // Re-activate peer 1, deliver 1..4, quarantine height 3 -> bans peer 1 & rolls back to 2.
+    eng.on_disconnect(0, 490);
     ready_v2_peer(eng, 1, 4, hashes[4], 4, 500);
     for (1..5) |h| arena.hashes[h] = hashes[h];
     eng.discovered_height = 4;

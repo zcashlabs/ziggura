@@ -191,3 +191,19 @@ test "p2p_transport: every fault triggers expected failure class and replays ide
         try testing.expectEqualStrings(fail.text(), replay.text());
     }
 }
+
+test "p2p_transport: every suite enforces tightened T1/T4/T5/T6/T7/S6 invariants" {
+    const suite_count = std.meta.fields(transport.Suite).len;
+    for (0..suite_count) |idx| {
+        const seed: u64 = @intCast(idx);
+        const suite = transport.suite_for_seed(seed);
+        var failure = transport.Failure{};
+        const report = try transport.run(testing.allocator, seed, 1, &failure);
+        try testing.expectEqual(transport.FailureClass.none, failure.class);
+        const min_steps: u64 = switch (suite) {
+            .prelude_framing_dst, .mux_session_hygiene => 4,
+            else => 3,
+        };
+        try testing.expect(report.steps >= min_steps);
+    }
+}

@@ -12,6 +12,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const testing = std.testing;
+const dsess = @import("../../p2p/root.zig").discovery_session;
 const dm = @import("discovery.zig");
 
 const CountingAllocator = struct {
@@ -231,17 +232,8 @@ test "p2p_discovery: every Fault triggers its exact FailureClass and replays at 
 }
 
 test "p2p_discovery: Spec 03 §6.5 disclosure window BLAKE2b-64 test vector" {
-    const Blake2b64 = std.crypto.hash.blake2.Blake2b(64);
     const key = [_]u8{0x07} ** 32;
     const req = hex32("3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29");
-    var epoch_le: [8]u8 = undefined;
-    std.mem.writeInt(u64, &epoch_le, 123, .little);
-
-    var h = Blake2b64.init(.{ .key = &key, .context = "ZkDiscWindowV1__".* });
-    h.update(&req);
-    h.update(&epoch_le);
-    var out: [8]u8 = undefined;
-    h.final(&out);
-    const val = std.mem.readInt(u64, &out, .little);
+    const val = dsess.disclosure_window_hash(key, req, 123);
     try testing.expectEqual(@as(u64, 6_598_621_294_292_466_246), val);
 }

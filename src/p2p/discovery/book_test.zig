@@ -267,8 +267,11 @@ test "discovery_book: real discovery_record.zig Book(8) dual Ed25519 + ML-DSA-65
         &svcs,
         @splat(0x02),
     );
-    try testing.expectError(error.AuthorMismatch, book.ingest_hello(raw_a, id_b.node_id, ctx));
-    const hello_res = try book.ingest_hello(raw_a, id_a.node_id, ctx);
+    try testing.expectError(
+        error.AuthorMismatch,
+        book.ingest_hello(raw_a, id_b.node_id, loop_a[0], ctx),
+    );
+    const hello_res = try book.ingest_hello(raw_a, id_a.node_id, loop_a[0], ctx);
     try testing.expectEqual(db.IngestOutcome.added, hello_res);
 
     // Overwrite caller buffer; book retains verified owned copy that re-verifies cleanly.
@@ -377,7 +380,38 @@ test "discovery_book: AddressScope public_only, local_allowed, and loopback_only
 
     const ll6 = [16]u8{ 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
     const doc6 = [16]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
-    const nat64 = [16]u8{ 0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1 };
+    const nat64_pub = [16]u8{ 0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1 };
+    const nat64_priv = [16]u8{ 0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 1 };
+    const nat64_loc = [16]u8{ 0x00, 0x64, 0xff, 0x9b, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1 };
+    const v4compat_pub = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1 };
+    const v4compat_priv = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 1 };
+    const v4compat_loop = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 127, 0, 0, 1 };
+    const sixto4_pub = [16]u8{ 0x20, 0x02, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    const sixto4_priv = [16]u8{ 0x20, 0x02, 10, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    const sixto4_loop = [16]u8{ 0x20, 0x02, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    // Teredo (2001:0000::/32): last 4 bytes are bitwise-inverted client IPv4.
+    const teredo_pub = [16]u8{
+        0x20, 0x01, 0, 0, 1, 2, 3, 4, 0, 0, 0, 0, 0xfe, 0xfe, 0xfe, 0xfe,
+    };
+    const teredo_priv = [16]u8{
+        0x20, 0x01, 0, 0, 1, 2, 3, 4, 0, 0, 0, 0, 0xf5, 0xff, 0xff, 0xfe,
+    };
+    const teredo_loop = [16]u8{
+        0x20, 0x01, 0, 0, 1, 2, 3, 4, 0, 0, 0, 0, 0x80, 0xff, 0xff, 0xfe,
+    };
+
+    const folded_pub = [_]std.net.Address{
+        std.net.Address.initIp6(nat64_pub, 8233, 0, 0),
+        std.net.Address.initIp6(v4compat_pub, 8233, 0, 0),
+        std.net.Address.initIp6(sixto4_pub, 8233, 0, 0),
+        std.net.Address.initIp6(teredo_pub, 8233, 0, 0),
+    };
+    for (folded_pub) |good| {
+        try testing.expect(db.AddressScope.public_only.allows(good));
+        try testing.expect(db.AddressScope.local_allowed.allows(good));
+        try testing.expect(!db.AddressScope.loopback_only.allows(good));
+    }
+
     const bad_addrs = [_]std.net.Address{
         std.net.Address.initIp4(.{ 127, 0, 0, 1 }, 0),
         std.net.Address.initIp4(.{ 1, 1, 1, 1 }, 0),
@@ -393,7 +427,14 @@ test "discovery_book: AddressScope public_only, local_allowed, and loopback_only
         std.net.Address.initIp4(.{ 255, 255, 255, 255 }, 8233),
         std.net.Address.initIp6(ll6, 8233, 0, 0),
         std.net.Address.initIp6(doc6, 8233, 0, 0),
-        std.net.Address.initIp6(nat64, 8233, 0, 0),
+        std.net.Address.initIp6(nat64_priv, 8233, 0, 0),
+        std.net.Address.initIp6(nat64_loc, 8233, 0, 0),
+        std.net.Address.initIp6(v4compat_priv, 8233, 0, 0),
+        std.net.Address.initIp6(v4compat_loop, 8233, 0, 0),
+        std.net.Address.initIp6(sixto4_priv, 8233, 0, 0),
+        std.net.Address.initIp6(sixto4_loop, 8233, 0, 0),
+        std.net.Address.initIp6(teredo_priv, 8233, 0, 0),
+        std.net.Address.initIp6(teredo_loop, 8233, 0, 0),
     };
     for (bad_addrs) |bad| {
         try testing.expect(!db.AddressScope.public_only.allows(bad));
@@ -464,11 +505,16 @@ test "discovery_book: Hello auth, owned wire copy, shared IP isolation, sequence
     );
     try testing.expectError(
         error.AuthorMismatch,
-        book.ingest_hello(a_seq10, peer_b.public_key.toBytes(), ctx),
+        book.ingest_hello(a_seq10, peer_b.public_key.toBytes(), shared[0], ctx),
     );
     try testing.expectError(
         error.SelfRecord,
-        book.ingest_hello(expected_local[0..local_len], local_kp.public_key.toBytes(), ctx),
+        book.ingest_hello(
+            expected_local[0..local_len],
+            local_kp.public_key.toBytes(),
+            shared[0],
+            ctx,
+        ),
     );
 
     var bad_sig: [MockRecordMod.max_record_bytes]u8 = undefined;
@@ -476,7 +522,7 @@ test "discovery_book: Hello auth, owned wire copy, shared IP isolation, sequence
     bad_sig[a_seq10.len - 1] ^= 0x80;
     try testing.expectError(
         error.RecordInvalid,
-        book.ingest_hello(bad_sig[0..a_seq10.len], peer_a.public_key.toBytes(), ctx),
+        book.ingest_hello(bad_sig[0..a_seq10.len], peer_a.public_key.toBytes(), shared[0], ctx),
     );
 
     try testing.expectEqual(
@@ -486,7 +532,7 @@ test "discovery_book: Hello auth, owned wire copy, shared IP isolation, sequence
     try testing.expect(!book.get(peer_a.public_key.toBytes()).?.confirmed);
     try testing.expectEqual(
         db.IngestOutcome.unchanged,
-        try book.ingest_hello(a_seq10, peer_a.public_key.toBytes(), ctx),
+        try book.ingest_hello(a_seq10, peer_a.public_key.toBytes(), shared[0], ctx),
     );
     try testing.expect(book.get(peer_a.public_key.toBytes()).?.confirmed);
 
@@ -502,9 +548,10 @@ test "discovery_book: Hello auth, owned wire copy, shared IP isolation, sequence
     );
     try testing.expectEqual(
         db.IngestOutcome.ignored_older,
-        try book.ingest_hello(a_seq9, peer_a.public_key.toBytes(), ctx),
+        try book.ingest_hello(a_seq9, peer_a.public_key.toBytes(), shared[0], ctx),
     );
 
+    // Spec 03 §6.4: unexpired equal-sequence equivocation keeps stored record silently (no error).
     const a_conf = try MockRecordMod.sign_mock(
         &buf,
         peer_a,
@@ -515,11 +562,12 @@ test "discovery_book: Hello auth, owned wire copy, shared IP isolation, sequence
         &svcs,
         0,
     );
-    try testing.expectError(
-        error.SequenceConflict,
-        book.ingest_hello(a_conf, peer_a.public_key.toBytes(), ctx),
+    try testing.expectEqual(
+        db.IngestOutcome.kept_conflict,
+        try book.ingest_hello(a_conf, peer_a.public_key.toBytes(), shared[0], ctx),
     );
     try testing.expectEqual(@as(u64, 1), book.conflict_count);
+    try testing.expectEqual(now + 3600, book.get(peer_a.public_key.toBytes()).?.expires);
 
     // Distinct node_ids sharing the exact same IP:port coexist independently.
     const b_raw = try MockRecordMod.sign_mock(
@@ -534,7 +582,7 @@ test "discovery_book: Hello auth, owned wire copy, shared IP isolation, sequence
     );
     try testing.expectEqual(
         db.IngestOutcome.added,
-        try book.ingest_hello(b_raw, peer_b.public_key.toBytes(), ctx),
+        try book.ingest_hello(b_raw, peer_b.public_key.toBytes(), shared[0], ctx),
     );
     try testing.expectEqual(@as(u16, 2), book.count());
 
@@ -553,17 +601,18 @@ test "discovery_book: Hello auth, owned wire copy, shared IP isolation, sequence
     );
     try testing.expectEqual(
         db.IngestOutcome.updated,
-        try book.ingest_hello(a_rst, peer_a.public_key.toBytes(), lctx),
+        try book.ingest_hello(a_rst, peer_a.public_key.toBytes(), shared[0], lctx),
     );
     try testing.expectEqual(@as(u64, 1), book.get(peer_a.public_key.toBytes()).?.sequence);
     try testing.expectEqual(@as(u16, 1), book.prune_expired(later));
     try testing.expectEqual(@as(u16, 1), book.count());
 
-    const far_exp = later + db.default_max_record_ttl_secs + 1;
+    const max_ttl = db.default_max_record_ttl_secs + db.default_clock_skew_tolerance_secs;
+    const far_exp = later + max_ttl + 1;
     const far = try MockRecordMod.sign_mock(&buf, peer_b, lctx, 2, far_exp, &shared, &svcs, 0);
     try testing.expectError(
         error.FarFutureExpiry,
-        book.ingest_hello(far, peer_b.public_key.toBytes(), lctx),
+        book.ingest_hello(far, peer_b.public_key.toBytes(), shared[0], lctx),
     );
     const pub_addr = [_]std.net.Address{std.net.Address.initIp4(.{ 8, 8, 8, 8 }, 8233)};
     const bad_s = try MockRecordMod.sign_mock(
@@ -578,7 +627,7 @@ test "discovery_book: Hello auth, owned wire copy, shared IP isolation, sequence
     );
     try testing.expectError(
         error.AddressOutOfScope,
-        book.ingest_hello(bad_s, peer_b.public_key.toBytes(), lctx),
+        book.ingest_hello(bad_s, peer_b.public_key.toBytes(), pub_addr[0], lctx),
     );
 }
 
@@ -610,7 +659,7 @@ test "discovery_book: disclosure budget, fair rotation, services, exclusions, an
         const svcs: []const []const u8 = if ((i & 1) == 0) &svcs_full else &svcs_disc;
         const pad: usize = if (i % 5 == 0) 300 else 20;
         const raw = try MockRecordMod.sign_mock(&buf, kp, ctx, 1, now + 7200, &addr, svcs, pad);
-        _ = try book.ingest_hello(raw, kp.public_key.toBytes(), ctx);
+        _ = try book.ingest_hello(raw, kp.public_key.toBytes(), addr[0], ctx);
     }
 
     var seen: [40][32]u8 = undefined;
@@ -734,9 +783,9 @@ test "discovery_book: per-relay quota, confirmed-over-relayed eviction, and seed
     const h2 = keypair_for(521);
     const h3 = keypair_for(522);
     const raw_h1 = try MockRecordMod.sign_mock(&buf, h1, lctx, 1, now + 2000, &addr, &svcs, 0);
-    _ = try book.ingest_hello(raw_h1, h1.public_key.toBytes(), lctx);
+    _ = try book.ingest_hello(raw_h1, h1.public_key.toBytes(), addr[0], lctx);
     const raw_h2 = try MockRecordMod.sign_mock(&buf, h2, lctx, 1, now + 2000, &addr, &svcs, 0);
-    _ = try book.ingest_hello(raw_h2, h2.public_key.toBytes(), lctx);
+    _ = try book.ingest_hello(raw_h2, h2.public_key.toBytes(), addr[0], lctx);
     try testing.expectEqual(@as(u16, 4), book.count());
 
     try testing.expect(book.confirm(r2.public_key.toBytes(), now + 20));
@@ -752,7 +801,7 @@ test "discovery_book: per-relay quota, confirmed-over-relayed eviction, and seed
     const raw_h3 = try MockRecordMod.sign_mock(&buf, h3, lctx, 1, now + 2000, &addr, &svcs, 0);
     try testing.expectEqual(
         db.IngestOutcome.added,
-        try book.ingest_hello(raw_h3, h3.public_key.toBytes(), lctx),
+        try book.ingest_hello(raw_h3, h3.public_key.toBytes(), addr[0], lctx),
     );
     try testing.expectEqual(@as(u16, 4), book.count());
 
@@ -776,7 +825,7 @@ test "discovery_book: per-relay quota, confirmed-over-relayed eviction, and seed
             0,
         );
         if ((step & 1) == 0) {
-            _ = book.ingest_hello(raw, kp.public_key.toBytes(), sctx) catch {};
+            _ = book.ingest_hello(raw, kp.public_key.toBytes(), addr[0], sctx) catch {};
         } else {
             _ = book.ingest_relayed(raw, relay2.public_key.toBytes(), sctx) catch {};
         }
@@ -789,4 +838,155 @@ test "discovery_book: per-relay quota, confirmed-over-relayed eviction, and seed
         try testing.expect(res.payload_bytes <= 500);
         try testing.expect(book.count() <= 4);
     }
+}
+
+test "discovery_book: Spec 03 §6.5 disclosure window BLAKE2b-64 test vector (D1)" {
+    const key = [_]u8{0x07} ** 32;
+    const req = [_]u8{
+        0x3b, 0x6a, 0x27, 0xbc, 0xce, 0xb6, 0xa4, 0x2d,
+        0x62, 0xa3, 0xa8, 0xd0, 0x2a, 0x6f, 0x0d, 0x73,
+        0x65, 0x32, 0x15, 0x77, 0x1d, 0xe2, 0x43, 0xa6,
+        0x3a, 0xc0, 0x48, 0xa1, 0x8b, 0x59, 0xda, 0x29,
+    };
+    const h = db.disclosure_window_hash(key, req, 123);
+    try testing.expectEqual(@as(u64, 6_598_621_294_292_466_246), h);
+}
+
+test "discovery_book: clock-skew tolerance and strict expires < now boundary (D2)" {
+    const TestBook = db.BookWith(MockRecordMod, 8);
+    const book = try testing.allocator.create(TestBook);
+    defer testing.allocator.destroy(book);
+
+    const local_kp = keypair_for(700);
+    const p1 = keypair_for(701);
+    const p2 = keypair_for(702);
+    const p3 = keypair_for(703);
+    const now: u64 = 1_700_000_000;
+    const ctx = default_ctx(now);
+    const addr = [_]std.net.Address{std.net.Address.initIp4(.{ 127, 0, 0, 1 }, 19100)};
+    const svcs = [_][]const u8{"zakura.discovery.v1"};
+    var buf: [MockRecordMod.max_record_bytes]u8 = undefined;
+
+    book.init(.{
+        .local_node_id = local_kp.public_key.toBytes(),
+        .disclosure_key = @splat(0x22),
+        .scope = .loopback_only,
+    });
+
+    // Lower skew bound: now - 300 accepted, now - 301 rejected as Expired.
+    const r_lo_bad = try MockRecordMod.sign_mock(&buf, p1, ctx, 1, now - 301, &addr, &svcs, 0);
+    try testing.expectError(
+        error.Expired,
+        book.ingest_hello(r_lo_bad, p1.public_key.toBytes(), addr[0], ctx),
+    );
+    const r_lo_ok = try MockRecordMod.sign_mock(&buf, p1, ctx, 1, now - 300, &addr, &svcs, 0);
+    try testing.expectEqual(
+        db.IngestOutcome.added,
+        try book.ingest_hello(r_lo_ok, p1.public_key.toBytes(), addr[0], ctx),
+    );
+
+    // Upper skew bound: now + 86400 + 300 accepted, now + 86400 + 301 rejected as FarFutureExpiry.
+    const max_ok = now + db.default_max_record_ttl_secs + db.default_clock_skew_tolerance_secs;
+    const r_hi_bad = try MockRecordMod.sign_mock(&buf, p2, ctx, 1, max_ok + 1, &addr, &svcs, 0);
+    try testing.expectError(
+        error.FarFutureExpiry,
+        book.ingest_hello(r_hi_bad, p2.public_key.toBytes(), addr[0], ctx),
+    );
+    const r_hi_ok = try MockRecordMod.sign_mock(&buf, p2, ctx, 1, max_ok, &addr, &svcs, 0);
+    try testing.expectEqual(
+        db.IngestOutcome.added,
+        try book.ingest_hello(r_hi_ok, p2.public_key.toBytes(), addr[0], ctx),
+    );
+
+    // Exact boundary expires == now is UNEXPIRED (confirmable, selectable, not pruned).
+    const r_eq = try MockRecordMod.sign_mock(&buf, p3, ctx, 1, now, &addr, &svcs, 0);
+    try testing.expectEqual(
+        db.IngestOutcome.added,
+        try book.ingest_relayed(r_eq, p2.public_key.toBytes(), ctx),
+    );
+    try testing.expect(book.confirm(p3.public_key.toBytes(), now));
+    try testing.expect(!book.confirm(p3.public_key.toBytes(), now + 1));
+    var out: [4][]const u8 = undefined;
+    const sel_eq = try book.select(.{
+        .requester = local_kp.public_key.toBytes(),
+        .now = now,
+        .limit = 4,
+    }, &out);
+    // p2 (max_ok) and p3 (now) are unexpired; p1 (now - 300) is expired in book.
+    try testing.expectEqual(@as(u16, 2), sel_eq.count);
+    // At now, only p1 (expires = now - 300 < now) is pruned; p3 (expires == now) survives.
+    try testing.expectEqual(@as(u16, 1), book.prune_expired(now));
+    try testing.expect(book.get(p3.public_key.toBytes()) != null);
+    // At now + 1, p3 (expires = now < now + 1) is pruned.
+    try testing.expectEqual(@as(u16, 1), book.prune_expired(now + 1));
+    try testing.expect(book.get(p3.public_key.toBytes()) == null);
+}
+
+test "discovery_book: IP-only confirmation and expired higher-seq intersection (D3)" {
+    const TestBook = db.BookWith(MockRecordMod, 8);
+    const book = try testing.allocator.create(TestBook);
+    defer testing.allocator.destroy(book);
+
+    const local_kp = keypair_for(800);
+    const peer = keypair_for(801);
+    const relay = keypair_for(802);
+    const now: u64 = 1_700_000_000;
+    const ctx = default_ctx(now);
+    const svcs = [_][]const u8{"zakura.discovery.v1"};
+    var buf: [MockRecordMod.max_record_bytes]u8 = undefined;
+
+    book.init(.{
+        .local_node_id = local_kp.public_key.toBytes(),
+        .disclosure_key = @splat(0x88),
+        .scope = .public_only,
+    });
+
+    const ip1 = std.net.Address.initIp4(.{ 198, 50, 1, 10 }, 8233);
+    const ip2 = std.net.Address.initIp4(.{ 198, 50, 1, 20 }, 8234);
+    const ip3 = std.net.Address.initIp4(.{ 198, 50, 1, 30 }, 8235);
+    const addrs12 = [_]std.net.Address{ ip1, ip2 };
+
+    // Hello from an unrelated IP confirms NOTHING.
+    const r1 = try MockRecordMod.sign_mock(&buf, peer, ctx, 10, now + 100, &addrs12, &svcs, 0);
+    _ = try book.ingest_hello(r1, peer.public_key.toBytes(), ip3, ctx);
+    const e0 = book.get(peer.public_key.toBytes()).?;
+    try testing.expect(!e0.confirmed);
+    try testing.expectEqual(@as(u8, 0), e0.confirmed_mask);
+
+    // Same record via Hello from ip1's IP on a different port confirms ONLY ip1 (bit 0).
+    const ip1_other_port = std.net.Address.initIp4(.{ 198, 50, 1, 10 }, 44444);
+    try testing.expectEqual(
+        db.IngestOutcome.unchanged,
+        try book.ingest_hello(r1, peer.public_key.toBytes(), ip1_other_port, ctx),
+    );
+    const e1 = book.get(peer.public_key.toBytes()).?;
+    try testing.expect(e1.confirmed);
+    try testing.expect(e1.is_addr_confirmed(0));
+    try testing.expect(!e1.is_addr_confirmed(1));
+
+    // After expiry (now + 200), a higher-sequence relayed replacement listing {ip3, ip1}
+    // intersects confirmed addresses -> ip1 (now index 1) stays confirmed!
+    const lctx = default_ctx(now + 200);
+    const addrs31 = [_]std.net.Address{ ip3, ip1 };
+    const r2 = try MockRecordMod.sign_mock(&buf, peer, lctx, 11, now + 500, &addrs31, &svcs, 0);
+    try testing.expectEqual(
+        db.IngestOutcome.updated,
+        try book.ingest_relayed(r2, relay.public_key.toBytes(), lctx),
+    );
+    const e2 = book.get(peer.public_key.toBytes()).?;
+    try testing.expect(e2.confirmed);
+    try testing.expect(!e2.is_addr_confirmed(0));
+    try testing.expect(e2.is_addr_confirmed(1));
+
+    // After expiry again (now + 600), an equal-or-lower sequence relayed replacement CLEARS
+    // confirmed addresses.
+    const lctx2 = default_ctx(now + 600);
+    const r3 = try MockRecordMod.sign_mock(&buf, peer, lctx2, 11, now + 900, &addrs31, &svcs, 0);
+    try testing.expectEqual(
+        db.IngestOutcome.updated,
+        try book.ingest_relayed(r3, relay.public_key.toBytes(), lctx2),
+    );
+    const e3 = book.get(peer.public_key.toBytes()).?;
+    try testing.expect(!e3.confirmed);
+    try testing.expectEqual(@as(u8, 0), e3.confirmed_mask);
 }

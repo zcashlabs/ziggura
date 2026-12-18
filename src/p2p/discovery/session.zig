@@ -30,6 +30,7 @@ const quic_streams = @import("../../quic/root.zig").streams;
 
 pub const Book = discovery_book.Book(64);
 pub const Role = quic_streams.Role;
+pub const disclosure_window_hash = discovery_book.disclosure_window_hash;
 
 /// Stream 4, Version 2 identifiers and protocol bounds matching stock Zakura.
 pub const stream_kind: u16 = wire.stream_kind;
@@ -44,6 +45,8 @@ pub const send_interval_ms: u64 = 15_000;
 pub const cadence_capacity: u16 = 42;
 pub const cadence_refill_ms: u64 = 7_000;
 pub const summary_ttl_secs: u64 = 30;
+pub const clock_skew_tolerance_secs: u64 = discovery_book.default_clock_skew_tolerance_secs;
+pub const max_open_requests: u8 = 2;
 pub const reopen_backoff_base_ms: u64 = 250;
 pub const reopen_backoff_max_ms: u64 = 8_000;
 pub const max_session_failures: u8 = 2;
@@ -55,7 +58,7 @@ pub const close_protocol_fault: u32 = 2;
 pub const close_oversize: u32 = 4;
 
 const rx_chunk_bytes: usize = 4_096;
-const max_read_chunks_per_pump: usize = 32;
+const max_read_chunks_per_pump: usize = 64;
 const max_frames_per_pump: usize = 16;
 
 comptime {
@@ -64,6 +67,7 @@ comptime {
     assert(max_services_frame_bytes == 2_402 and @sizeOf(Session) < 1024 * 1024);
     assert(max_tx_frame_bytes >= codec.frame_header_bytes + wire.record_max_bytes);
     assert(max_tx_frame_bytes >= codec.frame_header_bytes + wire.get_peers_max_bytes);
+    assert(max_open_requests == 2 and clock_skew_tolerance_secs == 300);
 }
 
 /// Lifecycle phase of one per-peer Stream 4 v2 discovery session.
@@ -98,13 +102,62 @@ pub const LocalSummaries = struct {
     },
 };
 
-/// Cached first-party live service summaries received from the authenticated peer.
+/// Owned raw live service summary entry cached per peer (known, retired tag 1, or opaque).
+pub const CachedSummary = struct {
+    service_id_len: u8 = 0,
+    service_id_buf: [wire.max_service_id_bytes]u8 = @splat(0),
+    summary_tag: u16 = 0,
+    summary_len: u16 = 0,
+    summary_buf: [wire.max_summary_bytes]u8 = @splat(0),
+
+    pub fn service_id(self: *const CachedSummary) []const u8 {
+        assert(self.service_id_len <= wire.max_service_id_bytes);
+        assert(self.summary_len <= wire.max_summary_bytes);
+        return self.service_id_buf[0..self.service_id_len];
+    }
+
+    pub fn summary_bytes(self: *const CachedSummary) []const u8 {
+        assert(self.summary_len <= wire.max_summary_bytes);
+        assert(self.service_id_len <= wire.max_service_id_bytes);
+        return self.summary_buf[0..self.summary_len];
+    }
+};
+
+/// Cached first-party live service summaries received from the authenticated peer (up to 8).
 pub const PeerSummaries = struct {
     valid: bool = false,
     expires_at_unix_secs: u64 = 0,
     header_sync: ?wire.HeaderSyncSummary = null,
+    header_sync_retired: ?wire.HeaderSyncSummary = null,
     discovery: ?wire.DiscoverySummary = null,
     block_sync: ?wire.BlockSyncSummary = null,
+    summary_count: u8 = 0,
+    summaries: [wire.max_summaries_per_response]CachedSummary =
+        [_]CachedSummary{.{}} ** wire.max_summaries_per_response,
+
+    pub fn summary_at(self: *const PeerSummaries, idx: u8) *const CachedSummary {
+        assert(idx < self.summary_count);
+        assert(self.summary_count <= wire.max_summaries_per_response);
+        return &self.summaries[idx];
+    }
+
+    pub fn find_summary(
+        self: *const PeerSummaries,
+        service_id: []const u8,
+        summary_tag: u16,
+    ) ?*const CachedSummary {
+        assert(self.summary_count <= wire.max_summaries_per_response);
+        assert(service_id.len <= wire.max_service_id_bytes);
+        for (0..self.summary_count) |i| {
+            const item = &self.summaries[i];
+            if (item.summary_tag == summary_tag and
+                std.mem.eql(u8, item.service_id(), service_id))
+            {
+                return item;
+            }
+        }
+        return null;
+    }
 };
 
 /// Cumulative diagnostics and progress counters exposed by `Session.stats()`.
@@ -131,6 +184,8 @@ pub const Stats = struct {
     get_services_served: u32 = 0,
     services_received: u32 = 0,
     protocol_errors: u32 = 0,
+    cadence_pauses: u32 = 0,
+    sig_verifies_skipped: u32 = 0,
     last_served_epoch: u64 = 0,
     exchange_complete: bool = false,
 };
@@ -146,21 +201,38 @@ const TokenBucket = struct {
         assert(self.last_refill_ms == now_ms);
     }
 
-    fn take(self: *TokenBucket, now_ms: u64) bool {
+    fn refill(self: *TokenBucket, now_ms: u64) void {
         assert(self.tokens <= cadence_capacity);
         if (now_ms > self.last_refill_ms) {
             const elapsed = now_ms - self.last_refill_ms;
             const add = elapsed / cadence_refill_ms;
             if (add > 0) {
-                const next: u64 = @min(@as(u64, self.tokens) + add, cadence_capacity);
-                self.tokens = @intCast(next);
-                self.last_refill_ms += add * cadence_refill_ms;
+                if (@as(u64, self.tokens) + add >= cadence_capacity) {
+                    self.tokens = cadence_capacity;
+                    self.last_refill_ms = now_ms;
+                } else {
+                    self.tokens += @intCast(add);
+                    self.last_refill_ms += add * cadence_refill_ms;
+                }
             }
         }
         assert(self.tokens <= cadence_capacity);
+    }
+
+    fn take(self: *TokenBucket, now_ms: u64) bool {
+        self.refill(now_ms);
+        assert(self.tokens <= cadence_capacity);
         if (self.tokens == 0) return false;
         self.tokens -= 1;
+        assert(self.tokens < cadence_capacity);
         return true;
+    }
+
+    fn next_refill_ms(self: *const TokenBucket, now_ms: u64) u64 {
+        assert(self.tokens == 0);
+        const wake = @max(now_ms +| 1, self.last_refill_ms +| cadence_refill_ms);
+        assert(wake >= now_ms);
+        return wake;
     }
 };
 
@@ -169,13 +241,24 @@ const PendingGetPeers = struct {
     max_payload_bytes: u32,
 };
 
+const ActiveTxKind = enum(u8) { none = 0, other, peers_reply, services_reply };
+
 const GenState = struct {
     need_send_prelude: bool = false,
     rx_len: u32 = 0,
+    rx_expected_len: u32 = 0,
+    rx_frame_ready: bool = false,
+    rx_paused_until_ms: u64 = 0,
+    rx_fin_pending: bool = false,
     active_tx_pos: u32 = 0,
     active_tx_len: u32 = 0,
-    queued_peers_len: u32 = 0,
-    queued_services_len: u32 = 0,
+    active_tx_kind: ActiveTxKind = .none,
+    queued_peers_head: u8 = 0,
+    queued_peers_count: u8 = 0,
+    queued_peers_lens: [max_open_requests]u32 = .{ 0, 0 },
+    queued_services_head: u8 = 0,
+    queued_services_count: u8 = 0,
+    queued_services_lens: [max_open_requests]u32 = .{ 0, 0 },
     pending_get_peers: ?PendingGetPeers = null,
     pending_get_services: bool = false,
     has_sent_hello: bool = false,
@@ -185,6 +268,7 @@ const GenState = struct {
     last_get_peers_ms: u64 = 0,
     has_sent_get_services: bool = false,
     last_get_services_ms: u64 = 0,
+    gen_hello_handled: bool = false,
     gen_peers_answered: bool = false,
     gen_services_answered: bool = false,
     bucket_hello: TokenBucket = .{},
@@ -197,7 +281,7 @@ const GenState = struct {
         self.bucket_get_peers.reset(now_ms);
         self.bucket_get_services.reset(now_ms);
         assert(self.rx_len == 0 and self.active_tx_len == 0);
-        assert(self.queued_peers_len == 0 and self.queued_services_len == 0);
+        assert(self.queued_peers_count == 0 and self.queued_services_count == 0);
     }
 };
 
@@ -212,6 +296,7 @@ pub const Session = struct {
     directory: ?*Book = null,
     local_node_id: [32]u8 = @splat(0),
     peer_id: [32]u8 = @splat(0),
+    peer_addr: ?std.net.Address = null,
     network_id: u8 = 0,
     chain_id: [32]u8 = @splat(0),
     protocol_min: u16 = 5,
@@ -233,8 +318,8 @@ pub const Session = struct {
     rx_chunk: [rx_chunk_bytes]u8 = undefined,
     rx_buf: [max_frame_bytes]u8 = undefined,
     active_tx_buf: [max_tx_frame_bytes]u8 = undefined,
-    queued_peers_tx: [max_tx_frame_bytes]u8 = undefined,
-    queued_services_tx: [max_services_frame_bytes]u8 = undefined,
+    queued_peers_tx: [max_open_requests][max_tx_frame_bytes]u8 = undefined,
+    queued_services_tx: [max_open_requests][max_services_frame_bytes]u8 = undefined,
 
     /// Initializes `self` in-place from a shared `Book(64)` holding a signed local record.
     pub fn init(
@@ -260,6 +345,7 @@ pub const Session = struct {
         self.directory = directory;
         self.local_node_id = directory.config.local_node_id;
         self.peer_id = peer_id;
+        self.peer_addr = null;
         self.network_id = parsed.network_id;
         self.chain_id = parsed.chain_id;
         self.protocol_min = parsed.protocol_min;
@@ -275,6 +361,13 @@ pub const Session = struct {
         self.progress = .{ .phase = .awaiting_stream };
         assert(self.phase == .awaiting_stream);
         assert(!std.mem.eql(u8, &self.peer_id, &self.local_node_id));
+    }
+
+    /// Records the authenticated peer's remote socket address for IP-only `Hello` confirmation.
+    pub fn set_peer_addr(self: *Session, addr: ?std.net.Address) void {
+        assert(self.phase != .uninitialized);
+        self.peer_addr = addr;
+        assert(self.phase != .uninitialized);
     }
 
     /// Updates local live service summaries served on future `GET_SERVICES` queries.
@@ -307,10 +400,15 @@ pub const Session = struct {
         assert(self.failed_generations <= max_session_failures);
         self.phase = .closed;
         self.stream_id = null;
+        self.gen.rx_len = 0;
+        self.gen.rx_expected_len = 0;
+        self.gen.rx_frame_ready = false;
+        self.gen.rx_fin_pending = false;
         self.gen.active_tx_pos = 0;
         self.gen.active_tx_len = 0;
-        self.gen.queued_peers_len = 0;
-        self.gen.queued_services_len = 0;
+        self.gen.active_tx_kind = .none;
+        self.gen.queued_peers_count = 0;
+        self.gen.queued_services_count = 0;
         self.progress.phase = .closed;
         self.progress.stream_id = null;
         assert(self.phase == .closed);
@@ -367,12 +465,15 @@ pub const Session = struct {
         }
         const g = &self.gen;
         if (g.active_tx_pos < g.active_tx_len or g.need_send_prelude or
-            g.queued_peers_len > 0 or g.queued_services_len > 0)
+            g.queued_peers_count > 0 or g.queued_services_count > 0)
         {
             assert(self.stream_id != null);
             return now_ms;
         }
         var earliest: ?u64 = null;
+        if (g.rx_frame_ready) {
+            earliest = min_opt_u64(earliest, @max(now_ms, g.rx_paused_until_ms));
+        }
         if (g.pending_get_peers == null) {
             const d = cadence_due(g.has_sent_get_peers, g.last_get_peers_ms, now_ms);
             earliest = min_opt_u64(earliest, d);
@@ -476,7 +577,8 @@ pub const Session = struct {
         self.stream_id = null;
         self.progress.stream_resets +|= 1;
 
-        const completed_gen = self.gen.gen_peers_answered and self.gen.gen_services_answered;
+        const completed_gen = self.gen.gen_hello_handled and
+            self.gen.gen_peers_answered and self.gen.gen_services_answered;
         if (completed_gen) {
             self.failed_generations = 0;
         } else if (aborted or self.gen.pending_get_peers != null or self.gen.pending_get_services) {
@@ -542,6 +644,7 @@ pub const Session = struct {
         }
         g.active_tx_pos = 0;
         g.active_tx_len = 0;
+        g.active_tx_kind = .none;
         return true;
     }
 
@@ -553,89 +656,149 @@ pub const Session = struct {
     ) Error!void {
         const sid = self.stream_id orelse return;
         var frames_handled: usize = 0;
-        for (0..max_read_chunks_per_pump) |_| {
-            if (self.phase != .active or self.stream_id == null) break;
-            if (frames_handled >= max_frames_per_pump) break;
-            const info = mux.stream_info(sid) catch {
-                self.on_stream_ended(now_ms, true);
-                return;
-            };
-            const rs = info.recv_state orelse break;
-            if (rs == .reset_recvd) {
-                _ = mux.ack_reset(sid) catch {};
-                self.on_stream_ended(now_ms, true);
+        if (self.gen.rx_frame_ready) {
+            if (!try self.try_dispatch_parked(mux, now_ms, now_seconds, &frames_handled)) {
+                assert(self.gen.rx_frame_ready);
+                assert(self.gen.rx_paused_until_ms >= now_ms);
                 return;
             }
-            if (rs == .data_read or rs == .reset_read) break;
-            if (info.readable_bytes == 0 and rs != .data_recvd) break;
-
-            const read_res = mux.read_stream(sid, &self.rx_chunk) catch |err| switch (err) {
-                error.StreamReset, error.StreamNotFound => {
-                    self.on_stream_ended(now_ms, true);
-                    return;
-                },
-                else => return err,
-            };
-            self.progress.bytes_read +|= read_res.bytes;
-            if (read_res.bytes == 0 and !read_res.fin) break;
-
-            try self.feed_inbound_bytes(
-                mux,
-                self.rx_chunk[0..read_res.bytes],
-                read_res.fin,
-                now_ms,
-                now_seconds,
-                &frames_handled,
-            );
-            if (read_res.fin) break;
+            if (self.phase != .active or self.stream_id == null) return;
+        }
+        for (0..max_read_chunks_per_pump) |_| {
+            if (self.phase != .active or self.stream_id == null) break;
+            if (self.gen.rx_frame_ready or frames_handled >= max_frames_per_pump) break;
+            if (!try self.read_one_chunk(mux, sid, now_ms, now_seconds, &frames_handled)) break;
         }
         assert(self.gen.rx_len <= max_frame_bytes);
         assert(self.failed_generations <= max_session_failures);
     }
 
-    fn feed_inbound_bytes(
+    fn try_dispatch_parked(
         self: *Session,
         mux: *quic_streams.StreamMux,
-        chunk: []const u8,
+        now_ms: u64,
+        now_seconds: u64,
+        frames_handled: *usize,
+    ) Error!bool {
+        const g = &self.gen;
+        assert(g.rx_frame_ready and g.rx_len == g.rx_expected_len);
+        assert(g.rx_len >= codec.frame_header_bytes);
+        const msg_type = std.mem.readInt(u16, self.rx_buf[0..2], .little);
+        if (self.check_cadence_pause(msg_type, now_ms)) |wake_ms| {
+            g.rx_paused_until_ms = wake_ms;
+            return false;
+        }
+        const total = g.rx_expected_len;
+        const fin = g.rx_fin_pending;
+        g.rx_len = 0;
+        g.rx_expected_len = 0;
+        g.rx_frame_ready = false;
+        g.rx_paused_until_ms = 0;
+        g.rx_fin_pending = false;
+        frames_handled.* += 1;
+        try self.dispatch_frame(mux, self.rx_buf[0..total], now_seconds);
+        if (fin and self.phase == .active) self.on_stream_ended(now_ms, false);
+        return true;
+    }
+
+    fn read_one_chunk(
+        self: *Session,
+        mux: *quic_streams.StreamMux,
+        sid: u64,
+        now_ms: u64,
+        now_seconds: u64,
+        frames_handled: *usize,
+    ) Error!bool {
+        const info = mux.stream_info(sid) catch {
+            self.on_stream_ended(now_ms, true);
+            return false;
+        };
+        const rs = info.recv_state orelse return false;
+        if (rs == .reset_recvd) {
+            _ = mux.ack_reset(sid) catch {};
+            self.on_stream_ended(now_ms, true);
+            return false;
+        }
+        if (rs == .data_read or rs == .reset_read) return false;
+        if (info.readable_bytes == 0 and rs != .data_recvd) return false;
+
+        const g = &self.gen;
+        const want: usize = if (g.rx_len < codec.frame_header_bytes)
+            codec.frame_header_bytes - g.rx_len
+        else
+            @min(@as(usize, g.rx_expected_len - g.rx_len), rx_chunk_bytes);
+        assert(want >= 1 and want <= rx_chunk_bytes);
+
+        const read_res = mux.read_stream(sid, self.rx_chunk[0..want]) catch |err| switch (err) {
+            error.StreamReset, error.StreamNotFound => {
+                self.on_stream_ended(now_ms, true);
+                return false;
+            },
+            else => return err,
+        };
+        self.progress.bytes_read +|= read_res.bytes;
+        if (read_res.bytes == 0 and !read_res.fin) return false;
+        if (read_res.bytes > 0) {
+            const dst = self.rx_buf[g.rx_len .. g.rx_len + read_res.bytes];
+            @memcpy(dst, self.rx_chunk[0..read_res.bytes]);
+            g.rx_len += read_res.bytes;
+        }
+        return self.advance_inbound_frame(mux, read_res.fin, now_ms, now_seconds, frames_handled);
+    }
+
+    fn advance_inbound_frame(
+        self: *Session,
+        mux: *quic_streams.StreamMux,
         fin: bool,
         now_ms: u64,
         now_seconds: u64,
         frames_handled: *usize,
-    ) Error!void {
+    ) Error!bool {
         const g = &self.gen;
-        var off: usize = 0;
-        while (off < chunk.len) {
-            if (g.rx_len < codec.frame_header_bytes) {
-                const need = codec.frame_header_bytes - g.rx_len;
-                const take: u32 = @intCast(@min(@as(usize, need), chunk.len - off));
-                @memcpy(self.rx_buf[g.rx_len .. g.rx_len + take], chunk[off .. off + take]);
-                g.rx_len += take;
-                off += take;
-                if (g.rx_len < codec.frame_header_bytes) break;
+        if (g.rx_len == codec.frame_header_bytes and g.rx_expected_len == 0) {
+            g.rx_expected_len = try self.check_inbound_header(mux);
+        }
+        if (g.rx_expected_len > 0 and g.rx_len == g.rx_expected_len) {
+            const msg_type = std.mem.readInt(u16, self.rx_buf[0..2], .little);
+            if (self.check_cadence_pause(msg_type, now_ms)) |wake_ms| {
+                g.rx_frame_ready = true;
+                g.rx_paused_until_ms = wake_ms;
+                g.rx_fin_pending = fin;
+                self.progress.cadence_pauses +|= 1;
+                return false;
             }
-            const total = try self.check_inbound_header(mux);
-            const need_body = total - g.rx_len;
-            const take: u32 = @intCast(@min(@as(usize, need_body), chunk.len - off));
-            if (take > 0) {
-                @memcpy(self.rx_buf[g.rx_len .. g.rx_len + take], chunk[off .. off + take]);
-                g.rx_len += take;
-                off += take;
-            }
-            if (g.rx_len == total) {
-                g.rx_len = 0;
-                frames_handled.* += 1;
-                try self.dispatch_frame(mux, self.rx_buf[0..total], now_ms, now_seconds);
-                if (self.phase != .active) return;
-            }
+            const total = g.rx_expected_len;
+            g.rx_len = 0;
+            g.rx_expected_len = 0;
+            frames_handled.* += 1;
+            try self.dispatch_frame(mux, self.rx_buf[0..total], now_seconds);
+            if (fin and self.phase == .active) self.on_stream_ended(now_ms, false);
+            return !fin;
         }
         if (fin and self.phase == .active) {
-            if (g.rx_len > 0) {
-                return self.fail_protocol(mux, close_protocol_fault, error.Truncated);
-            }
+            if (g.rx_len > 0) return self.fail_protocol(mux, close_protocol_fault, error.Truncated);
             self.on_stream_ended(now_ms, false);
+            return false;
         }
         assert(g.rx_len <= max_frame_bytes);
-        assert(off == chunk.len or self.phase != .active);
+        assert(!g.rx_frame_ready);
+        return true;
+    }
+
+    /// Spec 03 §3, §5.1, §7.3: consumes a cadence token for rows 1, 2, 4 or returns wake_ms.
+    fn check_cadence_pause(self: *Session, msg_type: u16, now_ms: u64) ?u64 {
+        assert(msg_type >= wire.msg_hello and msg_type <= wire.msg_services);
+        const bucket: ?*TokenBucket = switch (msg_type) {
+            wire.msg_hello => &self.gen.bucket_hello,
+            wire.msg_get_peers => &self.gen.bucket_get_peers,
+            wire.msg_get_services => &self.gen.bucket_get_services,
+            else => null,
+        };
+        const b = bucket orelse return null;
+        if (b.take(now_ms)) return null;
+        const wake = b.next_refill_ms(now_ms);
+        assert(wake >= now_ms);
+        return wake;
     }
 
     fn check_inbound_header(self: *Session, mux: *quic_streams.StreamMux) Error!u32 {
@@ -677,7 +840,6 @@ pub const Session = struct {
         self: *Session,
         mux: *quic_streams.StreamMux,
         frame_bytes: []const u8,
-        now_ms: u64,
         now_seconds: u64,
     ) Error!void {
         assert(frame_bytes.len >= codec.frame_header_bytes);
@@ -689,10 +851,10 @@ pub const Session = struct {
             return self.fail_protocol(mux, close_protocol_fault, err);
         };
         switch (decoded.message) {
-            .hello => |raw| try self.handle_hello(mux, raw, now_ms, now_seconds),
-            .get_peers => |query| try self.handle_get_peers(mux, query, now_ms, now_seconds),
+            .hello => |raw| try self.handle_hello(mux, raw, now_seconds),
+            .get_peers => |query| try self.handle_get_peers(mux, query, now_seconds),
             .peers => |records| try self.handle_peers(mux, records, now_seconds),
-            .get_services => |query| try self.handle_get_services(mux, query, now_ms, now_seconds),
+            .get_services => |query| try self.handle_get_services(mux, query, now_seconds),
             .services => |services| try self.handle_services(mux, services, now_seconds),
         }
         assert(decoded.consumed == frame_bytes.len);
@@ -710,41 +872,69 @@ pub const Session = struct {
         };
     }
 
+    fn maybe_complete_exchange(self: *Session) void {
+        assert(self.phase == .active);
+        if (self.gen.gen_hello_handled and
+            self.gen.gen_peers_answered and self.gen.gen_services_answered)
+        {
+            self.progress.exchange_complete = true;
+        }
+        assert(!self.progress.exchange_complete or self.gen.gen_hello_handled or
+            self.progress.hellos_received >= 1);
+    }
+
+    fn hello_context_matches(self: *const Session, parsed: *const discovery_record.Record) bool {
+        assert(self.protocol_min <= self.protocol_max);
+        assert(parsed.protocol_min <= parsed.protocol_max);
+        if (parsed.network_id != self.network_id) return false;
+        if (!std.mem.eql(u8, &parsed.chain_id, &self.chain_id)) return false;
+        if (parsed.protocol_max < self.protocol_min or self.protocol_max < parsed.protocol_min) {
+            return false;
+        }
+        return true;
+    }
+
+    /// Spec 03 §5.4: author -> context -> stored skip -> key -> sigs -> freshness -> book.
     fn handle_hello(
         self: *Session,
         mux: *quic_streams.StreamMux,
         raw: []const u8,
-        now_ms: u64,
         now_seconds: u64,
     ) Error!void {
-        if (!self.gen.bucket_hello.take(now_ms)) {
-            return self.fail_protocol(mux, close_protocol_fault, error.RateLimitExceeded);
-        }
         self.progress.hellos_received +|= 1;
         assert(self.phase == .active);
-        const parsed = discovery_record.parse(raw) catch {
+        var parsed: discovery_record.Record = undefined;
+        discovery_record.parse_into(raw, &parsed) catch {
             return self.fail_protocol(mux, close_protocol_fault, error.InvalidRecord);
         };
         if (!std.mem.eql(u8, &parsed.node_id, &self.peer_id)) {
             return self.fail_protocol(mux, close_protocol_fault, error.AuthorMismatch);
         }
-
-        // The book checks both signatures before installing the record.
-        if (parsed.ed25519_key == null or parsed.ml_dsa_fingerprint == null) {
-            self.progress.hellos_dropped +|= 1;
-            return;
+        if (!self.hello_context_matches(&parsed)) {
+            return self.fail_protocol(mux, close_protocol_fault, error.UntrustedRecord);
         }
-        const ctx = self.make_record_context(now_seconds);
+
         const book = self.directory.?;
-        const outcome = book.ingest_hello(raw, self.peer_id, ctx) catch |err| switch (err) {
+        const ctx = self.make_record_context(now_seconds);
+        if (!try self.verify_hello_record(mux, book, &parsed, raw, ctx)) return;
+
+        const outcome = book.ingest_verified_hello(
+            &parsed,
+            raw,
+            self.peer_id,
+            self.peer_addr,
+            ctx,
+        ) catch |err| switch (err) {
             error.Expired,
             error.FarFutureExpiry,
             error.NoUsableAddress,
             error.AddressOutOfScope,
             error.BookFull,
             error.SelfRecord,
+            error.InvalidService,
+            error.RecordTooLarge,
             => {
-                self.progress.hellos_dropped +|= 1;
+                self.finish_dropped_hello();
                 return;
             },
             error.AuthorMismatch => return self.fail_protocol(
@@ -755,26 +945,85 @@ pub const Session = struct {
             else => return self.fail_protocol(mux, close_protocol_fault, error.UntrustedRecord),
         };
         switch (outcome) {
-            // A reconnect can repeat a current, fully verified record.
             .added, .updated, .unchanged => self.progress.hellos_accepted +|= 1,
-            .ignored_older => self.progress.hellos_dropped +|= 1,
+            .ignored_older, .kept_conflict => self.progress.hellos_dropped +|= 1,
         }
+        self.gen.gen_hello_handled = true;
+        self.maybe_complete_exchange();
         assert(self.progress.hellos_received >= 1);
+    }
+
+    fn verify_hello_record(
+        self: *Session,
+        mux: *quic_streams.StreamMux,
+        book: *const Book,
+        parsed: *const discovery_record.Record,
+        raw: []const u8,
+        ctx: discovery_record.Context,
+    ) Error!bool {
+        assert(std.mem.eql(u8, &parsed.node_id, &self.peer_id));
+        if (book.get(self.peer_id)) |existing| {
+            if (std.mem.eql(u8, existing.raw(), raw)) {
+                self.progress.sig_verifies_skipped +|= 1;
+                assert(self.progress.sig_verifies_skipped >= 1);
+                return true;
+            }
+        }
+        if (parsed.ed25519_key == null or parsed.ml_dsa_fingerprint == null) {
+            self.finish_dropped_hello();
+            return false;
+        }
+        discovery_record.verify_parsed(parsed, ctx) catch |err| switch (err) {
+            error.Expired, error.FarFutureExpiry => {
+                self.finish_dropped_hello();
+                return false;
+            },
+            else => return self.fail_protocol(mux, close_protocol_fault, error.UntrustedRecord),
+        };
+        assert(parsed.ed25519_key != null);
+        return true;
+    }
+
+    fn finish_dropped_hello(self: *Session) void {
+        assert(self.phase == .active);
+        self.progress.hellos_dropped +|= 1;
+        self.gen.gen_hello_handled = true;
+        self.maybe_complete_exchange();
+        assert(self.gen.gen_hello_handled);
+    }
+
+    fn open_peers_replies(self: *const Session) u8 {
+        const g = &self.gen;
+        const active: u8 = @intFromBool(
+            g.active_tx_kind == .peers_reply and g.active_tx_pos < g.active_tx_len,
+        );
+        assert(g.queued_peers_count <= max_open_requests);
+        assert(active <= 1);
+        return g.queued_peers_count + active;
+    }
+
+    fn open_services_replies(self: *const Session) u8 {
+        const g = &self.gen;
+        const active: u8 = @intFromBool(
+            g.active_tx_kind == .services_reply and g.active_tx_pos < g.active_tx_len,
+        );
+        assert(g.queued_services_count <= max_open_requests);
+        assert(active <= 1);
+        return g.queued_services_count + active;
     }
 
     fn handle_get_peers(
         self: *Session,
         mux: *quic_streams.StreamMux,
         query: wire.GetPeers,
-        now_ms: u64,
         now_seconds: u64,
     ) Error!void {
-        if (!self.gen.bucket_get_peers.take(now_ms)) {
-            return self.fail_protocol(mux, close_protocol_fault, error.RateLimitExceeded);
-        }
-        if (self.gen.queued_peers_len > 0) {
+        if (self.open_peers_replies() >= max_open_requests) {
             return self.fail_protocol(mux, close_protocol_fault, error.InFlightLimitExceeded);
         }
+        const g = &self.gen;
+        const slot: u8 = (g.queued_peers_head + g.queued_peers_count) % max_open_requests;
+        const dst = &self.queued_peers_tx[slot];
 
         const book = self.directory.?;
         const served_cap = try wire.served_peers_cap_bytes(query.limit);
@@ -793,27 +1042,18 @@ pub const Session = struct {
             return self.fail_protocol(mux, close_protocol_fault, error.OutOfRange);
         };
         const msg = wire.Message{ .peers = selected[0..sel.count] };
-        const encoded = wire.encode_frame(
-            &self.queued_peers_tx,
-            &msg,
-            self.outbound_frame_cap,
-        ) catch {
+        const encoded = wire.encode_frame(dst, &msg, self.outbound_frame_cap) catch blk: {
             const empty = wire.Message{ .peers = &.{} };
-            const fallback = wire.encode_frame(
-                &self.queued_peers_tx,
-                &empty,
-                self.outbound_frame_cap,
-            ) catch |err| return self.fail_protocol(mux, close_oversize, err);
-            self.gen.queued_peers_len = @intCast(fallback.len);
-            self.progress.get_peers_served +|= 1;
-            self.progress.last_served_epoch = sel.epoch;
-            return;
+            break :blk wire.encode_frame(dst, &empty, self.outbound_frame_cap) catch |err| {
+                return self.fail_protocol(mux, close_oversize, err);
+            };
         };
-        self.gen.queued_peers_len = @intCast(encoded.len);
+        g.queued_peers_lens[slot] = @intCast(encoded.len);
+        g.queued_peers_count += 1;
         self.progress.get_peers_served +|= 1;
         self.progress.last_served_epoch = sel.epoch;
-        assert(self.gen.queued_peers_len >= codec.frame_header_bytes + wire.peers_min_bytes);
-        assert(self.gen.queued_peers_len <= max_tx_frame_bytes);
+        assert(g.queued_peers_count <= max_open_requests);
+        assert(g.queued_peers_lens[slot] <= max_tx_frame_bytes);
     }
 
     fn handle_peers(
@@ -830,9 +1070,7 @@ pub const Session = struct {
             return self.fail_protocol(mux, close_protocol_fault, error.ResponseExceedsLimit);
         }
         self.gen.pending_get_peers = null;
-        self.gen.gen_peers_answered = true;
         self.progress.peers_received +|= 1;
-        if (self.gen.gen_services_answered) self.progress.exchange_complete = true;
 
         const book = self.directory.?;
         const ctx = self.make_record_context(now_seconds);
@@ -840,16 +1078,18 @@ pub const Session = struct {
 
         // Phase 1: vet every record before installing any (atomic batch verification).
         for (records, 0..) |raw, i| {
-            const parsed = discovery_record.parse(raw) catch {
+            var parsed: discovery_record.Record = undefined;
+            discovery_record.parse_into(raw, &parsed) catch {
                 return self.fail_protocol(mux, close_protocol_fault, error.InvalidRecord);
             };
             if (book.get(parsed.node_id)) |existing| {
                 if (std.mem.eql(u8, existing.raw(), raw)) {
+                    self.progress.sig_verifies_skipped +|= 1;
                     valid_mask[i] = true;
                     continue;
                 }
             }
-            _ = discovery_record.verify(raw, ctx) catch |err| switch (err) {
+            discovery_record.verify_parsed(&parsed, ctx) catch |err| switch (err) {
                 error.Expired,
                 error.FarFutureExpiry,
                 error.IncompatibleProtocol,
@@ -866,15 +1106,21 @@ pub const Session = struct {
         // Phase 2: install vetted records through Book policy (local drops never disconnect).
         for (records, 0..) |raw, i| {
             if (!valid_mask[i]) continue;
-            const outcome = book.ingest_relayed(raw, self.peer_id, ctx) catch {
+            var parsed: discovery_record.Record = undefined;
+            discovery_record.parse_into(raw, &parsed) catch unreachable;
+            const outcome = book.ingest_verified_relayed(&parsed, raw, self.peer_id, ctx) catch {
                 self.progress.records_dropped +|= 1;
                 continue;
             };
             switch (outcome) {
                 .added, .updated => self.progress.records_imported +|= 1,
-                .unchanged, .ignored_older => self.progress.records_unchanged +|= 1,
+                .unchanged, .ignored_older, .kept_conflict => {
+                    self.progress.records_unchanged +|= 1;
+                },
             }
         }
+        self.gen.gen_peers_answered = true;
+        self.maybe_complete_exchange();
         assert(self.gen.pending_get_peers == null);
     }
 
@@ -882,15 +1128,14 @@ pub const Session = struct {
         self: *Session,
         mux: *quic_streams.StreamMux,
         query: wire.GetServices,
-        now_ms: u64,
         now_seconds: u64,
     ) Error!void {
-        if (!self.gen.bucket_get_services.take(now_ms)) {
-            return self.fail_protocol(mux, close_protocol_fault, error.RateLimitExceeded);
-        }
-        if (self.gen.queued_services_len > 0) {
+        if (self.open_services_replies() >= max_open_requests) {
             return self.fail_protocol(mux, close_protocol_fault, error.InFlightLimitExceeded);
         }
+        const g = &self.gen;
+        const slot: u8 = (g.queued_services_head + g.queued_services_count) % max_open_requests;
+        const dst = &self.queued_services_tx[slot];
 
         var hs_buf: [wire.header_sync_summary_max_bytes]u8 = undefined;
         var ds_buf: [wire.discovery_summary_bytes]u8 = undefined;
@@ -929,15 +1174,18 @@ pub const Session = struct {
             },
         };
         const cap = @min(self.outbound_frame_cap, max_services_frame_bytes);
-        const encoded = wire.encode_frame(&self.queued_services_tx, &msg, cap) catch |err| {
+        const encoded = wire.encode_frame(dst, &msg, cap) catch |err| {
             return self.fail_protocol(mux, close_oversize, err);
         };
-        self.gen.queued_services_len = @intCast(encoded.len);
+        g.queued_services_lens[slot] = @intCast(encoded.len);
+        g.queued_services_count += 1;
         self.progress.get_services_served +|= 1;
-        assert(self.gen.queued_services_len <= max_services_frame_bytes);
+        assert(g.queued_services_count <= max_open_requests);
         assert(env_count <= 3);
     }
 
+    /// Spec 03 §4.8, §6.4: 300s skew grace (effective now+30s), clear on expires+300<=now,
+    /// cache up to 8 summaries including retired tag 1 and unknown/opaque tags.
     fn handle_services(
         self: *Session,
         mux: *quic_streams.StreamMux,
@@ -953,32 +1201,21 @@ pub const Session = struct {
         self.gen.pending_get_services = false;
         self.gen.gen_services_answered = true;
         self.progress.services_received +|= 1;
-        if (self.gen.gen_peers_answered) self.progress.exchange_complete = true;
+        self.maybe_complete_exchange();
 
-        if (services.expires_at_unix_secs <= now_seconds) return;
-        const clamped_exp = @min(services.expires_at_unix_secs, now_seconds +| summary_ttl_secs);
-        var next = PeerSummaries{
-            .valid = true,
-            .expires_at_unix_secs = clamped_exp,
-        };
-        for (services.summaries) |env| {
-            switch (env.summary_tag) {
-                wire.summary_tag_header_sync => {
-                    next.header_sync =
-                        wire.decode_header_sync_summary(env.summary_bytes) catch null;
-                },
-                wire.summary_tag_discovery_v1 => {
-                    next.discovery = wire.decode_discovery_summary(env.summary_bytes) catch null;
-                },
-                wire.summary_tag_block_sync_v1 => {
-                    next.block_sync = wire.decode_block_sync_summary(env.summary_bytes) catch null;
-                },
-                else => {},
-            }
+        const dst = &self.cached_peer_summaries;
+        if (services.expires_at_unix_secs +| clock_skew_tolerance_secs <= now_seconds) {
+            clear_peer_summaries(dst);
+            assert(!dst.valid and dst.summary_count == 0);
+            return;
         }
-        self.cached_peer_summaries = next;
+        const eff_exp: u64 = if (services.expires_at_unix_secs <= now_seconds)
+            now_seconds +| summary_ttl_secs
+        else
+            @min(services.expires_at_unix_secs, now_seconds +| summary_ttl_secs);
+        store_peer_summaries(dst, services.summaries, eff_exp);
         assert(!self.gen.pending_get_services);
-        assert(self.cached_peer_summaries.expires_at_unix_secs > now_seconds);
+        assert(dst.valid and dst.expires_at_unix_secs > now_seconds);
     }
 
     fn pump_outbound(
@@ -996,10 +1233,11 @@ pub const Session = struct {
         assert(self.gen.active_tx_len <= max_tx_frame_bytes);
     }
 
-    fn arm_tx(self: *Session, byte_len: usize) void {
+    fn arm_tx(self: *Session, byte_len: usize, kind: ActiveTxKind) void {
         assert(byte_len > 0 and byte_len <= max_tx_frame_bytes);
         self.gen.active_tx_len = @intCast(byte_len);
         self.gen.active_tx_pos = 0;
+        self.gen.active_tx_kind = kind;
         assert(self.gen.active_tx_pos < self.gen.active_tx_len);
     }
 
@@ -1008,22 +1246,26 @@ pub const Session = struct {
         assert(g.active_tx_len == 0);
         if (g.need_send_prelude) {
             const enc = try wire.encode_stream_prelude(&self.active_tx_buf, null, max_frame_bytes);
-            self.arm_tx(enc.len);
+            self.arm_tx(enc.len, .other);
             g.need_send_prelude = false;
             return true;
         }
-        if (g.queued_peers_len > 0) {
-            const len = g.queued_peers_len;
-            @memcpy(self.active_tx_buf[0..len], self.queued_peers_tx[0..len]);
-            self.arm_tx(len);
-            g.queued_peers_len = 0;
+        if (g.queued_peers_count > 0) {
+            const slot = g.queued_peers_head;
+            const len = g.queued_peers_lens[slot];
+            @memcpy(self.active_tx_buf[0..len], self.queued_peers_tx[slot][0..len]);
+            self.arm_tx(len, .peers_reply);
+            g.queued_peers_head = (slot + 1) % max_open_requests;
+            g.queued_peers_count -= 1;
             return true;
         }
-        if (g.queued_services_len > 0) {
-            const len = g.queued_services_len;
-            @memcpy(self.active_tx_buf[0..len], self.queued_services_tx[0..len]);
-            self.arm_tx(len);
-            g.queued_services_len = 0;
+        if (g.queued_services_count > 0) {
+            const slot = g.queued_services_head;
+            const len = g.queued_services_lens[slot];
+            @memcpy(self.active_tx_buf[0..len], self.queued_services_tx[slot][0..len]);
+            self.arm_tx(len, .services_reply);
+            g.queued_services_head = (slot + 1) % max_open_requests;
+            g.queued_services_count -= 1;
             return true;
         }
         if (try self.maybe_stage_hello(now_ms, now_seconds)) return true;
@@ -1049,7 +1291,7 @@ pub const Session = struct {
         if (g.has_sent_hello and now_ms < g.last_hello_ms +| send_interval_ms) return false;
         const book = self.directory orelse return false;
         const local = book.local_record() orelse return false;
-        if (local.expires <= now_seconds) return false;
+        if (local.expires < now_seconds) return false;
         const raw = local.raw();
         if (raw.len < wire.record_min_bytes) return false;
         if (codec.frame_header_bytes + raw.len > self.outbound_frame_cap) return false;
@@ -1061,7 +1303,7 @@ pub const Session = struct {
             &.{ .hello = raw },
             self.outbound_frame_cap,
         ) catch return false;
-        self.arm_tx(enc.len);
+        self.arm_tx(enc.len, .other);
         g.has_sent_hello = true;
         g.last_hello_ms = now_ms;
         @memcpy(&g.last_hello_sig, sig);
@@ -1082,7 +1324,7 @@ pub const Session = struct {
             .exclude_node_ids = self.decode_storage.exclude_node_ids[0..excl],
         } };
         const enc = try wire.encode_frame(&self.active_tx_buf, &msg, self.outbound_frame_cap);
-        self.arm_tx(enc.len);
+        self.arm_tx(enc.len, .other);
         g.has_sent_get_peers = true;
         g.last_get_peers_ms = now_ms;
         g.pending_get_peers = .{
@@ -1106,7 +1348,7 @@ pub const Session = struct {
             &.{ .get_services = .{} },
             self.outbound_frame_cap,
         );
-        self.arm_tx(enc.len);
+        self.arm_tx(enc.len, .other);
         g.has_sent_get_services = true;
         g.last_get_services_ms = now_ms;
         g.pending_get_services = true;
@@ -1125,7 +1367,7 @@ pub const Session = struct {
         n += 1;
         if (self.directory) |book| {
             for (&book.entries) |*e| {
-                if (!e.occupied or e.expires <= now_seconds) continue;
+                if (!e.occupied or e.expires < now_seconds) continue;
                 if (n >= wire.max_excluded_node_ids) break;
                 buf[n] = e.node_id;
                 n += 1;
@@ -1143,6 +1385,57 @@ pub const Session = struct {
         return unique;
     }
 };
+
+fn clear_peer_summaries(dst: *PeerSummaries) void {
+    dst.valid = false;
+    dst.expires_at_unix_secs = 0;
+    dst.header_sync = null;
+    dst.header_sync_retired = null;
+    dst.discovery = null;
+    dst.block_sync = null;
+    dst.summary_count = 0;
+    assert(!dst.valid);
+    assert(dst.summary_count == 0);
+}
+
+fn store_peer_summaries(
+    dst: *PeerSummaries,
+    envelopes: []const wire.SummaryEnvelope,
+    expires_at_unix_secs: u64,
+) void {
+    clear_peer_summaries(dst);
+    dst.valid = true;
+    dst.expires_at_unix_secs = expires_at_unix_secs;
+    const cap: usize = @min(envelopes.len, wire.max_summaries_per_response);
+    for (envelopes[0..cap]) |env| {
+        assert(env.service_id.len <= wire.max_service_id_bytes);
+        assert(env.summary_bytes.len <= wire.max_summary_bytes);
+        const item = &dst.summaries[dst.summary_count];
+        item.service_id_len = @intCast(env.service_id.len);
+        @memcpy(item.service_id_buf[0..env.service_id.len], env.service_id);
+        item.summary_tag = env.summary_tag;
+        item.summary_len = @intCast(env.summary_bytes.len);
+        @memcpy(item.summary_buf[0..env.summary_bytes.len], env.summary_bytes);
+        dst.summary_count += 1;
+        switch (env.summary_tag) {
+            wire.summary_tag_header_sync => {
+                dst.header_sync = wire.decode_header_sync_summary(env.summary_bytes) catch null;
+            },
+            wire.summary_tag_header_sync_retired => {
+                dst.header_sync_retired =
+                    wire.decode_header_sync_summary(env.summary_bytes) catch null;
+            },
+            wire.summary_tag_discovery_v1 => {
+                dst.discovery = wire.decode_discovery_summary(env.summary_bytes) catch null;
+            },
+            wire.summary_tag_block_sync_v1 => {
+                dst.block_sync = wire.decode_block_sync_summary(env.summary_bytes) catch null;
+            },
+            else => {},
+        }
+    }
+    assert(dst.summary_count <= wire.max_summaries_per_response);
+}
 
 fn wants_service(wanted: []const []const u8, service_id: []const u8) bool {
     assert(service_id.len >= 1 and service_id.len <= wire.max_service_id_bytes);

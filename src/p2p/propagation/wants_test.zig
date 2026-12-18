@@ -465,3 +465,45 @@ test "seeded deterministic client-server trace with partial sends and overlaps" 
     try testing.expectEqual(@as(u32, 0), client.pending());
     try testing.expectEqual(@as(?u64, null), client.next_deadline_ms());
 }
+
+test "client enforces PULL_WINDOW = 64 total outstanding requested parts and 32s+ stall duration" {
+    const coding = try profile.derive(1_200_000, 12); // k=64, n=86
+    try testing.expectEqual(@as(u32, 86), coding.n);
+    var client: wants.Client = undefined;
+    client.init();
+    const bid = block_id_byte(0xC1);
+
+    // Single Want requesting 65 parts (> PULL_WINDOW=64) must fail closed.
+    var bm65 = wire.WantBitmap.empty;
+    for (0..65) |s| _ = bm65.set(@intCast(s));
+    try testing.expectError(error.TooManyWants, client.reserve(bid, coding, 0, bm65, 1_000));
+    try testing.expectEqual(@as(u32, 0), client.outstanding_parts());
+
+    // Two disjoint Wants totaling 64 parts (40 + 24) succeed; a 3rd requesting 1 part fails.
+    var bm40 = wire.WantBitmap.empty;
+    for (0..40) |s| _ = bm40.set(@intCast(s));
+    var bm24 = wire.WantBitmap.empty;
+    for (40..64) |s| _ = bm24.set(@intCast(s));
+    const w1 = try client.reserve(bid, coding, 0, bm40, 1_000);
+    const w2 = try client.reserve(bid, coding, 0, bm24, 1_010);
+    try testing.expectEqual(@as(u32, 2), client.pending());
+    try testing.expectEqual(@as(u32, 64), client.outstanding_parts());
+    try testing.expect(client.stall_duration_ms() >= 32_000);
+    try testing.expectError(
+        error.TooManyWants,
+        client.reserve(bid, coding, 0, bitmap_from_slots(&.{64}), 1_020),
+    );
+
+    // Attributing 1 non-pushed part frees 1 part in PULL_WINDOW; pushed part does NOT.
+    try client.attribute(bid, 0, true);
+    try testing.expectEqual(@as(u32, 64), client.outstanding_parts());
+    try client.attribute(bid, 0, false);
+    try testing.expectEqual(@as(u32, 63), client.outstanding_parts());
+    const w3 = try client.reserve(bid, coding, 0, bitmap_from_slots(&.{64}), 1_030);
+    try testing.expectEqual(@as(u32, 64), client.outstanding_parts());
+
+    try client.finish(.{ .want_id = w1.want_id, .sent = 1, .reason = .served });
+    try client.finish(.{ .want_id = w2.want_id, .sent = 0, .reason = .served });
+    try client.finish(.{ .want_id = w3.want_id, .sent = 0, .reason = .served });
+    try testing.expectEqual(@as(u32, 0), client.outstanding_parts());
+}

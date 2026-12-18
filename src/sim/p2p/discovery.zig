@@ -268,6 +268,23 @@ const Runner = struct {
         const recs = &self.pub_recs;
         return recs[idx][0..self.pub_lens[idx]];
     }
+
+    fn loop_addr(idx: usize) std.net.Address {
+        assert(idx < identity_pool);
+        const addr = std.net.Address.initIp4(.{ 127, 0, 0, 1 }, @intCast(18_200 + idx));
+        assert(addr.getPort() >= 18_200);
+        return addr;
+    }
+
+    fn pub_addr(idx: usize) std.net.Address {
+        assert(idx < identity_pool);
+        const addr = std.net.Address.initIp4(
+            .{ 198, 50, 10, @intCast(10 + idx) },
+            @intCast(8_233 + idx),
+        );
+        assert(addr.getPort() >= 8_233);
+        return addr;
+    }
 };
 
 const CaseResult = struct {
@@ -894,14 +911,14 @@ fn eval_book_state(r: *Runner, ctx: CaseCtx) CaseResult {
         return ctx.fail(.book_invariant_violated, 1, "ingest_local failed");
     }
     // Self-record via hello/relayed must fail closed.
-    if (book.ingest_hello(r.pub_rec(0), id0, ctx0)) |_| {
+    if (book.ingest_hello(r.pub_rec(0), id0, Runner.pub_addr(0), ctx0)) |_| {
         return ctx.fail(.book_invariant_violated, 2, "self hello accepted");
     } else |_| {}
     if (book.ingest_relayed(r.pub_rec(0), r.node_id(1), ctx0)) |_| {
         return ctx.fail(.book_invariant_violated, 3, "self relayed accepted");
     } else |_| {}
     // Loopback record rejected under public_only.
-    if (book.ingest_hello(r.loop_rec(2), r.node_id(2), ctx0)) |_| {
+    if (book.ingest_hello(r.loop_rec(2), r.node_id(2), Runner.loop_addr(2), ctx0)) |_| {
         return ctx.fail(.book_invariant_violated, 4, "loopback accepted in public_only");
     } else |_| {}
 
@@ -913,8 +930,14 @@ fn eval_book_state(r: *Runner, ctx: CaseCtx) CaseResult {
     if (!r3.ok) return r3;
     const r4 = check_book_address_scopes(book, ctx, &hasher);
     if (!r4.ok) return r4;
+    const r4b = check_book_transition_scopes(book, ctx, &hasher);
+    if (!r4b.ok) return r4b;
+    const r5 = check_book_d1_d2(r, &rng, book, ctx, &hasher);
+    if (!r5.ok) return r5;
+    const r6 = check_book_d3_confirm_intersect(r, &rng, book, ctx, &hasher);
+    if (!r6.ok) return r6;
     assert(book.count() <= dsess.Book.max_capacity);
-    return finish_case(&hasher, 28);
+    return finish_case(&hasher, 36);
 }
 
 fn check_book_confirmation_and_quota(
@@ -962,7 +985,7 @@ fn check_book_confirmation_and_quota(
         }
     }
     for (5..identity_pool) |i| {
-        const out = book.ingest_hello(r.pub_rec(i), r.node_id(i), ctx0) catch {
+        const out = book.ingest_hello(r.pub_rec(i), r.node_id(i), Runner.pub_addr(i), ctx0) catch {
             return ctx.fail(.book_invariant_violated, 14, "hello ingest failed");
         };
         if (out != .added) return ctx.fail(.book_invariant_violated, 15, "hello not added");
@@ -987,11 +1010,24 @@ fn check_book_sequence_and_expiry(
     var rnd: [32]u8 = undefined;
     rng.fill(&rnd);
 
-    // Same sequence identical bytes -> unchanged.
-    const dup_out = book.ingest_hello(r.pub_rec(2), id2.node_id, ctx0) catch {
+    // Same sequence identical bytes -> unchanged; equivocation -> kept_conflict (D3).
+    const dup_out = book.ingest_hello(r.pub_rec(2), id2.node_id, p_addr[0], ctx0) catch {
         return ctx.fail(.book_invariant_violated, 16, "unchanged hello failed");
     };
     if (dup_out != .unchanged) return ctx.fail(.book_invariant_violated, 17, "expected unchanged");
+    const eq_raw = drec.sign(
+        &r.rec_buf_a,
+        id2,
+        ctx0,
+        10,
+        base_now_s + 3_601,
+        &p_addr,
+        &svcs,
+        rnd,
+    ) catch return ctx.fail(.book_invariant_violated, 17, "sign equivocation failed");
+    if ((book.ingest_hello(eq_raw, id2.node_id, p_addr[0], ctx0) catch null) != .kept_conflict) {
+        return ctx.fail(.book_invariant_violated, 17, "expected kept_conflict");
+    }
 
     // Lower sequence (seq=9 < 10) -> ignored_older.
     const old_raw = drec.sign(
@@ -1004,10 +1040,7 @@ fn check_book_sequence_and_expiry(
         &svcs,
         rnd,
     ) catch return ctx.fail(.book_invariant_violated, 18, "sign seq 9 failed");
-    const old_out = book.ingest_hello(old_raw, id2.node_id, ctx0) catch {
-        return ctx.fail(.book_invariant_violated, 19, "lower seq errored");
-    };
-    if (old_out != .ignored_older) {
+    if ((book.ingest_hello(old_raw, id2.node_id, p_addr[0], ctx0) catch null) != .ignored_older) {
         return ctx.fail(.book_invariant_violated, 20, "expected ignored_older");
     }
 
@@ -1022,7 +1055,7 @@ fn check_book_sequence_and_expiry(
         &svcs,
         rnd,
     ) catch return ctx.fail(.book_invariant_violated, 21, "sign seq 11 failed");
-    const upd_out = book.ingest_hello(new_raw, id2.node_id, ctx0) catch {
+    const upd_out = book.ingest_hello(new_raw, id2.node_id, p_addr[0], ctx0) catch {
         return ctx.fail(.book_invariant_violated, 22, "higher seq failed");
     };
     if (upd_out != .updated or book.get(id2.node_id).?.sequence != 11) {
@@ -1142,6 +1175,165 @@ fn check_book_address_scopes(
     return .{ .ok = true, .steps = 4 };
 }
 
+fn check_book_transition_scopes(
+    book: *const dsess.Book,
+    ctx: CaseCtx,
+    hasher: *Hasher,
+) CaseResult {
+    const Scope = @TypeOf(book.config.scope);
+    const pub_s: Scope = .public_only;
+    const loc_s: Scope = .local_allowed;
+    assert(pub_s != loc_s);
+    const n10: u8 = ~@as(u8, 10);
+    const n0: u8 = ~@as(u8, 0);
+    const n1: u8 = ~@as(u8, 1);
+    const nat64_pub = std.net.Address.initIp6(
+        .{ 0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1 },
+        8233,
+        0,
+        0,
+    );
+    const nat64_priv = std.net.Address.initIp6(
+        .{ 0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 1 },
+        8233,
+        0,
+        0,
+    );
+    const sixto4_priv = std.net.Address.initIp6(
+        .{ 0x20, 0x02, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 },
+        8233,
+        0,
+        0,
+    );
+    const teredo_priv = std.net.Address.initIp6(
+        .{ 0x20, 0x01, 0, 0, 1, 2, 3, 4, 0, 0, 0, 0, n10, n0, n0, n1 },
+        8233,
+        0,
+        0,
+    );
+    const v4compat_priv = std.net.Address.initIp6(
+        .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 192, 168, 1, 1 },
+        8233,
+        0,
+        0,
+    );
+    const ok = pub_s.allows(nat64_pub) and loc_s.allows(nat64_pub) and
+        !pub_s.allows(nat64_priv) and !pub_s.allows(sixto4_priv) and
+        !pub_s.allows(teredo_priv) and !pub_s.allows(v4compat_priv) and
+        !loc_s.allows(nat64_priv) and !loc_s.allows(sixto4_priv);
+    if (!ok) return ctx.fail(.book_invariant_violated, 26, "D7 transition fold failed");
+    mix_u64(hasher, 0x0d7);
+    assert(ok);
+    return .{ .ok = true, .steps = 2 };
+}
+
+fn check_book_d1_d2(
+    r: *Runner,
+    rng: *Random,
+    book: *dsess.Book,
+    ctx: CaseCtx,
+    hasher: *Hasher,
+) CaseResult {
+    assert(r.initialized and book.count() == 0);
+    // D1: real book.zig BLAKE2b-64 disclosure hash matches Spec 03 §6.5 vector.
+    const kat_req = [_]u8{
+        0x3b, 0x6a, 0x27, 0xbc, 0xce, 0xb6, 0xa4, 0x2d,
+        0x62, 0xa3, 0xa8, 0xd0, 0x2a, 0x6f, 0x0d, 0x73,
+        0x65, 0x32, 0x15, 0x77, 0x1d, 0xe2, 0x43, 0xa6,
+        0x3a, 0xc0, 0x48, 0xa1, 0x8b, 0x59, 0xda, 0x29,
+    };
+    const h = dsess.disclosure_window_hash([_]u8{0x07} ** 32, kat_req, 123);
+    if (h != 6_598_621_294_292_466_246) {
+        return ctx.fail(.book_disclosure_violated, 27, "D1 disclosure hash KAT mismatch");
+    }
+
+    // D2: +300s skew accepted; D3: mismatched connection IP confirms nothing.
+    const id4 = r.identity(4);
+    const ctx_now = base_ctx(base_now_s);
+    const addrs_ab = [_]std.net.Address{
+        std.net.Address.initIp4(.{ 198, 50, 2, 1 }, 8233),
+        std.net.Address.initIp4(.{ 198, 50, 2, 2 }, 8234),
+    };
+    const ip_c = std.net.Address.initIp4(.{ 198, 50, 2, 3 }, 8235);
+    const svcs = [_][]const u8{dwire.service_id_discovery};
+    var rnd: [32]u8 = undefined;
+    rng.fill(&rnd);
+    const skew_hi = base_now_s + drec.default_max_record_ttl + dsess.clock_skew_tolerance_secs;
+    const raw_hi = drec.sign(&r.rec_buf_a, id4, ctx_now, 1, skew_hi, &addrs_ab, &svcs, rnd) catch {
+        return ctx.fail(.book_invariant_violated, 28, "sign skew_hi failed");
+    };
+    if ((book.ingest_hello(raw_hi, id4.node_id, ip_c, ctx_now) catch null) != .added) {
+        return ctx.fail(.book_invariant_violated, 29, "D2 +300s skew rejected");
+    }
+    if (book.get(id4.node_id).?.confirmed) {
+        return ctx.fail(.book_invariant_violated, 30, "D3 mismatched IP confirmed");
+    }
+    mix_u64(hasher, h);
+    assert(book.count() == 1);
+    return .{ .ok = true, .steps = 3 };
+}
+
+fn check_book_d3_confirm_intersect(
+    r: *Runner,
+    rng: *Random,
+    book: *dsess.Book,
+    ctx: CaseCtx,
+    hasher: *Hasher,
+) CaseResult {
+    assert(r.initialized and book.count() >= 1);
+    const id3 = r.identity(3);
+    const ctx_now = base_ctx(base_now_s);
+    const ip_a = std.net.Address.initIp4(.{ 198, 50, 2, 1 }, 8233);
+    const ip_b = std.net.Address.initIp4(.{ 198, 50, 2, 2 }, 8234);
+    const ip_c = std.net.Address.initIp4(.{ 198, 50, 2, 3 }, 8235);
+    const addrs_ab = [_]std.net.Address{ ip_a, ip_b };
+    const addrs_ca = [_]std.net.Address{ ip_c, ip_a };
+    const svcs = [_][]const u8{dwire.service_id_discovery};
+    var rnd: [32]u8 = undefined;
+    rng.fill(&rnd);
+
+    // D3: ip_a on different port confirms ONLY ip_a; expired higher-seq intersects it.
+    const raw_ab = drec.sign(
+        &r.rec_buf_a,
+        id3,
+        ctx_now,
+        20,
+        base_now_s + 50,
+        &addrs_ab,
+        &svcs,
+        rnd,
+    ) catch return ctx.fail(.book_invariant_violated, 31, "sign ab failed");
+    const alt_a = std.net.Address.initIp4(.{ 198, 50, 2, 1 }, 55555);
+    _ = book.ingest_hello(raw_ab, id3.node_id, alt_a, ctx_now) catch {
+        return ctx.fail(.book_invariant_violated, 32, "ingest ab failed");
+    };
+    const e_ab = book.get(id3.node_id).?;
+    if (!e_ab.is_addr_confirmed(0) or e_ab.is_addr_confirmed(1)) {
+        return ctx.fail(.book_invariant_violated, 33, "D3 ip-only mask wrong");
+    }
+    const ctx_exp = base_ctx(base_now_s + 100);
+    const raw_ca = drec.sign(
+        &r.rec_buf_a,
+        id3,
+        ctx_exp,
+        21,
+        base_now_s + 500,
+        &addrs_ca,
+        &svcs,
+        rnd,
+    ) catch return ctx.fail(.book_invariant_violated, 34, "sign ca failed");
+    _ = book.ingest_relayed(raw_ca, r.node_id(1), ctx_exp) catch {
+        return ctx.fail(.book_invariant_violated, 35, "ingest ca failed");
+    };
+    const e_ca = book.get(id3.node_id).?;
+    if (e_ca.is_addr_confirmed(0) or !e_ca.is_addr_confirmed(1)) {
+        return ctx.fail(.book_invariant_violated, 36, "D3 expired higher-seq intersect wrong");
+    }
+    mix_u64(hasher, e_ca.confirmed_mask);
+    assert(e_ca.confirmed);
+    return .{ .ok = true, .steps = 3 };
+}
+
 fn has_id(list: []const [32]u8, id: [32]u8) bool {
     assert(id.len == 32);
     for (list) |item| {
@@ -1168,7 +1360,7 @@ fn eval_session_conformant(r: *Runner, ctx: CaseCtx) CaseResult {
     const srv = &r.sess_srv;
     const id2 = r.node_id(2);
     const ctx0 = base_ctx(base_now_s);
-    _ = book_b.ingest_hello(r.loop_rec(2), id2, ctx0) catch {
+    _ = book_b.ingest_hello(r.loop_rec(2), id2, Runner.loop_addr(2), ctx0) catch {
         return ctx.fail(.session_round_failed, 1, "seed srv book failed");
     };
     srv.set_local_summaries(make_summaries(100 + rng.below(500), true));
@@ -1197,11 +1389,13 @@ fn eval_session_conformant(r: *Runner, ctx: CaseCtx) CaseResult {
     if (!sum_res.ok) return sum_res;
     const clr_res = check_session_resign_and_clear(r, &rng, &now_ms, &now_s, ctx, &hasher);
     if (!clr_res.ok) return clr_res;
+    const d6_res = check_session_services_grace_and_opaque(r, &now_ms, &now_s, ctx, &hasher);
+    if (!d6_res.ok) return d6_res;
     const life_res = check_session_reopen_and_retire(r, &now_ms, &now_s, ctx, &hasher);
     if (!life_res.ok) return life_res;
 
     assert(cli.stats().phase == .retired or cli.stats().phase == .closed);
-    return finish_case(&hasher, 24);
+    return finish_case(&hasher, 30);
 }
 
 fn check_session_ttl_and_refresh(
@@ -1295,6 +1489,76 @@ fn check_session_resign_and_clear(
     return .{ .ok = true, .steps = 6 };
 }
 
+fn check_session_services_grace_and_opaque(
+    r: *Runner,
+    now_ms: *u64,
+    now_s: *u64,
+    ctx: CaseCtx,
+    hasher: *Hasher,
+) CaseResult {
+    const cli = &r.sess_cli;
+    const cli_rig = &r.mux_cli;
+    const srv_rig = &r.mux_srv;
+    assert(r.initialized and cli.phase == .active);
+    const sid = cli.stream_id orelse return ctx.fail(.session_summary_violated, 18, "no sid");
+
+    now_s.* += 15;
+    now_ms.* += dsess.send_interval_ms;
+    cli.pump(&cli_rig.mux, now_ms.*, now_s.*) catch {
+        return ctx.fail(.session_summary_violated, 18, "d6 get_services pump failed");
+    };
+    _ = transfer_mux(cli_rig, srv_rig, &r.pkt_buf) catch {};
+
+    var hs_buf: [64]u8 = undefined;
+    const hs_raw = dwire.encode_header_sync_summary(
+        &hs_buf,
+        make_summaries(500, false).header_sync.?,
+    ) catch unreachable;
+    const envs = [_]dwire.SummaryEnvelope{
+        .{
+            .service_id = dwire.service_id_header_sync_retired,
+            .summary_tag = dwire.summary_tag_header_sync_retired,
+            .summary_bytes = hs_raw,
+        },
+        .{ .service_id = "custom.dst.v1", .summary_tag = 77, .summary_bytes = "opaque77" },
+    };
+    const grace_f = dwire.encode_frame(&r.frame_buf, &.{ .services = .{
+        .node_id = r.node_id(1),
+        .expires_at_unix_secs = now_s.* - 299,
+        .summaries = &envs,
+    } }, dwire.max_frame_bytes) catch unreachable;
+    _ = srv_rig.mux.write_stream(sid, grace_f) catch unreachable;
+    _ = transfer_mux(srv_rig, cli_rig, &r.pkt_buf) catch unreachable;
+    cli.pump(&cli_rig.mux, now_ms.*, now_s.*) catch unreachable;
+    const ps = cli.peer_summaries(now_s.*) orelse {
+        return ctx.fail(.session_summary_violated, 20, "D6 skew-grace summary missing");
+    };
+    if (ps.expires_at_unix_secs != now_s.* + dsess.summary_ttl_secs or ps.summary_count != 2 or
+        ps.header_sync_retired == null or ps.find_summary("custom.dst.v1", 77) == null)
+    {
+        return ctx.fail(.session_summary_violated, 21, "D6 opaque/tag1 summary wrong");
+    }
+
+    now_s.* += 15;
+    now_ms.* += dsess.send_interval_ms;
+    cli.pump(&cli_rig.mux, now_ms.*, now_s.*) catch unreachable;
+    _ = transfer_mux(cli_rig, srv_rig, &r.pkt_buf) catch {};
+    const stale_f = dwire.encode_frame(&r.frame_buf, &.{ .services = .{
+        .node_id = r.node_id(1),
+        .expires_at_unix_secs = now_s.* - dsess.clock_skew_tolerance_secs,
+        .summaries = &envs,
+    } }, dwire.max_frame_bytes) catch unreachable;
+    _ = srv_rig.mux.write_stream(sid, stale_f) catch unreachable;
+    _ = transfer_mux(srv_rig, cli_rig, &r.pkt_buf) catch unreachable;
+    cli.pump(&cli_rig.mux, now_ms.*, now_s.*) catch unreachable;
+    if (cli.peer_summaries(now_s.*) != null) {
+        return ctx.fail(.session_summary_violated, 22, "D6 stale Services did not clear");
+    }
+    mix_u64(hasher, ps.summary_count);
+    assert(cli.cached_peer_summaries.summary_count == 0);
+    return .{ .ok = true, .steps = 6 };
+}
+
 fn check_session_reopen_and_retire(
     r: *Runner,
     now_ms: *u64,
@@ -1362,11 +1626,13 @@ fn eval_session_adversarial(r: *Runner, ctx: CaseCtx) CaseResult {
     if (!r3.ok) return r3;
     const r4 = check_adv_services_node_id_mismatch(r, &rng, ctx, &hasher);
     if (!r4.ok) return r4;
+    const r5 = check_adv_open_cap_and_hello_order(r, &rng, ctx, &hasher);
+    if (!r5.ok) return r5;
 
     const cli = &r.sess_cli;
     const srv = &r.sess_srv;
     assert(cli.phase == .closed or srv.phase == .closed);
-    return finish_case(&hasher, 22);
+    return finish_case(&hasher, 28);
 }
 
 fn check_adv_unsolicited_and_roles(
@@ -1538,6 +1804,75 @@ fn check_adv_services_node_id_mismatch(
     return .{ .ok = true, .steps = 4 };
 }
 
+fn check_adv_open_cap_and_hello_order(
+    r: *Runner,
+    rng: *Random,
+    ctx: CaseCtx,
+    hasher: *Hasher,
+) CaseResult {
+    const cli = &r.sess_cli;
+    const srv = &r.sess_srv;
+    const cli_rig = &r.mux_cli;
+    const srv_rig = &r.mux_srv;
+    assert(r.initialized);
+
+    // D4: exchange_complete stays false until peer Hello is handled.
+    init_session_pair(r, rng, 65_536);
+    cli.pump(&cli_rig.mux, base_now_ms, base_now_s) catch unreachable;
+    _ = transfer_mux(cli_rig, srv_rig, &r.pkt_buf) catch unreachable;
+    const csid = cli.stream_id.?;
+    const ep = dwire.encode_frame(&r.frame_buf, &.{ .peers = &.{} }, dwire.max_frame_bytes) catch
+        unreachable;
+    const es = dwire.encode_frame(&r.frame_buf2, &.{ .services = .{
+        .node_id = r.node_id(1),
+        .expires_at_unix_secs = base_now_s + 30,
+        .summaries = &.{},
+    } }, dwire.max_frame_bytes) catch unreachable;
+    _ = srv_rig.mux.write_stream(csid, ep) catch unreachable;
+    _ = srv_rig.mux.write_stream(csid, es) catch unreachable;
+    _ = transfer_mux(srv_rig, cli_rig, &r.pkt_buf) catch unreachable;
+    cli.pump(&cli_rig.mux, base_now_ms, base_now_s) catch unreachable;
+    if (cli.stats().exchange_complete) {
+        return ctx.fail(.session_lifecycle_violated, 19, "D4 completed without peer Hello");
+    }
+
+    // D5: 2 open GetServices succeed; 3rd open before flush closes REG_CLOSE_5.
+    init_session_pair(r, rng, 65_536);
+    const sid = cli_rig.mux.open_stream(.bidi) catch unreachable;
+    var pbuf: [32]u8 = undefined;
+    const pre = dwire.encode_stream_prelude(&pbuf, null, 65_536) catch unreachable;
+    const gs = dwire.encode_frame(
+        &r.frame_buf,
+        &.{ .get_services = .{} },
+        dwire.max_frame_bytes,
+    ) catch unreachable;
+    _ = cli_rig.mux.write_stream(sid, pre) catch unreachable;
+    _ = cli_rig.mux.write_stream(sid, gs) catch unreachable;
+    _ = cli_rig.mux.write_stream(sid, gs) catch unreachable;
+    _ = transfer_mux(cli_rig, srv_rig, &r.pkt_buf) catch unreachable;
+    _ = sniff_accept(r, base_now_ms) catch unreachable;
+    srv.pump(&srv_rig.mux, base_now_ms, base_now_s) catch {
+        return ctx.fail(.session_lifecycle_violated, 20, "D5 2 open GetServices rejected");
+    };
+    if (srv.phase != .active or srv.stats().get_services_served != 2) {
+        return ctx.fail(.session_lifecycle_violated, 21, "D5 2 open GetServices not served");
+    }
+
+    init_session_pair(r, rng, 65_536);
+    const sid2 = cli_rig.mux.open_stream(.bidi) catch unreachable;
+    _ = cli_rig.mux.write_stream(sid2, pre) catch unreachable;
+    for (0..3) |_| _ = cli_rig.mux.write_stream(sid2, gs) catch unreachable;
+    _ = transfer_mux(cli_rig, srv_rig, &r.pkt_buf) catch unreachable;
+    _ = sniff_accept(r, base_now_ms) catch unreachable;
+    const over_res = srv.pump(&srv_rig.mux, base_now_ms, base_now_s);
+    if (!std.meta.isError(over_res) or srv.phase != .closed) {
+        return ctx.fail(.adversarial_accepted, 22, "D5 3 open GetServices accepted");
+    }
+    mix_u64(hasher, gs.len);
+    assert(srv.phase == .closed);
+    return .{ .ok = true, .steps = 6 };
+}
+
 // =============================================================================
 // Suite 5: Local Sequence Pure Logic & PeerBook / Endpoint Stateful DST
 // =============================================================================
@@ -1604,6 +1939,17 @@ fn check_discovery_local_pure(
     if (dlocal.decode_sequence_file(&raw, net, id)) |_| {
         return ctx.fail(.local_seq_violated, 8, "tampered seq file accepted");
     } else |_| {}
+    // D8: advertised_services includes zakura.service_discovery.v1 and is strictly sorted.
+    var has_sd = false;
+    for (dlocal.advertised_services, 0..) |svc, idx| {
+        if (std.mem.eql(u8, svc, drec.service_service_discovery)) has_sd = true;
+        if (idx > 0 and
+            std.mem.order(u8, dlocal.advertised_services[idx - 1], svc) != .lt)
+        {
+            return ctx.fail(.local_seq_violated, 8, "D8 advertised_services unsorted");
+        }
+    }
+    if (!has_sd) return ctx.fail(.local_seq_violated, 8, "D8 missing service_discovery.v1");
     mix_u64(hasher, seq2);
     assert(dlocal.context_for(net, now_s).network_id == dlocal.network_id_for(net));
     return .{ .ok = true, .steps = 8 };
@@ -1764,6 +2110,8 @@ fn init_session_pair(r: *Runner, rng: *Random, init_window: u64) void {
     srv_rig.init(.server, init_window);
     cli.init(book_a, id1, .client, base_now_ms, base_now_s) catch unreachable;
     srv.init(book_b, id0, .server, base_now_ms, base_now_s) catch unreachable;
+    cli.set_peer_addr(Runner.loop_addr(1));
+    srv.set_peer_addr(Runner.loop_addr(0));
     assert(cli.phase == .awaiting_stream and srv.phase == .awaiting_stream);
 }
 

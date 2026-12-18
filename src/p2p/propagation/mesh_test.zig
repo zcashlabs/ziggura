@@ -290,6 +290,20 @@ test "bp_mesh: positive parity recovery, proposer seed plan, and relay forwardin
     );
     try testing.expectEqual(deadline, rm.claim.?.deadline_ms);
 
+    // R5 (Spec 07 §4.2 rule 4): malformed coding for an already-admitted block still fails!
+    var bad_known_meta = try offered.metadata();
+    bad_known_meta.coding.codec_id = 99;
+    try testing.expectError(
+        error.UnsupportedCodec,
+        rm.admit(&receiver.owner, &bad_known_meta, t0_ms + 900, base_now, true, &stats),
+    );
+    bad_known_meta = try offered.metadata();
+    bad_known_meta.coding.n += 1;
+    try testing.expectError(
+        error.CodingMismatch,
+        rm.admit(&receiver.owner, &bad_known_meta, t0_ms + 900, base_now, true, &stats),
+    );
+
     try testing.expectEqual(
         mesh_mod.Admission.admitted,
         try receiver.deliver_part(offered, 3, t0_ms + 901, base_now, &stats),

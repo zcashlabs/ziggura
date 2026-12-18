@@ -429,3 +429,69 @@ test "bp_peer + bp_wants + bp_seeds: push precedence, send-once, clock timeout, 
     const repair_missing = mesh.all(coding.n) & ~(v_prop.received | v_relay.received);
     try testing.expect(repair_missing != 0);
 }
+
+test "bp_peer Views enforces shared 344-unit dropped allowance and top <= height+32 retired" {
+    var views: peer.Views = undefined;
+    views.clear();
+    try testing.expectEqual(@as(u32, 344), views.dropped_parts_allowance);
+    try testing.expectEqual(@as(u32, 344), views.dropped_indices_allowance);
+
+    const b1 = make_hash(0x81);
+    const b2 = make_hash(0x82);
+    const b_unknown = make_hash(0x83);
+
+    // Data for a block whose metadata never crossed fails with UnknownBlock.
+    try testing.expectError(error.UnknownBlock, views.charge_dropped(b_unknown, 1, 0));
+
+    // Shared 344-unit allowance across multiple dropped blocks.
+    views.mark_dropped(b1);
+    views.mark_dropped(b2);
+    try views.charge_dropped(b1, 200, 180);
+    try views.charge_dropped(b2, 144, 164);
+    try testing.expectEqual(@as(u32, 0), views.dropped_indices_allowance);
+    try testing.expectEqual(@as(u32, 0), views.dropped_parts_allowance);
+    try testing.expectError(error.DropLimit, views.charge_dropped(b1, 1, 0));
+    try testing.expectError(error.DropLimit, views.charge_dropped(b2, 0, 1));
+
+    // Height advance refills +86 per height up to cap 344 (monotonic: lower height ignored).
+    views.advance_top(10);
+    try testing.expectEqual(@as(u32, 344), views.dropped_parts_allowance);
+    try testing.expectEqual(@as(u32, 344), views.dropped_indices_allowance);
+    try views.charge_dropped(b1, 300, 300);
+    views.advance_top(9); // non-monotonic ignored
+    try testing.expectEqual(@as(u32, 44), views.dropped_parts_allowance);
+    views.advance_top(11); // +1 height => +86 => 130
+    try testing.expectEqual(@as(u32, 130), views.dropped_parts_allowance);
+    try testing.expectEqual(@as(u32, 130), views.dropped_indices_allowance);
+
+    // Retired counters: track remaining parts/indices from View while top <= height + 32.
+    const r_crossed = make_hash(0x91);
+    const r_unseen = make_hash(0x92);
+    const vr = views.ensure(r_crossed);
+    vr.header_received = true;
+    vr.announces = mesh.mask(0) | mesh.mask(1);
+    vr.received = mesh.mask(0);
+    views.retire(r_crossed, 11, 10);
+    views.retire(r_unseen, 11, 4);
+
+    // r_crossed has 10 - 1 = 9 parts, 10 - 2 = 8 indices remaining; r_unseen has 4 & 4.
+    try testing.expect(try views.charge_retired(r_crossed, 8, 9));
+    try testing.expectError(error.DropLimit, views.charge_retired(r_crossed, 1, 0));
+    try testing.expectError(error.DropLimit, views.charge_retired(r_crossed, 0, 1));
+    try testing.expect(try views.charge_retired(r_unseen, 4, 4));
+    try testing.expectError(error.DropLimit, views.charge_retired(r_unseen, 0, 1));
+
+    // At top = 11 + 32 = 43, retired records are still kept.
+    views.advance_top(43);
+    try testing.expect(views.find_retired(r_crossed) != null);
+    try testing.expect(views.find_retired(r_unseen) != null);
+
+    // At top = 44 (> 11 + 32), retired records expire: r_crossed becomes dropped, r_unseen unknown.
+    views.advance_top(44);
+    try testing.expect(views.find_retired(r_crossed) == null);
+    try testing.expect(views.find_retired(r_unseen) == null);
+    try testing.expect(views.is_dropped(r_crossed));
+    try testing.expect(!views.is_dropped(r_unseen));
+    try views.charge_dropped(r_crossed, 1, 1);
+    try testing.expectError(error.UnknownBlock, views.charge_dropped(r_unseen, 1, 0));
+}

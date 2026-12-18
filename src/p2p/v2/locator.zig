@@ -347,7 +347,13 @@ const ActiveProbe = struct {
 const DrainingSub = struct {
     sub_id: u64,
     target_hash: [32]u8,
+    target_height: u32,
+    caps_headers: u32,
+    caps_bytes: u32,
+    locators: LocatorSet,
     next_seq: u32,
+    credit_headers: u32,
+    credit_bytes: u32,
     cursor: v2.header_sync.Cursor,
     pages_received: u32 = 0,
     reached_target: bool = false,
@@ -462,20 +468,33 @@ pub const Planner = struct {
         return self.active.paused_for_batch;
     }
 
+    fn make_draining_from_active(self: *const Planner, close_sent: bool) DrainingSub {
+        const a = &self.active;
+        assert(a.sub_id != 0);
+        assert(a.locators.count >= 1);
+        return .{
+            .sub_id = a.sub_id,
+            .target_hash = a.target_hash,
+            .target_height = a.target_height,
+            .caps_headers = a.caps_headers,
+            .caps_bytes = a.caps_bytes,
+            .locators = a.locators,
+            .next_seq = a.next_seq,
+            .credit_headers = a.credit_headers,
+            .credit_bytes = a.credit_bytes,
+            .cursor = a.cursor,
+            .pages_received = a.pages_received,
+            .reached_target = a.reached_target,
+            .close_sent = close_sent,
+        };
+    }
+
     /// Moves a paused straight-line subscription into `draining` so `poll_action` emits `Close`.
     pub fn close_paused_subscription(self: *Planner) void {
         assert(self.retained_len <= max_retained_headers);
         if (!self.active.paused_for_batch or self.active.sub_id == 0) return;
         assert(self.draining == null);
-        self.draining = .{
-            .sub_id = self.active.sub_id,
-            .target_hash = self.active.target_hash,
-            .next_seq = self.active.next_seq,
-            .cursor = self.active.cursor,
-            .pages_received = self.active.pages_received,
-            .reached_target = self.active.reached_target,
-            .close_sent = false,
-        };
+        self.draining = self.make_draining_from_active(false);
         self.active.paused_for_batch = false;
         self.active.sub_id = 0;
         assert(self.draining != null);
@@ -571,15 +590,7 @@ pub const Planner = struct {
             self.active.paused_for_batch;
         if (had_live_sub and self.active.sub_id != 0) {
             assert(self.draining == null);
-            self.draining = .{
-                .sub_id = self.active.sub_id,
-                .target_hash = self.active.target_hash,
-                .next_seq = self.active.next_seq,
-                .cursor = self.active.cursor,
-                .pages_received = self.active.pages_received,
-                .reached_target = self.active.reached_target,
-                .close_sent = self.phase == .await_narrow_close,
-            };
+            self.draining = self.make_draining_from_active(self.phase == .await_narrow_close);
         }
         self.snapshot_height = cat.height;
         self.snapshot_tip = cat.tip();
@@ -666,15 +677,7 @@ pub const Planner = struct {
             .need_final_close => {
                 const req = self.build_close_request();
                 assert(self.draining == null);
-                self.draining = .{
-                    .sub_id = req.subscription_id,
-                    .target_hash = req.target_hash,
-                    .next_seq = self.active.next_seq,
-                    .cursor = req.acknowledged,
-                    .pages_received = self.active.pages_received,
-                    .reached_target = self.active.reached_target,
-                    .close_sent = true,
-                };
+                self.draining = self.make_draining_from_active(true);
                 self.phase = .decided;
                 assert(self.decision != null);
                 return .{ .close_subscription = req };
@@ -697,20 +700,7 @@ pub const Planner = struct {
         try self.check_fresh(cat);
         if (self.draining) |*d| {
             if (page.subscription_id == d.sub_id) {
-                if (!std.mem.eql(u8, &page.initial_target_tip_hash, &d.target_hash)) {
-                    return error.TargetMismatch;
-                }
-                if (page.header_bytes != self.header_bytes) return error.WrongHeaderSize;
-                if (page.count == 0) return error.InvalidMarker;
-                d.pages_received += 1;
-                if (page.reaches_initial_target) d.reached_target = true;
-                d.cursor = .{
-                    .height = page.common_ancestor_height + page.count,
-                    .hash = codec_chain.sha256d(page.header_at(page.count - 1)),
-                    .headers = d.cursor.headers + page.count,
-                    .bytes = d.cursor.bytes + payload_len,
-                };
-                return;
+                return self.handle_draining_page(d, page, payload_len);
             }
         }
         if (self.phase != .probing) return error.UnsolicitedHeaders;
@@ -928,10 +918,120 @@ pub const Planner = struct {
         assert(page.count >= 1);
     }
 
+    fn handle_draining_page(
+        self: *const Planner,
+        d: *DrainingSub,
+        page: *const v2.header_sync.HeadersPage,
+        payload_len: u32,
+    ) Error!void {
+        assert(page.subscription_id == d.sub_id);
+        if (page.count == 0) return error.InvalidMarker;
+        if (page.header_bytes != self.header_bytes) return error.WrongHeaderSize;
+        if (!std.mem.eql(u8, &page.initial_target_tip_hash, &d.target_hash)) {
+            return error.TargetMismatch;
+        }
+        if (page.tree_aux_schema != .none) return error.SchemaMismatch;
+        if (page.count > d.caps_headers or payload_len > d.caps_bytes) {
+            return error.AboveAdvertisedCaps;
+        }
+        if (page.count > d.credit_headers or payload_len > d.credit_bytes) {
+            return error.CreditExhausted;
+        }
+        if (page.reaches_initial_target and d.reached_target) return error.InvalidMarker;
+        try verify_draining_parent(d, page);
+        const last_hash = try self.verify_draining_headers(d, page);
+        const last_height = page.common_ancestor_height + page.count;
+        const ends_at_target = std.mem.eql(u8, &last_hash, &d.target_hash);
+        if (!d.reached_target) {
+            if (page.reaches_initial_target != ends_at_target) return error.InvalidMarker;
+            if (ends_at_target and last_height != d.target_height) {
+                return error.TargetHeightMismatch;
+            }
+            if (!ends_at_target and last_height >= d.target_height) return error.PastTarget;
+        }
+        d.credit_headers -= page.count;
+        d.credit_bytes -= payload_len;
+        d.pages_received += 1;
+        if (page.reaches_initial_target) d.reached_target = true;
+        d.cursor = .{
+            .height = last_height,
+            .hash = last_hash,
+            .headers = d.cursor.headers + page.count,
+            .bytes = d.cursor.bytes + payload_len,
+        };
+        assert(d.cursor.height == last_height);
+    }
+
+    fn verify_draining_parent(
+        d: *const DrainingSub,
+        page: *const v2.header_sync.HeadersPage,
+    ) Error!void {
+        assert(page.count >= 1);
+        assert(d.locators.count >= 1);
+        if (d.pages_received == 0) {
+            if (d.reached_target) {
+                if (page.common_ancestor_height != d.target_height or
+                    !std.mem.eql(u8, &page.common_ancestor_hash, &d.target_hash))
+                {
+                    return error.InvalidParent;
+                }
+            }
+            for (d.locators.slice(), d.locators.height_slice()) |loc, lh| {
+                if (std.mem.eql(u8, &loc, &page.common_ancestor_hash)) {
+                    if (lh != page.common_ancestor_height) return error.InvalidParent;
+                    return;
+                }
+            }
+            return error.InvalidParent;
+        }
+        if (page.common_ancestor_height != d.cursor.height or
+            !std.mem.eql(u8, &page.common_ancestor_hash, &d.cursor.hash))
+        {
+            return error.InvalidParent;
+        }
+    }
+
+    fn verify_draining_headers(
+        self: *const Planner,
+        d: *const DrainingSub,
+        page: *const v2.header_sync.HeadersPage,
+    ) Error![32]u8 {
+        var prev_hash = page.common_ancestor_hash;
+        for (0..page.count) |i| {
+            const idx: u32 = @intCast(i);
+            const raw = page.header_at(idx);
+            var reader = try codec_chain.Reader.init(raw);
+            const parsed = try block.Header.read(&reader, self.network);
+            if (reader.left() != 0) return error.TrailingBytes;
+            if (!std.mem.eql(u8, &parsed.parent, &prev_hash)) return error.InvalidLinkage;
+            if (!d.reached_target and idx + 1 < page.count and
+                std.mem.eql(u8, &parsed.hash, &d.target_hash))
+            {
+                return error.PastTarget;
+            }
+            if (!d.reached_target) {
+                for (d.locators.slice()) |loc| {
+                    if (std.mem.eql(u8, &parsed.hash, &loc)) return error.LowerLocatorPassed;
+                }
+            }
+            prev_hash = parsed.hash;
+        }
+        assert(page.count >= 1);
+        assert(!std.mem.eql(u8, &prev_hash, &page.common_ancestor_hash));
+        return prev_hash;
+    }
+
     fn match_first_page_locator(
         self: *const Planner,
         page: *const v2.header_sync.HeadersPage,
     ) Error!u8 {
+        if (self.active.reached_target) {
+            if (page.common_ancestor_height != self.active.target_height or
+                !std.mem.eql(u8, &page.common_ancestor_hash, &self.active.target_hash))
+            {
+                return error.InvalidParent;
+            }
+        }
         const locs = self.active.locators.slice();
         const heights = self.active.locators.height_slice();
         for (locs, heights, 0..) |loc, lh, i| {

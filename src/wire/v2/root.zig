@@ -183,6 +183,11 @@ test "regtest header sync multi-header page and stream 6/5 combined streaming de
     var stream_buf: [4096]u8 = undefined;
     var reg_headers: [3 * header_sync.regtest_header_bytes]u8 = undefined;
     @memset(&reg_headers, 0x55);
+    for (0..3) |i| {
+        const off = i * header_sync.regtest_header_bytes;
+        std.mem.writeInt(u32, reg_headers[off..][0..4], 4, .little);
+        reg_headers[off + 140] = 36;
+    }
     const sizes = [_]u32{ 500, 1_000, 1_500 };
 
     const page_in = header_sync.HeadersInput{

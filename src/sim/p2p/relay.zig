@@ -44,6 +44,7 @@ const BpViews = @FieldType(BpSession, "views");
 const BpView = @typeInfo(@FieldType(BpViews, "records")).array.child;
 const BpWantsClient = @FieldType(BpSession, "client");
 const BpWantsServer = @FieldType(BpSession, "server");
+const BpEarlyControlBuffer = @FieldType(BpSession, "early_control");
 const BpRoute = @FieldType(BpMesh, "route");
 const BpSeedPlan = @FieldType(BpMesh, "plan");
 const BpPublisher = @FieldType(BpMesh, "publisher");
@@ -740,6 +741,35 @@ fn check_tx_get_nf_body_codecs(
     runner.telemetry.tx_frames_checked += 3;
     hasher.update(&id.txid);
     assert(body_len >= 1);
+    return check_tx_short_id(rng, id, hasher, steps);
+}
+
+fn check_tx_short_id(rng: *Random, id: wire_tx.TxId, hasher: *Hasher, steps: *u32) bool {
+    const Blake2b64 = std.crypto.hash.blake2.Blake2b(64);
+    assert(wire_tx.short_id_personalization.len == 16);
+    if (!std.mem.eql(u8, &wire_tx.short_id_personalization, "Zakura_TxShortId")) return false;
+    const key = rng.next();
+    var key_bytes: [8]u8 = undefined;
+    std.mem.writeInt(u64, &key_bytes, key, .little);
+    var pers = Blake2b64.init(.{ .key = &key_bytes, .context = "Zakura_TxShortId".* });
+    pers.update(&id.txid);
+    pers.update(&id.auth);
+    var pers_out: [8]u8 = undefined;
+    pers.final(&pers_out);
+    const expected = std.mem.readInt(u64, &pers_out, .little);
+
+    var plain = Blake2b64.init(.{ .key = &key_bytes });
+    plain.update(&id.txid);
+    plain.update(&id.auth);
+    var plain_out: [8]u8 = undefined;
+    plain.final(&plain_out);
+    const unpersonalized = std.mem.readInt(u64, &plain_out, .little);
+
+    const got = id.short_id(key);
+    if (got != expected or got == unpersonalized) return false;
+    mix_u64(hasher, got);
+    steps.* += 1;
+    assert(got == expected);
     return true;
 }
 
@@ -857,7 +887,10 @@ fn eval_tx_relay_dst(runner: *Runner, ctx: CaseCtx) CaseResult {
     if (!tx_dst_adversarial(runner, &rng, &hasher, &steps)) {
         return ctx.fail(.tx_fault_not_closed, @max(steps, 1), "adversarial tx fault not closed");
     }
-    assert(steps >= 8);
+    if (!tx_dst_r1_r4_compliance(runner, &rng, &hasher, &steps)) {
+        return ctx.fail(.tx_session_invariant, @max(steps, 1), "Spec 06 R1-R4 compliance failed");
+    }
+    assert(steps >= 10);
     return finish_case(&hasher, steps);
 }
 
@@ -1256,6 +1289,201 @@ fn tx_dst_inject_bad_tx(
     ) catch return false;
     b_r.on_stream_bytes(b_r.data_stream_id.?, bad_tx, false, now_ms) catch return false;
     assert(runner.bob_relay.stats().in_flight_requests == 1);
+    return true;
+}
+
+fn tx_dst_r1_r4_compliance(
+    runner: *Runner,
+    rng: *Random,
+    hasher: *Hasher,
+    steps: *u32,
+) bool {
+    assert(runner.initialized);
+    if (!tx_dst_check_r1_resource_close(runner, rng, steps)) return false;
+    if (!tx_dst_check_r2_r4_requeue_window(runner, rng, steps)) return false;
+    if (!tx_dst_check_r3_r4_readmit_zero_size(runner, rng, steps)) return false;
+    mix_u64(hasher, rng.next());
+    assert(steps.* >= 3);
+    return true;
+}
+
+fn tx_dst_check_r1_resource_close(runner: *Runner, rng: *Random, steps: *u32) bool {
+    assert(runner.initialized);
+    if (!tx_dst_handshake(runner, 2, 6_000, steps)) return false;
+    const a_r = &runner.alice_relay;
+    const a_ctx = v2_relay.HostContext{ .pool = &runner.alice_pool };
+    var ids: [3]wire_tx.TxId = undefined;
+    for (&ids, 0..) |*slot, i| {
+        var prev: c.Hash = undefined;
+        rng.fill(&prev);
+        const raw = build_v4_tx(prev, @intCast(i), 50_000, 0, (&runner.cb_buf)[0..256]) orelse {
+            return false;
+        };
+        const ins = runner.alice_pool.insert_bytes(raw, .{}, 1) catch return false;
+        slot.* = wire_tx.TxId.from_digest_ids(ins);
+        if (!a_r.announce_tx(slot.*)) return false;
+    }
+    if (tx_dst_pump_action(runner, true, 6_100, 128) == null) return false;
+    // R1: TooManyRequests (3rd GetTxs with local_serves=2) -> close_resource (1).
+    for (ids) |tid| {
+        const g = wire_tx.encode_get_txs_frame(
+            &runner.frame_buf,
+            tid,
+            wire_tx.state_frame_cap,
+        ) catch return false;
+        a_r.on_stream_bytes(a_r.state_stream_id.?, g, false, 6_200) catch return false;
+    }
+    for (0..2) |_| {
+        const ev = (a_r.poll_event(a_ctx, 6_200) catch return false) orelse return false;
+        if (ev != .get_txs_received) return false;
+    }
+    const ev_many = (a_r.poll_event(a_ctx, 6_200) catch return false) orelse return false;
+    if (ev_many != .close_connection) return false;
+    if (ev_many.close_connection.reason != .too_many_requests or
+        ev_many.close_connection.error_code != v2_relay.close_resource) return false;
+
+    // R1: RequestedTwice -> close_resource (1).
+    if (!tx_dst_handshake(runner, 4, 6_500, steps)) return false;
+    var prev2: c.Hash = undefined;
+    rng.fill(&prev2);
+    const raw2 = build_v4_tx(prev2, 0, 50_000, 0, (&runner.cb_buf)[0..256]) orelse return false;
+    const tid2 = wire_tx.TxId.from_digest_ids(
+        runner.alice_pool.insert_bytes(raw2, .{}, 1) catch return false,
+    );
+    if (!a_r.announce_tx(tid2)) return false;
+    if (tx_dst_pump_action(runner, true, 6_600, 128) == null) return false;
+    const g2 = wire_tx.encode_get_txs_frame(
+        &runner.frame_buf,
+        tid2,
+        wire_tx.state_frame_cap,
+    ) catch return false;
+    a_r.on_stream_bytes(a_r.state_stream_id.?, g2, false, 6_700) catch return false;
+    a_r.on_stream_bytes(a_r.state_stream_id.?, g2, false, 6_700) catch return false;
+    const g_ev = (a_r.poll_event(a_ctx, 6_700) catch return false) orelse return false;
+    if (g_ev != .get_txs_received) return false;
+    const ev_dup = (a_r.poll_event(a_ctx, 6_700) catch return false) orelse return false;
+    if (ev_dup != .close_connection) return false;
+    if (ev_dup.close_connection.reason != .requested_twice or
+        ev_dup.close_connection.error_code != v2_relay.close_resource) return false;
+    steps.* += 2;
+    assert(a_r.is_closed());
+    return true;
+}
+
+fn tx_dst_check_r2_r4_requeue_window(runner: *Runner, rng: *Random, steps: *u32) bool {
+    assert(runner.initialized);
+    if (!tx_dst_handshake(runner, 8, 7_000, steps)) return false;
+    const b_r = &runner.bob_relay;
+    const b_ctx = v2_relay.HostContext{ .pool = &runner.bob_pool };
+    const id = random_tx_id(rng);
+    // R2: Have(100) -> GetTxs -> crossed Have(222) -> NotFound re-queues (id, 222), not tried.
+    const h1 = wire_tx.encode_have_frame(
+        &runner.frame_buf,
+        &.{.{ .id = id, .size = 100 }},
+        wire_tx.data_frame_cap,
+    ) catch return false;
+    b_r.on_stream_bytes(b_r.data_stream_id.?, h1, false, 7_100) catch return false;
+    _ = b_r.poll_event(b_ctx, 7_100) catch return false;
+    _ = b_r.poll_action(b_ctx, &runner.frame_buf, 7_100) catch return false;
+
+    const h2 = wire_tx.encode_have_frame(
+        &runner.frame_buf,
+        &.{.{ .id = id, .size = 222 }},
+        wire_tx.data_frame_cap,
+    ) catch return false;
+    b_r.on_stream_bytes(b_r.data_stream_id.?, h2, false, 7_150) catch return false;
+    _ = b_r.poll_event(b_ctx, 7_150) catch return false;
+    const nf = wire_tx.encode_not_found_frame(
+        &runner.frame_buf,
+        id,
+        wire_tx.state_frame_cap,
+    ) catch return false;
+    b_r.on_stream_bytes(b_r.state_stream_id.?, nf, false, 7_200) catch return false;
+    const nf_ev = (b_r.poll_event(b_ctx, 7_200) catch return false) orelse return false;
+    if (nf_ev != .not_found_received or b_r.tried.contains(id) or !b_r.pending.contains(id)) {
+        return false;
+    }
+    _ = b_r.poll_action(b_ctx, &runner.frame_buf, 7_250) catch return false;
+    const req = b_r.requests.find_const(id) orelse return false;
+    if (req.size != 222) return false;
+
+    // R4: window > 5 decrements on .already_present; floor stays at 5.
+    b_r.window = 7;
+    b_r.submissions.insert(701, random_tx_id(rng));
+    b_r.on_verdict(701, .already_present, 7_260) catch return false;
+    if (b_r.window != 6) return false;
+    b_r.window = v2_relay.state.initial_window;
+    b_r.submissions.insert(702, random_tx_id(rng));
+    b_r.on_verdict(702, .already_present, 7_270) catch return false;
+    if (b_r.window != v2_relay.state.initial_window) return false;
+    steps.* += 2;
+    assert(b_r.window == v2_relay.state.initial_window);
+    return true;
+}
+
+fn tx_dst_check_r3_r4_readmit_zero_size(runner: *Runner, rng: *Random, steps: *u32) bool {
+    assert(runner.initialized);
+    if (!tx_dst_handshake(runner, 8, 8_000, steps)) return false;
+    const b_r = &runner.bob_relay;
+    const b_ctx = v2_relay.HostContext{ .pool = &runner.bob_pool };
+    // R3: One-shot readmission clears on clean session end so next stall parks again.
+    b_r.on_writer_stalled(8_100) catch return false;
+    if (b_r.phase != .parked) return false;
+    const after = 8_100 + v2_relay.state.park_cooldown_ms;
+    b_r.reopen(0, after) catch return false;
+    if (!b_r.readmitted or b_r.parked_until_ms != 0) return false;
+    const d_pre = wire_tx.SessionPrelude{
+        .stream_kind = wire_tx.data_stream_kind,
+        .stream_version = 1,
+        .max_frame_bytes = wire_tx.data_frame_cap,
+        .wire_id = 301,
+    };
+    const s_pre = wire_tx.SessionPrelude{
+        .stream_kind = wire_tx.state_stream_kind,
+        .stream_version = 1,
+        .max_frame_bytes = wire_tx.state_frame_cap,
+        .wire_id = 301,
+    };
+    _ = b_r.on_remote_stream(40, d_pre, after) catch return false;
+    _ = b_r.on_remote_stream(44, s_pre, after) catch return false;
+    b_r.on_stream_reset(40, v2_relay.close_neutral, after + 10) catch return false;
+    if (b_r.readmitted or b_r.parked_until_ms != 0) return false;
+    b_r.reopen(0, after + 20) catch return false;
+    if (b_r.readmitted) return false;
+    var d_pre2 = d_pre;
+    var s_pre2 = s_pre;
+    d_pre2.wire_id = 302;
+    s_pre2.wire_id = 302;
+    _ = b_r.on_remote_stream(48, d_pre2, after + 20) catch return false;
+    _ = b_r.on_remote_stream(52, s_pre2, after + 20) catch return false;
+    b_r.on_writer_stalled(after + 30) catch return false;
+    if (b_r.phase != .parked or b_r.is_closed()) return false;
+
+    // R4: Have(size=0) is fetched and closes with RELAY_CLOSE_10 on Tx arrival.
+    if (!tx_dst_handshake(runner, 8, 9_000, steps)) return false;
+    const z_id = random_tx_id(rng);
+    const hz = wire_tx.encode_have_frame(
+        &runner.frame_buf,
+        &.{.{ .id = z_id, .size = 0 }},
+        wire_tx.data_frame_cap,
+    ) catch return false;
+    b_r.on_stream_bytes(b_r.data_stream_id.?, hz, false, 9_100) catch return false;
+    const hv = (b_r.poll_event(b_ctx, 9_100) catch return false) orelse return false;
+    if (hv != .have_received or hv.have_received.queued != 1) return false;
+    _ = b_r.poll_action(b_ctx, &runner.frame_buf, 9_100) catch return false;
+    const tz = wire_tx.encode_tx_frame(
+        &runner.frame_buf,
+        z_id,
+        &.{0x01},
+        wire_tx.data_frame_cap,
+    ) catch return false;
+    b_r.on_stream_bytes(b_r.data_stream_id.?, tz, false, 9_200) catch return false;
+    const ev10 = (b_r.poll_event(b_ctx, 9_200) catch return false) orelse return false;
+    if (ev10 != .close_connection or ev10.close_connection.close_row != .relay_close_10) {
+        return false;
+    }
+    steps.* += 2;
+    assert(b_r.is_closed());
     return true;
 }
 
@@ -1766,8 +1994,44 @@ fn check_bp_wants_dst(runner: *Runner, rng: *Random, hasher: *Hasher, steps: *u3
     } else |_| {}
     if (runner.fault == .corrupt_bp_want) return false;
     if (!check_bp_wants_drain(runner, rng, bid, n_issued, steps)) return false;
+    if (!check_bp_pull_window_r7(runner, rng, steps)) return false;
     mix_u32(hasher, @intCast(n_issued));
     assert(cli.pending() == 0 and srv.pending() == 0);
+    return true;
+}
+
+fn check_bp_pull_window_r7(runner: *Runner, rng: *Random, steps: *u32) bool {
+    assert(runner.initialized);
+    const cli = &runner.wants_cli;
+    cli.init();
+    const coding = bp_profile.derive(1_200_000, 12) catch return false;
+    var bid: [32]u8 = undefined;
+    rng.fill(&bid);
+    var bm65 = bp_wire.WantBitmap.empty;
+    for (0..65) |s| _ = bm65.set(@intCast(s));
+    if (cli.reserve(bid, coding, 0, bm65, 20_000)) |_| return false else |_| {}
+
+    var bm40 = bp_wire.WantBitmap.empty;
+    for (0..40) |s| _ = bm40.set(@intCast(s));
+    var bm24 = bp_wire.WantBitmap.empty;
+    for (40..64) |s| _ = bm24.set(@intCast(s));
+    const w1 = cli.reserve(bid, coding, 0, bm40, 20_000) catch return false;
+    const w2 = cli.reserve(bid, coding, 0, bm24, 20_010) catch return false;
+    if (cli.outstanding_parts() != 64 or cli.stall_duration_ms() < 32_000) return false;
+
+    var bm1 = bp_wire.WantBitmap.empty;
+    _ = bm1.set(64);
+    if (cli.reserve(bid, coding, 0, bm1, 20_020)) |_| return false else |_| {}
+    cli.attribute(bid, 0, false) catch return false;
+    if (cli.outstanding_parts() != 63) return false;
+    const w3 = cli.reserve(bid, coding, 0, bm1, 20_030) catch return false;
+    if (cli.outstanding_parts() != 64) return false;
+
+    cli.finish(.{ .want_id = w1.want_id, .sent = 1, .reason = .served }) catch return false;
+    cli.finish(.{ .want_id = w2.want_id, .sent = 0, .reason = .served }) catch return false;
+    cli.finish(.{ .want_id = w3.want_id, .sent = 0, .reason = .served }) catch return false;
+    steps.* += 2;
+    assert(cli.pending() == 0 and cli.outstanding_parts() == 0);
     return true;
 }
 
@@ -1854,7 +2118,14 @@ fn eval_bpv1_mesh_route(runner: *Runner, ctx: CaseCtx) CaseResult {
             "real Mesh block lifecycle failed",
         );
     }
-    assert(steps >= 6);
+    if (!check_bp_session_r5_r6_r8_r9(runner, &rng, &hasher, &steps)) {
+        return ctx.fail(
+            .bp_mesh_route_violation,
+            @max(steps, 1),
+            "BPv1 R5/R6/R8/R9 session compliance failed",
+        );
+    }
+    assert(steps >= 8);
     return finish_case(&hasher, steps);
 }
 
@@ -1938,16 +2209,51 @@ fn check_bp_route_views_dst(runner: *Runner, rng: *Random, hasher: *Hasher, step
     route.advance(wake);
     if (route.round == 0) return false;
 
-    // Peer View invariants: drop limits, StripeDone/BlockDone silence sends, repeat rejections.
+    if (!check_bp_views_r9(views, rng)) return false;
+    mix_u32(hasher, route.round);
+    steps.* += 4;
+    assert(views.count >= 2);
+    return true;
+}
+
+fn check_bp_views_r9(views: *BpViews, rng: *Random) bool {
+    assert(views.count == 0);
+    // R9: Shared 344-unit dropped-metadata allowance (+86/height) and top <= height+32 retired.
     var bid: c.Hash = undefined;
     rng.fill(&bid);
-    const v = views.ensure(bid);
-    v.header_received = true;
-    v.drop(10, 5) catch return false;
-    if (v.may_send() != 0) return false;
-    if (v.drop(p2p.bp_mesh.max_parts, 0)) |_| return false else |_| {}
     var bid2: c.Hash = undefined;
     rng.fill(&bid2);
+    if (views.dropped_parts_allowance != 344 or views.dropped_indices_allowance != 344) {
+        return false;
+    }
+    if (views.charge_dropped(bid, 1, 0)) |_| return false else |_| {}
+    views.mark_dropped(bid);
+    views.mark_dropped(bid2);
+    views.charge_dropped(bid, 200, 180) catch return false;
+    views.charge_dropped(bid2, 144, 164) catch return false;
+    if (views.charge_dropped(bid, 1, 0)) |_| return false else |_| {}
+    if (views.charge_dropped(bid2, 0, 1)) |_| return false else |_| {}
+    views.advance_top(10);
+    if (views.dropped_parts_allowance != 344 or views.dropped_indices_allowance != 344) {
+        return false;
+    }
+    views.charge_dropped(bid, 300, 300) catch return false;
+    views.advance_top(11);
+    if (views.dropped_parts_allowance != 130 or views.dropped_indices_allowance != 130) {
+        return false;
+    }
+    const v_ret = views.ensure(bid);
+    v_ret.header_received = true;
+    v_ret.announces = p2p.bp_mesh.mask(0) | p2p.bp_mesh.mask(1);
+    v_ret.received = p2p.bp_mesh.mask(0);
+    views.retire(bid, 11, 10);
+    if (!(views.charge_retired(bid, 8, 9) catch return false)) return false;
+    if (views.charge_retired(bid, 1, 0)) |_| return false else |_| {}
+    views.advance_top(43);
+    if (views.find_retired(bid) == null) return false;
+    views.advance_top(44);
+    if (views.find_retired(bid) != null or !views.is_dropped(bid)) return false;
+
     const v2 = views.ensure(bid2);
     v2.header_sent = true;
     v2.done(0, null) catch return false;
@@ -1955,9 +2261,6 @@ fn check_bp_route_views_dst(runner: *Runner, rng: *Random, hasher: *Hasher, step
     if (v2.may_send() != 0) return false;
     v2.done(null, null) catch return false;
     if (v2.done(null, null)) |_| return false else |_| {}
-
-    mix_u32(hasher, route.round);
-    steps.* += 4;
     assert(views.count >= 2);
     return true;
 }
@@ -2003,6 +2306,12 @@ fn check_bp_mesh_real_block(runner: *Runner, rng: *Random, hasher: *Hasher, step
         &st,
     ) catch return false;
     if (adm != .admitted) return false;
+    // R5: malformed coding for already-admitted (.known) block MUST fail closed!
+    var bad_known = m_dec.message.header_meta;
+    bad_known.coding.codec_id = 99;
+    if (mesh_b.admit(&node_b.owner, &bad_known, 10_005, base_now_s + 10, true, &st)) |_| {
+        return false;
+    } else |_| {}
     if (!check_bp_mesh_recover_and_empty(runner, slot, &st)) return false;
     runner.telemetry.bp_blocks_recovered += 1;
     const chain_b = &node_b.host.head.chain;
@@ -2073,6 +2382,177 @@ fn submit_multipart_v7(runner: *Runner, box: *TrialNodeBox) bool {
     _ = box.owner.submit(raw, base_now_s) catch return false;
     assert(box.owner.pending.pool.count == 1);
     return true;
+}
+
+fn check_bp_session_r5_r6_r8_r9(
+    runner: *Runner,
+    rng: *Random,
+    hasher: *Hasher,
+    steps: *u32,
+) bool {
+    assert(runner.initialized);
+    if (!check_bp_early_control_r6(rng, steps)) return false;
+    if (!check_bp_session_dup_meta_and_stall(runner, rng, steps)) return false;
+    mix_u64(hasher, rng.next());
+    assert(steps.* >= 2);
+    return true;
+}
+
+fn check_bp_early_control_r6(rng: *Random, steps: *u32) bool {
+    var buf: BpEarlyControlBuffer = .{};
+    buf.clear();
+    assert(buf.len == 0);
+    // Push 64 early StripeDones, then 65th evicts oldest StripeDone.
+    var first_id: c.Hash = undefined;
+    rng.fill(&first_id);
+    buf.push_stripe_done(first_id, 0);
+    var second_id: c.Hash = undefined;
+    rng.fill(&second_id);
+    buf.push_stripe_done(second_id, 0);
+    for (2..64) |_| {
+        var id: c.Hash = undefined;
+        rng.fill(&id);
+        buf.push_stripe_done(id, 0);
+    }
+    var extra_id: c.Hash = undefined;
+    rng.fill(&extra_id);
+    buf.push_stripe_done(extra_id, 0);
+    if (buf.len != 64 or buf.take_next(first_id) != null) return false;
+    // BlockDone replaces its block's held StripeDones.
+    buf.push_block_done(second_id);
+    const bd = buf.take_next(second_id) orelse return false;
+    if (bd.stripe != null or buf.take_next(second_id) != null) return false;
+    // When full of 64 BlockDones, new StripeDone drops and new BlockDone replaces oldest.
+    buf.clear();
+    var old_bd: c.Hash = undefined;
+    rng.fill(&old_bd);
+    buf.push_block_done(old_bd);
+    for (1..64) |_| {
+        var id: c.Hash = undefined;
+        rng.fill(&id);
+        buf.push_block_done(id);
+    }
+    var drop_sd: c.Hash = undefined;
+    rng.fill(&drop_sd);
+    buf.push_stripe_done(drop_sd, 0);
+    if (buf.len != 64 or buf.take_next(drop_sd) != null) return false;
+    var new_bd: c.Hash = undefined;
+    rng.fill(&new_bd);
+    buf.push_block_done(new_bd);
+    if (buf.len != 64 or buf.take_next(old_bd) != null or buf.take_next(new_bd) == null) {
+        return false;
+    }
+    steps.* += 2;
+    assert(buf.len == 63);
+    return true;
+}
+
+fn check_bp_session_dup_meta_and_stall(runner: *Runner, rng: *Random, steps: *u32) bool {
+    const node_a = &runner.node_a;
+    const node_b = &runner.node_b;
+    const pub_a = &runner.proposer_pub;
+    const mesh_b = &runner.follower_mesh;
+    const sess = &runner.bp_session;
+    const ch_b = &runner.ch_b;
+    const mux_a = &runner.mux_a;
+    const mux_b = &runner.mux_b;
+    const local_id: c.Hash = @splat(0x41);
+    const remote_id: c.Hash = @splat(0x42);
+    if (!runner.ensure_prefix()) return false;
+    if (!runner.load_prefix(node_a, 0x42, 0xD001)) return false;
+    if (!runner.load_prefix(node_b, 0x41, 0xD002)) return false;
+    pub_a.init(remote_id);
+    node_a.owner.template_source = pub_a.template_source();
+    mesh_b.init(local_id);
+    sess.init(mesh_b, 0, .{
+        .role = .client,
+        .local_node_id = local_id,
+        .remote_node_id = remote_id,
+    }, 3_000) catch return false;
+    if (!mux_a.init(.client, 16_384) or !mux_b.init(.server, 16_384)) return false;
+    ch_b.init(.{
+        .role = .server,
+        .local_node_id = remote_id,
+        .remote_node_id = local_id,
+    }, 3_000) catch return false;
+    if (!pump_session_pair(sess, &node_b.owner, ch_b, mux_a, mux_b, 3_000)) return false;
+
+    // R6+R5 live on Session: early StripeDone(0) before HeaderMeta replays; 2nd HeaderMeta rejects!
+    if (!submit_multipart_v7(runner, node_a)) return false;
+    _ = node_a.owner.generate(1, base_now_s + 30) catch return false;
+    const slot = pub_a.current(&node_a.host.head) orelse return false;
+    var meta = slot.metadata() catch return false;
+    ch_b.send_stripe_done(.{ .block_id = slot.id, .stripe = 0 }) catch return false;
+    if (!pump_session_pair(sess, &node_b.owner, ch_b, mux_a, mux_b, 3_050)) return false;
+    if (sess.early_control.len != 1) return false;
+    ch_b.send_header_meta(&meta) catch return false;
+    if (!pump_session_pair(sess, &node_b.owner, ch_b, mux_a, mux_b, 3_100)) return false;
+    const v = sess.views.find(slot.id) orelse return false;
+    if (!v.header_received or !v.stripe_done or sess.early_control.len != 0) return false;
+
+    // R5: duplicate HeaderMeta on the same session fails with DuplicateHeaderMeta!
+    ch_b.send_header_meta(&meta) catch return false;
+    ch_b.pump(&mux_b.mux, 3_300) catch return false;
+    if (!transfer_mux(mux_b, mux_a, 512)) return false;
+    var got_dup = false;
+    for (0..4) |_| {
+        sess.pump(&node_b.owner, &mux_a.mux, 3_300, base_now_s + 30, true) catch |err| {
+            if (err != error.DuplicateHeaderMeta) return false;
+            got_dup = true;
+            break;
+        };
+    }
+    if (!got_dup) return false;
+    if (!check_bp_session_two_strike_r8(sess, slot)) return false;
+
+    sess.close();
+    ch_b.close_local();
+    _ = rng.next();
+    steps.* += 4;
+    assert(mesh_b.peers[0] == null);
+    return true;
+}
+
+fn check_bp_session_two_strike_r8(sess: *BpSession, slot: *const BpBlock) bool {
+    const parts = &slot.parts;
+    assert(sess.stall_strikes == 0);
+    // R8: two-strike stall policy (strike 1 pauses pulls 30 s; strike 2 closes).
+    sess.client.init();
+    var bm = bp_wire.WantBitmap.empty;
+    _ = bm.set(0);
+    _ = sess.client.reserve(slot.id, parts.coding, 0, bm, 10_000) catch return false;
+    sess.stall_since_ms = 10_000;
+    const dl1 = sess.stall_deadline_ms() orelse return false;
+    if (dl1 < 42_000 or sess.check_stall(dl1 - 1)) return false;
+    if (sess.check_stall(dl1)) return false;
+    if (sess.stall_strikes != 1 or sess.pull_paused_until_ms != dl1 + 30_000) return false;
+    if (sess.check_stall(dl1 + 1)) return false;
+    const dl2 = sess.stall_deadline_ms() orelse return false;
+    if (!sess.check_stall(dl2) or sess.stall_strikes != 2) return false;
+    assert(sess.stall_strikes == 2);
+    return true;
+}
+
+fn pump_session_pair(
+    sess: *BpSession,
+    owner: *service.Trial,
+    ch_b: *BpChannels,
+    mux_a: *MuxRig,
+    mux_b: *MuxRig,
+    now_ms: u64,
+) bool {
+    assert(now_ms > 0);
+    const pipe = &sess.pipe;
+    for (0..4) |_| {
+        sess.pump(owner, &mux_a.mux, now_ms, base_now_s + 30, true) catch return false;
+        if (!transfer_mux(mux_a, mux_b, 512)) return false;
+        if (!sniff_bp_streams(ch_b, &mux_b.mux, now_ms)) return false;
+        ch_b.pump(&mux_b.mux, now_ms) catch return false;
+        if (!transfer_mux(mux_b, mux_a, 512)) return false;
+        if (!sniff_bp_streams(pipe, &mux_a.mux, now_ms)) return false;
+    }
+    assert(pipe.is_active() and ch_b.is_active());
+    return pipe.is_active() and ch_b.is_active();
 }
 
 // =============================================================================

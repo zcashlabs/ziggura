@@ -15,6 +15,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const c = @import("../../common/root.zig").codec;
 const Random = @import("../../common/root.zig").seed.Random;
+const crypto = @import("../../crypto/root.zig");
 const rules = @import("../../chain/root.zig").rules;
 const block = @import("../../consensus/root.zig").block;
 const difficulty = @import("../../consensus/root.zig").difficulty;
@@ -538,6 +539,128 @@ fn check_hdr_grant_close_wire(
     return true;
 }
 
+fn fill_valid_wire_headers(buf: []u8, count: u32, hdr_bytes: u32, rng: *Random) void {
+    const hs = v2.header_sync;
+    assert(buf.len == count * hdr_bytes);
+    assert(hdr_bytes == hs.regtest_header_bytes or hdr_bytes == hs.common_header_bytes);
+    rng.fill(buf);
+    for (0..count) |i| {
+        const hdr = buf[i * hdr_bytes .. (i + 1) * hdr_bytes];
+        std.mem.writeInt(u32, hdr[0..4], 4 + rng.below(4), .little);
+        if (hdr_bytes == hs.regtest_header_bytes) {
+            hdr[hs.header_prefix_bytes] = hs.regtest_solution_bytes;
+        } else {
+            hdr[hs.header_prefix_bytes] = 0xfd;
+            std.mem.writeInt(
+                u16,
+                hdr[hs.header_prefix_bytes + 1 ..][0..2],
+                hs.common_solution_bytes,
+                .little,
+            );
+        }
+    }
+}
+
+fn build_valid_aux(
+    aux: *[4]v2.header_sync.TreeAuxRecordV1,
+    base_h: u32,
+    count: u32,
+    hdr_bytes: u32,
+) void {
+    const hs = v2.header_sync;
+    assert(count >= 1 and count <= 4);
+    assert(base_h + count <= v2.codec.height_max);
+    for (0..count) |i| {
+        const h = base_h + 1 + @as(u32, @intCast(i));
+        const nu5_ok = hdr_bytes == hs.common_header_bytes and
+            (rules.epoch(.mainnet, h).at_least(.nu5) or rules.epoch(.testnet, h).at_least(.nu5));
+        const nu63_ok = hdr_bytes == hs.common_header_bytes and
+            (rules.epoch(.mainnet, h).at_least(.nu6_3) or
+                rules.epoch(.testnet, h).at_least(.nu6_3));
+        aux[i] = .{
+            .height = h,
+            .sapling_root = @splat(@intCast(i + 1)),
+            .orchard_root = if (nu5_ok) @splat(@intCast(i + 2)) else hs.empty_orchard_root,
+            .ironwood_root = if (nu63_ok) @splat(@intCast(i + 3)) else hs.empty_ironwood_root,
+            .sapling_tx_count = i,
+            .orchard_tx_count = if (nu5_ok) i + 1 else 0,
+            .ironwood_tx_count = 0,
+            .auth_data_root = if (nu5_ok) @splat(@intCast(i + 4)) else @splat(0),
+        };
+    }
+}
+
+fn check_hdr_page_s1_negatives(r: *Runner, hdr_bytes: u32) bool {
+    const hs = v2.header_sync;
+    const hdr = r.hdr_scratch[0..hdr_bytes];
+    @memset(hdr, 0);
+    std.mem.writeInt(u32, hdr[0..4], 4, .little);
+    if (hdr_bytes == hs.regtest_header_bytes) {
+        hdr[hs.header_prefix_bytes] = hs.regtest_solution_bytes;
+    } else {
+        hdr[hs.header_prefix_bytes] = 0xfd;
+        std.mem.writeInt(
+            u16,
+            hdr[hs.header_prefix_bytes + 1 ..][0..2],
+            hs.common_solution_bytes,
+            .little,
+        );
+    }
+    const sizes = [_]u32{200};
+    var aux = [_]hs.TreeAuxRecordV1{.{
+        .height = 11,
+        .sapling_root = @splat(0x01),
+        .orchard_root = hs.empty_orchard_root,
+        .ironwood_root = hs.empty_ironwood_root,
+        .sapling_tx_count = 0,
+        .orchard_tx_count = 0,
+        .ironwood_tx_count = 0,
+        .auth_data_root = @splat(0),
+    }};
+    const base_in = hs.HeadersInput{
+        .subscription_id = 7,
+        .initial_target_tip_hash = @splat(0x55),
+        .common_ancestor_height = 10,
+        .common_ancestor_hash = @splat(0x44),
+        .reaches_initial_target = false,
+        .tree_aux_schema = .v1,
+        .headers_bytes = hdr,
+        .body_sizes = &sizes,
+        .tree_aux_records = &aux,
+    };
+    // S1: version < 4, bit 31 set, bad solution size, non-canonical roots, pre-NU5 roots fail.
+    std.mem.writeInt(u32, hdr[0..4], 3, .little);
+    const f_v3 = hs.encode_headers_frame(&r.wire_b, &base_in, hdr_bytes) catch return false;
+    if (hs.decode_frame(f_v3, hdr_bytes, hs.frame_cap)) |_| return false else |_| {}
+    std.mem.writeInt(u32, hdr[0..4], 0x8000_0004, .little);
+    const f_v31 = hs.encode_headers_frame(&r.wire_b, &base_in, hdr_bytes) catch return false;
+    if (hs.decode_frame(f_v31, hdr_bytes, hs.frame_cap)) |_| return false else |_| {}
+    std.mem.writeInt(u32, hdr[0..4], 4, .little);
+    hdr[hs.header_prefix_bytes] ^= 1;
+    const f_sol = hs.encode_headers_frame(&r.wire_b, &base_in, hdr_bytes) catch return false;
+    if (hs.decode_frame(f_sol, hdr_bytes, hs.frame_cap)) |_| return false else |_| {}
+    hdr[hs.header_prefix_bytes] ^= 1;
+
+    std.mem.writeInt(u256, &aux[0].sapling_root, crypto.jubjub.fq_modulus, .little);
+    const f_sap = hs.encode_headers_frame(&r.wire_b, &base_in, hdr_bytes) catch return false;
+    if (hs.decode_frame(f_sap, hdr_bytes, hs.frame_cap)) |_| return false else |_| {}
+    aux[0].sapling_root = @splat(0x01);
+
+    std.mem.writeInt(u256, &aux[0].orchard_root, crypto.pallas.fp_modulus, .little);
+    const f_orc = hs.encode_headers_frame(&r.wire_b, &base_in, hdr_bytes) catch return false;
+    if (hs.decode_frame(f_orc, hdr_bytes, hs.frame_cap)) |_| return false else |_| {}
+    aux[0].orchard_root = @splat(0x02); // canonical, but non-empty pre-NU5!
+    const f_pre = hs.encode_headers_frame(&r.wire_b, &base_in, hdr_bytes) catch return false;
+    if (hs.decode_frame(f_pre, hdr_bytes, hs.frame_cap)) |_| return false else |_| {}
+    aux[0].orchard_root = hs.empty_orchard_root;
+    aux[0].height = 10; // height mismatch (expected 11)
+    const f_hm = hs.encode_headers_frame(&r.wire_b, &base_in, hdr_bytes) catch return false;
+    if (hs.decode_frame(f_hm, hdr_bytes, hs.frame_cap)) |_| return false else |_| {}
+    assert(hdr_bytes == hs.regtest_header_bytes or hdr_bytes == hs.common_header_bytes);
+    assert(sizes[0] == 200);
+    return true;
+}
+
 fn check_hdr_page_wire(
     r: *Runner,
     rng: *Random,
@@ -548,23 +671,12 @@ fn check_hdr_page_wire(
     const count: u32 = 1 + rng.below(4);
     const schema: hs.AuxSchema = if (rng.below(2) == 0) .none else .v1;
     const hdr_slice = r.hdr_scratch[0 .. count * hdr_bytes];
-    rng.fill(hdr_slice);
+    fill_valid_wire_headers(hdr_slice, count, hdr_bytes, rng);
     var sizes: [4]u32 = undefined;
     var aux: [4]hs.TreeAuxRecordV1 = undefined;
     const base_h: u32 = rng.below(v2.codec.height_max - 10);
-    for (0..count) |i| {
-        sizes[i] = rng.below(v2.codec.max_block_bytes + 1);
-        aux[i] = .{
-            .height = base_h + 1 + @as(u32, @intCast(i)),
-            .sapling_root = @splat(@intCast(i + 1)),
-            .orchard_root = @splat(@intCast(i + 2)),
-            .ironwood_root = @splat(@intCast(i + 3)),
-            .sapling_tx_count = i,
-            .orchard_tx_count = i + 1,
-            .ironwood_tx_count = 0,
-            .auth_data_root = @splat(@intCast(i + 4)),
-        };
-    }
+    for (0..count) |i| sizes[i] = rng.below(v2.codec.max_block_bytes + 1);
+    build_valid_aux(&aux, base_h, count, hdr_bytes);
     const input = hs.HeadersInput{
         .subscription_id = 1 + rng.below(10_000),
         .initial_target_tip_hash = @splat(0x55),
@@ -597,6 +709,7 @@ fn check_hdr_page_wire(
     if (hs.encode_headers_frame(&r.wire_b, &bad_in, hdr_bytes)) |_| {
         return .boundary_fail;
     } else |_| {}
+    if (!check_hdr_page_s1_negatives(r, hdr_bytes)) return .boundary_fail;
     assert(pg.count == count);
     assert(dp.consumed == fp.len);
     return .ok;
@@ -957,8 +1070,75 @@ fn check_locator_adversarial(r: *Runner, seed: u64) bool {
         .outcome = .subscription_closed,
     };
     if (p2.on_outcome(&r.local_cat, &unsol_out)) |_| return false else |_| {}
+    if (!check_locator_draining_s3(r)) return false;
     assert(seed == seed);
     assert(!p2.has_draining());
+    return true;
+}
+
+fn check_locator_draining_s3(r: *Runner) bool {
+    const hs = v2.header_sync;
+    const hb = hs.regtest_header_bytes;
+    var p3 = LocatorPlanner.init(&r.local_cat, .{ .max_depth = 32, .page_window_headers = 1 }) catch
+        return false;
+    const target = c.sha256d("locator-draining-s3-target");
+    p3.on_peer_status(&r.local_cat, .{
+        .work_anchor_height = 0,
+        .work_anchor_hash = r.local_cat.entries[0].hash,
+        .selected_tip_height = r.local_cat.height + 4,
+        .selected_tip_hash = target,
+        .suffix_cumulative_work = @splat(0x11),
+        .oldest_retained_height = 0,
+        .max_headers_per_response = 4,
+        .max_subscriptions = 1,
+        .max_message_bytes = hs.max_message_bytes,
+        .tree_aux_schema_mask = 0,
+    }) catch return false;
+    const open = (p3.poll_action(&r.local_cat) catch return false).open_subscription;
+    p3.reset_for_tip(&r.local_cat);
+    // S3: draining page with wrong parent MUST fail closed (InvalidParent).
+    const h0 = r.local_cat.header(0) catch return false;
+    @memcpy(r.hdr_scratch[0..hb], h0);
+    const sizes1 = [_]u32{200};
+    const bad_parent = hs.HeadersInput{
+        .subscription_id = open.subscription_id,
+        .initial_target_tip_hash = target,
+        .common_ancestor_height = r.local_cat.height,
+        .common_ancestor_hash = @splat(0xfe),
+        .reaches_initial_target = false,
+        .tree_aux_schema = .none,
+        .headers_bytes = r.hdr_scratch[0..hb],
+        .body_sizes = &sizes1,
+        .tree_aux_records = &.{},
+    };
+    const f_bp = hs.encode_headers_frame(&r.wire_b, &bad_parent, hb) catch return false;
+    const d_bp = hs.decode_frame(f_bp, hb, hs.frame_cap) catch return false;
+    const p_bp: u32 = @intCast(f_bp.len - v2.frame_header_bytes);
+    if (p3.on_headers_page(&r.local_cat, &d_bp.message.headers, p_bp, sim_now_seconds)) |_| {
+        return false;
+    } else |_| {}
+    // S3: draining page exceeding credit (count=2 when credit=1) MUST fail closed.
+    @memcpy(r.hdr_scratch[hb .. 2 * hb], h0);
+    const sizes2 = [_]u32{ 200, 200 };
+    const over_cred = hs.HeadersInput{
+        .subscription_id = open.subscription_id,
+        .initial_target_tip_hash = target,
+        .common_ancestor_height = r.local_cat.height,
+        .common_ancestor_hash = r.local_cat.tip(),
+        .reaches_initial_target = false,
+        .tree_aux_schema = .none,
+        .headers_bytes = r.hdr_scratch[0 .. 2 * hb],
+        .body_sizes = &sizes2,
+        .tree_aux_records = &.{},
+    };
+    const f_oc = hs.encode_headers_frame(&r.wire_b, &over_cred, hb) catch return false;
+    const d_oc = hs.decode_frame(f_oc, hb, hs.frame_cap) catch return false;
+    const p_oc: u32 = @intCast(f_oc.len - v2.frame_header_bytes);
+    if (p3.on_headers_page(&r.local_cat, &d_oc.message.headers, p_oc, sim_now_seconds)) |_| {
+        return false;
+    } else |_| {}
+    assert(p3.has_draining());
+    assert(open.subscription_id >= 1);
     return true;
 }
 
@@ -1061,7 +1241,7 @@ fn drive_header_sub_dst(
         if (!deliver_pub_frame_to_sub(r, local_src, peer_src, &saw_outcome, hasher)) {
             return ctx.fail(.header_sub_credit, steps, "dual credit accounting drift");
         }
-        if (r.sub_hdr.sub) |s| {
+        if (r.sub_hdr.sub) |*s| {
             if (r.sub_hdr.tracked_len + s.credit_headers > hdr_sync.max_tracked_headers) {
                 return ctx.fail(.header_sub_credit, steps, "tracked+credit exceeds ring");
             }
@@ -1085,7 +1265,7 @@ fn maybe_test_crossed_close(
         assert(r.sub_hdr.header_bytes == v2.header_sync.regtest_header_bytes);
         return true;
     }
-    const sub = r.sub_hdr.sub.?;
+    const sub = &(r.sub_hdr.sub.?);
     if (sub.close_sent or r.sub_hdr.pending_sub_tx != null or sub.pages_received == 0) return true;
     const in_flight = (r.pub_hdr.poll_outbound(peer_src, &r.wire_a) catch return false) orelse {
         return true;
@@ -1113,21 +1293,21 @@ fn deliver_pub_frame_to_sub(
         assert(r.sub_hdr.tracked_len <= hdr_sync.max_tracked_headers);
         return true;
     };
-    const pre_hdr = if (r.sub_hdr.sub) |s| s.credit_headers else 0;
-    const pre_bytes = if (r.sub_hdr.sub) |s| s.credit_bytes else 0;
+    const pre_hdr = if (r.sub_hdr.sub) |*s| s.credit_headers else 0;
+    const pre_bytes = if (r.sub_hdr.sub) |*s| s.credit_bytes else 0;
     const ev = r.sub_hdr.on_frame(pub_f, local_src, v2.header_sync.frame_cap) catch return false;
     if (ev == .headers_page) {
         const pg = ev.headers_page;
-        const post_hdr = if (r.sub_hdr.sub) |s| s.credit_headers else 0;
-        const post_bytes = if (r.sub_hdr.sub) |s| s.credit_bytes else 0;
+        const post_hdr = if (r.sub_hdr.sub) |*s| s.credit_headers else 0;
+        const post_bytes = if (r.sub_hdr.sub) |*s| s.credit_bytes else 0;
         const obs_hdr = if (r.fault == .corrupt_header_credit) post_hdr + 1 else post_hdr;
         if (obs_hdr > v2.header_sync.max_push_credit_headers or
             post_bytes > v2.header_sync.max_push_credit_bytes)
         {
             return false;
         }
-        const added_h: u32 = if (r.sub_hdr.pending_sub_tx) |tx| tx.added_credit_headers else 0;
-        const added_b: u32 = if (r.sub_hdr.pending_sub_tx) |tx| tx.added_credit_bytes else 0;
+        const added_h: u32 = if (r.sub_hdr.pending_sub_tx) |*tx| tx.added_credit_headers else 0;
+        const added_b: u32 = if (r.sub_hdr.pending_sub_tx) |*tx| tx.added_credit_bytes else 0;
         if (obs_hdr != pre_hdr - pg.count + added_h or
             post_bytes != pre_bytes - pg.payload_len + added_b)
         {
@@ -1223,12 +1403,125 @@ fn check_hdr_pub_credit_overflow(
         .added_credit_bytes = 0,
         .tree_aux_schema = .none,
     };
+    // S2: sequence gap (seq=2 when last_seq=0) and bogus ack cursor MUST fail closed.
+    var gap_grant = bad_grant;
+    gap_grant.update_sequence = 2;
+    gap_grant.added_credit_headers = 0;
+    gap_grant.added_credit_bytes = hs.smallest_page(hb, .none);
+    const f_gap = hs.encode_subscribe_frame(&r.wire_a, &gap_grant, hb) catch return false;
+    if (r.pub_hdr.on_frame(f_gap, peer_src, hs.frame_cap)) |_| return false else |_| {}
+    var bad_ack = close_ok;
+    bad_ack.acknowledged.height += 1;
+    const f_ba = hs.encode_subscribe_frame(&r.wire_a, &bad_ack, hb) catch return false;
+    if (r.pub_hdr.on_frame(f_ba, peer_src, hs.frame_cap)) |_| return false else |_| {}
+
     const f_cl = hs.encode_subscribe_frame(&r.wire_a, &close_ok, hb) catch return false;
     _ = r.pub_hdr.on_frame(f_cl, peer_src, hs.frame_cap) catch return false;
     _ = (r.pub_hdr.poll_outbound(peer_src, &r.wire_a) catch return false) orelse return false;
+    // S2: reusing closed subscription_id 55 MUST fail closed (REG_CLOSE_18).
+    const f_reuse = hs.encode_subscribe_frame(&r.wire_a, &open_ok, hb) catch return false;
+    if (r.pub_hdr.on_frame(f_reuse, peer_src, hs.frame_cap)) |_| return false else |_| {}
     assert(r.pub_hdr.pub_sub == null);
     assert(r.pub_hdr.pending_outcome_tx == null);
+    if (!check_hdr_pub_tombstone(r, peer_src, open_ok)) return false;
+    if (!check_hdr_pub_unacked_overflow(r, peer_src, open_ok)) return false;
     return check_hdr_sub_overcredit_and_outcome(r, peer_src);
+}
+
+fn check_hdr_pub_tombstone(
+    r: *Runner,
+    peer_src: src_mod.ChainSource,
+    base_open: v2.header_sync.SubscribeHeaders,
+) bool {
+    const hs = v2.header_sync;
+    const hb = hs.regtest_header_bytes;
+    var miss = base_open;
+    miss.subscription_id = 56;
+    miss.initial_target_tip_hash = @splat(0xee);
+    miss.added_credit_headers = 4;
+    miss.added_credit_bytes = 4 * hs.smallest_page(hb, .none);
+    const f_miss = hs.encode_subscribe_frame(&r.wire_a, &miss, hb) catch return false;
+    _ = r.pub_hdr.on_frame(f_miss, peer_src, hs.frame_cap) catch return false;
+    _ = (r.pub_hdr.poll_outbound(peer_src, &r.wire_a) catch return false) orelse return false;
+
+    const x_grant = hs.SubscribeHeaders{
+        .operation = .grant,
+        .subscription_id = 56,
+        .update_sequence = 1,
+        .initial_target_tip_hash = miss.initial_target_tip_hash,
+        .acknowledged = miss.acknowledged,
+        .locator_hashes = &.{},
+        .added_credit_headers = 2,
+        .added_credit_bytes = 2 * hs.smallest_page(hb, .none),
+        .tree_aux_schema = .none,
+    };
+    const f_xg = hs.encode_subscribe_frame(&r.wire_a, &x_grant, hb) catch return false;
+    _ = r.pub_hdr.on_frame(f_xg, peer_src, hs.frame_cap) catch return false;
+    const x_close = hs.SubscribeHeaders{
+        .operation = .close,
+        .subscription_id = 56,
+        .update_sequence = 2,
+        .initial_target_tip_hash = miss.initial_target_tip_hash,
+        .acknowledged = miss.acknowledged,
+        .locator_hashes = &.{},
+        .added_credit_headers = 0,
+        .added_credit_bytes = 0,
+        .tree_aux_schema = .none,
+    };
+    const f_xc = hs.encode_subscribe_frame(&r.wire_a, &x_close, hb) catch return false;
+    _ = r.pub_hdr.on_frame(f_xc, peer_src, hs.frame_cap) catch return false;
+    if (r.pub_hdr.pending_outcome_tx != null) return false;
+    const f_reuse56 = hs.encode_subscribe_frame(&r.wire_a, &miss, hb) catch return false;
+    if (r.pub_hdr.on_frame(f_reuse56, peer_src, hs.frame_cap)) |_| return false else |_| {}
+    assert(r.pub_hdr.pub_sub == null);
+    assert(r.pub_hdr.pending_outcome_tx == null);
+    return true;
+}
+
+fn check_hdr_pub_unacked_overflow(
+    r: *Runner,
+    peer_src: src_mod.ChainSource,
+    base_open: v2.header_sync.SubscribeHeaders,
+) bool {
+    const hs = v2.header_sync;
+    const hb = hs.regtest_header_bytes;
+    var full = base_open;
+    full.subscription_id = 57;
+    full.added_credit_headers = hs.max_push_credit_headers;
+    full.added_credit_bytes = hs.max_push_credit_bytes;
+    const f_full = hs.encode_subscribe_frame(&r.wire_a, &full, hb) catch return false;
+    _ = r.pub_hdr.on_frame(f_full, peer_src, hs.frame_cap) catch return false;
+    _ = (r.pub_hdr.poll_outbound(peer_src, &r.wire_a) catch return false) orelse return false;
+    const over_unacked = hs.SubscribeHeaders{
+        .operation = .grant,
+        .subscription_id = 57,
+        .update_sequence = 1,
+        .initial_target_tip_hash = full.initial_target_tip_hash,
+        .acknowledged = full.acknowledged,
+        .locator_hashes = &.{},
+        .added_credit_headers = 1,
+        .added_credit_bytes = 0,
+        .tree_aux_schema = .none,
+    };
+    const f_ou = hs.encode_subscribe_frame(&r.wire_a, &over_unacked, hb) catch return false;
+    if (r.pub_hdr.on_frame(f_ou, peer_src, hs.frame_cap)) |_| return false else |_| {}
+    const cl57 = hs.SubscribeHeaders{
+        .operation = .close,
+        .subscription_id = 57,
+        .update_sequence = 1,
+        .initial_target_tip_hash = full.initial_target_tip_hash,
+        .acknowledged = full.acknowledged,
+        .locator_hashes = &.{},
+        .added_credit_headers = 0,
+        .added_credit_bytes = 0,
+        .tree_aux_schema = .none,
+    };
+    const f_cl57 = hs.encode_subscribe_frame(&r.wire_a, &cl57, hb) catch return false;
+    _ = r.pub_hdr.on_frame(f_cl57, peer_src, hs.frame_cap) catch return false;
+    _ = (r.pub_hdr.poll_outbound(peer_src, &r.wire_a) catch return false) orelse return false;
+    assert(r.pub_hdr.pub_sub == null);
+    assert(r.pub_hdr.pending_outcome_tx == null);
+    return true;
 }
 
 fn check_hdr_sub_overcredit_and_outcome(r: *Runner, peer_src: src_mod.ChainSource) bool {
@@ -1286,6 +1579,49 @@ fn check_hdr_sub_overcredit_and_outcome(r: *Runner, peer_src: src_mod.ChainSourc
     };
     const f_ok = hs.encode_outcome_frame(&r.wire_a, &ok_out) catch return false;
     _ = r.sub_hdr.on_frame(f_ok, null, hs.frame_cap) catch return false;
+    assert(r.sub_hdr.sub == null);
+    assert(r.sub_hdr.pending_sub_tx == null);
+    return check_hdr_sub_target_locator_s3(r, peer_src);
+}
+
+fn check_hdr_sub_target_locator_s3(r: *Runner, peer_src: src_mod.ChainSource) bool {
+    const hs = v2.header_sync;
+    const hb = hs.regtest_header_bytes;
+    const tip = peer_src.tip();
+    const locs_eq = [_][32]u8{ tip.tip_hash, tip.anchor_hash };
+    const lh_eq = [_]u32{ tip.high_height, tip.low_height };
+    r.sub_hdr.open_custom_subscription(
+        901,
+        tip.tip_hash,
+        tip.high_height,
+        .{ .height = tip.high_height, .hash = tip.tip_hash, .headers = 0, .bytes = 0 },
+        &locs_eq,
+        &lh_eq,
+        2,
+        2 * hs.smallest_page(hb, .none),
+    ) catch return false;
+    _ = r.sub_hdr.poll_outbound(null, &r.wire_a) catch return false;
+    const sizes = [_]u32{200};
+    const bad_anc_pg = hs.HeadersInput{
+        .subscription_id = 901,
+        .initial_target_tip_hash = tip.tip_hash,
+        .common_ancestor_height = tip.low_height,
+        .common_ancestor_hash = tip.anchor_hash,
+        .reaches_initial_target = false,
+        .tree_aux_schema = .none,
+        .headers_bytes = r.hdr_scratch[0..hb],
+        .body_sizes = &sizes,
+        .tree_aux_records = &.{},
+    };
+    const f_ba_pg = hs.encode_headers_frame(&r.wire_a, &bad_anc_pg, hb) catch return false;
+    if (r.sub_hdr.on_frame(f_ba_pg, null, hs.frame_cap)) |_| return false else |_| {}
+    const end_901 = hs.HeadersOutcome{
+        .subscription_id = 901,
+        .initial_target_tip_hash = tip.tip_hash,
+        .outcome = .subscription_superseded,
+    };
+    const f_e901 = hs.encode_outcome_frame(&r.wire_a, &end_901) catch return false;
+    _ = r.sub_hdr.on_frame(f_e901, null, hs.frame_cap) catch return false;
     assert(r.sub_hdr.sub == null);
     assert(r.sub_hdr.pending_sub_tx == null);
     return true;
@@ -1619,7 +1955,149 @@ fn check_blk_resv_adversarial(
     if (dec_u.message != .range_unavailable) return false;
     assert(r.req_blk.req_len == 0);
     assert(r.srv_blk.serve_len == 0);
+    if (!check_blk_s4_s5(r, peer_src)) return false;
+    return check_blk_s6_s7(r, peer_src, chain_len);
+}
+
+fn check_blk_s4_s5(r: *Runner, peer_src: src_mod.ChainSource) bool {
+    const cap: u32 = 65_536;
+    const bs = v2.block_sync;
+    const b1 = peer_src.block_at(1).?;
+    const b2 = peer_src.block_at(2).?;
+    const saved_st = r.req_blk.peer_status.?;
+
+    // S4: partial RangeUnavailable (1 <= count < requested_count) accepted; > requested fails.
+    r.req_blk.peer_status.?.max_blocks_per_response = 4;
+    r.req_blk.request_range(1, 3) catch return false;
+    _ = r.req_blk.poll_outbound(null, &r.wire_a) catch return false;
+    const f_bad_u = bs.encode_frame(
+        &r.wire_a,
+        &.{ .range_unavailable = .{ .start_height = 1, .count = 4 } },
+        cap,
+    ) catch return false;
+    if (r.req_blk.on_frame(f_bad_u, null, cap)) |_| return false else |_| {}
+    const f_part_u = bs.encode_frame(
+        &r.wire_a,
+        &.{ .range_unavailable = .{ .start_height = 1, .count = 1 } },
+        cap,
+    ) catch return false;
+    _ = r.req_blk.on_frame(f_part_u, null, cap) catch return false;
+
+    // S5: per-range max_response_bytes budget overflow fails closed (BSYNC_CLOSE_14).
+    r.req_blk.peer_status.?.max_response_bytes = @intCast(b1.len);
+    r.req_blk.request_range(1, 2) catch return false;
+    _ = r.req_blk.poll_outbound(null, &r.wire_a) catch return false;
+    const f_b1 = bs.encode_frame(&r.wire_a, &.{ .block = b1 }, cap) catch return false;
+    _ = r.req_blk.on_frame(f_b1, null, cap) catch return false;
+    const f_b2 = bs.encode_frame(&r.wire_a, &.{ .block = b2 }, cap) catch return false;
+    if (r.req_blk.on_frame(f_b2, null, cap)) |_| return false else |_| {}
+    const f_d1 = bs.encode_frame(
+        &r.wire_a,
+        &.{ .blocks_done = .{ .start_height = 1, .count = 1 } },
+        cap,
+    ) catch return false;
+    _ = r.req_blk.on_frame(f_d1, null, cap) catch return false;
+    r.req_blk.peer_status = saved_st;
+    assert(r.req_blk.req_len == 0);
+    assert(r.srv_blk.serve_len == 0);
     return true;
+}
+
+fn check_blk_s6_s7(r: *Runner, peer_src: src_mod.ChainSource, chain_len: u32) bool {
+    const cap: u32 = 65_536;
+    const bs = v2.block_sync;
+    const b1 = peer_src.block_at(1).?;
+    const b2 = peer_src.block_at(2).?;
+
+    // S6: expected hash snapshot survives later mutation of expected_hashes ring.
+    r.req_blk.request_range(1, 1) catch return false;
+    _ = r.req_blk.poll_outbound(null, &r.wire_a) catch return false;
+    const orig_h1 = r.expected_ring[1];
+    r.expected_ring[1] = @splat(0xdd);
+    const f_b2 = bs.encode_frame(&r.wire_a, &.{ .block = b2 }, cap) catch return false;
+    if (r.req_blk.on_frame(f_b2, null, cap)) |_| return false else |_| {}
+    const f_b1 = bs.encode_frame(&r.wire_a, &.{ .block = b1 }, cap) catch return false;
+    _ = r.req_blk.on_frame(f_b1, null, cap) catch return false;
+    const f_d1 = bs.encode_frame(
+        &r.wire_a,
+        &.{ .blocks_done = .{ .start_height = 1, .count = 1 } },
+        cap,
+    ) catch return false;
+    _ = r.req_blk.on_frame(f_d1, null, cap) catch return false;
+    r.expected_ring[1] = orig_h1;
+
+    // S7: responder serves up to 2x max_serve_ranges (16) and rejects 17th (REG_CLOSE_5).
+    for (0..blk_sync.max_serve_commitments) |i| {
+        const h: u32 = chain_len + 100 + @as(u32, @intCast(i * 2));
+        const g = bs.encode_frame(
+            &r.wire_a,
+            &.{ .get_blocks = .{ .start_height = h, .count = 1 } },
+            cap,
+        ) catch return false;
+        _ = r.srv_blk.on_frame(g, null, cap) catch return false;
+    }
+    const g17 = bs.encode_frame(
+        &r.wire_a,
+        &.{ .get_blocks = .{ .start_height = chain_len + 500, .count = 1 } },
+        cap,
+    ) catch return false;
+    if (r.srv_blk.on_frame(g17, null, cap)) |_| return false else |_| {}
+    for (0..blk_sync.max_serve_commitments) |_| {
+        _ = (r.srv_blk.poll_outbound(peer_src, &r.wire_a) catch return false) orelse return false;
+    }
+    assert(r.req_blk.req_len == 0);
+    assert(r.srv_blk.serve_len == 0);
+    return true;
+}
+
+fn init_one_exchange(
+    dst: *v2_exchange.Exchange,
+    role: v2_exchange.Role,
+    local_id: [32]u8,
+    peer_id: [32]u8,
+    ctrl_rx: []u8,
+    hdr_rx: []u8,
+    blk_rx: []u8,
+    nonce: [32]u8,
+) !void {
+    dst.* = try v2_exchange.Exchange.init(
+        v2_exchange.Config.for_network(role, .regtest, local_id, peer_id),
+        .{ .control_rx = ctrl_rx, .header_rx = hdr_rx, .block_rx = blk_rx },
+    );
+    try dst.start(100, nonce);
+    assert(!dst.is_closed());
+    assert(dst.ctrl.phase != .idle);
+}
+
+fn init_bidir_exchanges(r: *Runner, rng: *Random) !void {
+    const id_a = [_]u8{0x11} ** 32;
+    const id_b = [_]u8{0x22} ** 32;
+    var na: [32]u8 = undefined;
+    var nb: [32]u8 = undefined;
+    rng.fill(&na);
+    rng.fill(&nb);
+    try init_one_exchange(
+        &r.ex_a,
+        .initiator,
+        id_a,
+        id_b,
+        &r.ctrl_rx_a,
+        &r.hdr_rx_a,
+        &r.blk_rx_a,
+        na,
+    );
+    try init_one_exchange(
+        &r.ex_b,
+        .responder,
+        id_b,
+        id_a,
+        &r.ctrl_rx_b,
+        &r.hdr_rx_b,
+        &r.blk_rx_b,
+        nb,
+    );
+    assert(!r.ex_a.is_closed());
+    assert(!r.ex_b.is_closed());
 }
 
 fn run_bidirectional_exchange_dst(
@@ -1633,22 +2111,9 @@ fn run_bidirectional_exchange_dst(
     init_forked_catalogs(r, 2, 3, 4, seed ^ 0xBEEF) catch {
         return ctx.fail(.block_resv_accounting, start_steps, "bidir cat init");
     };
-    const id_a = [_]u8{0x11} ** 32;
-    const id_b = [_]u8{0x22} ** 32;
-    r.ex_a = v2_exchange.Exchange.init(
-        v2_exchange.Config.for_network(.initiator, .regtest, id_a, id_b),
-        .{ .control_rx = &r.ctrl_rx_a, .header_rx = &r.hdr_rx_a, .block_rx = &r.blk_rx_a },
-    ) catch return ctx.fail(.block_resv_accounting, start_steps, "ex_a init");
-    r.ex_b = v2_exchange.Exchange.init(
-        v2_exchange.Config.for_network(.responder, .regtest, id_b, id_a),
-        .{ .control_rx = &r.ctrl_rx_b, .header_rx = &r.hdr_rx_b, .block_rx = &r.blk_rx_b },
-    ) catch return ctx.fail(.block_resv_accounting, start_steps, "ex_b init");
-    var na: [32]u8 = undefined;
-    var nb: [32]u8 = undefined;
-    rng.fill(&na);
-    rng.fill(&nb);
-    r.ex_a.start(100, na) catch return ctx.fail(.block_resv_accounting, start_steps, "ex_a start");
-    r.ex_b.start(100, nb) catch return ctx.fail(.block_resv_accounting, start_steps, "ex_b start");
+    init_bidir_exchanges(r, rng) catch {
+        return ctx.fail(.block_resv_accounting, start_steps, "bidir ex init");
+    };
 
     const src_a = src_mod.CatalogSource.init(&r.local_cat, r.local_cat.height + 1).as_source();
     const src_b = src_mod.CatalogSource.init(&r.peer_cat, r.peer_cat.height + 1).as_source();
@@ -2034,10 +2499,8 @@ fn step_ibd_blocks(
                 .{ .start_height = ar.start_height, .count = ar.count },
                 now_ms + 5,
             );
-            if (!keep) {
-                eng.on_disconnect(s, now_ms + 6);
-                activate_ibd_peer(eng, s, total, r.ibd_hashes[total], 16, 4, now_ms + 10);
-            }
+            // S8: RangeUnavailable is non-fault — must keep peer connected with 0 strikes.
+            if (!keep or p.strikes != 0) return false;
             continue;
         }
         const deliver_n: u32 = if (roll == 1 and ar.count > 1) ar.count - 1 else ar.count;
@@ -2093,6 +2556,8 @@ fn verify_ibd_invariants(eng: *const v2_sched.V2Engine, total: u32, fault: Fault
     while (h <= eng.window_filled_height) : (h += 1) {
         const ws = &eng.window[h & ibd_types.window_mask];
         if (ws.height != h) return false;
+        // S8: floor-watchdog revocation preserves single-owner invariant (no dual hedge).
+        if (ws.hedge_peer != ibd_types.no_peer) return false;
         if (ws.state == .ready) sum_buf += ws.body_len;
     }
     if (sum_buf != eng.buffered_bytes) return false;

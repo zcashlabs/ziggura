@@ -5,6 +5,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const c = @import("../../common/root.zig").codec;
 const bp = @import("block.zig");
+const profile = @import("../../wire/root.zig").propagation.profile;
 const wire = @import("../../wire/root.zig").propagation.wire;
 const seeds = @import("seeds.zig");
 const ledger = @import("../../state/root.zig").ledger;
@@ -69,6 +70,8 @@ pub const Mesh = struct {
     planned: ?c.Hash,
     plan: seeds.Plan,
     retired: ?c.Hash,
+    retired_height: u32 = 0,
+    retired_parts: u32 = 0,
 
     pub fn init(self: *Mesh, node: c.Hash) void {
         self.publisher.init(node);
@@ -80,6 +83,8 @@ pub const Mesh = struct {
         self.held_relay = 0;
         self.planned = null;
         self.retired = null;
+        self.retired_height = 0;
+        self.retired_parts = 0;
         const first = &blocks[0];
         const second = &blocks[1];
         assert(first.phase == .idle);
@@ -199,8 +204,11 @@ pub const Mesh = struct {
 
     fn fallback(self: *Mesh, stats: *Stats) void {
         const b = self.pending().?;
+        const parts = &b.parts;
         assert(self.claim != null);
         self.retired = b.id;
+        self.retired_height = b.height;
+        self.retired_parts = parts.coding.n;
         b.clear();
         self.claim = null;
         stats.fallbacks +|= 1;
@@ -231,6 +239,11 @@ pub const Mesh = struct {
         if (!state.modern or state.chain.network != .regtest) return error.WrongNetwork;
         self.expire(state, now_ms, stats);
         if (meta.header.len != 177) return error.WrongSolution;
+        try profile.Profile.w2.validate_coding(
+            meta.coding,
+            meta.header.len,
+            meta.binding.coinbase.len,
+        );
         const id = c.sha256d(meta.header);
         stats.headers_received +|= 1;
         if (self.find(state, id) != null) return .known;

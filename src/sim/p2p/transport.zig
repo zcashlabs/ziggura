@@ -744,9 +744,55 @@ fn check_credential_spki_and_prefixes(
         error.InvalidFingerprintEntry,
     )) return false;
 
+    if (!check_max_earlier_node_ids(runner, rng, hasher)) return false;
+
     assert(earlier_n <= qauth.max_earlier_node_ids);
     assert(cred3.key_list.count == 3);
     hasher.update(&cred3.key_list.id);
+    return true;
+}
+
+fn check_max_earlier_node_ids(
+    runner: *Runner,
+    rng: *seed_mod.Random,
+    hasher: *std.crypto.hash.blake2.Blake2b256,
+) bool {
+    // Spec 01 §4.7, §9.1 (T1): MAX_EARLIER_NODE_IDS == 30 (32 keys with s >= 2 signing tags).
+    if (qauth.max_earlier_node_ids != 30) return false;
+    var entries33: [qauth.max_node_keys + 1]qauth.KeyListEntry = undefined;
+    entries33[0] = .{ .tag = qauth.ed25519_key_tag, .value = runner.id_a.ed25519_public_key };
+    entries33[1] = .{
+        .tag = qauth.ml_dsa_65_key_tag,
+        .value = qauth.key_fingerprint(
+            qauth.ml_dsa_65_key_tag,
+            &runner.id_a.mldsa_keypair.public_key,
+        ),
+    };
+    for (2..entries33.len) |i| {
+        entries33[i].tag = @intCast(qauth.ml_dsa_65_key_tag + i - 1);
+        rng.fill(&entries33[i].value);
+    }
+    const list32 = qauth.NodeKeyList.from_entries(
+        entries33[0..qauth.max_node_keys],
+    ) catch return false;
+    const tags = &qauth.composite_key_tags;
+    const n30 = list32.earlier_ids(tags, &runner.earlier_ids);
+    if (n30 != 30) return false;
+    if (!std.mem.eql(u8, &runner.earlier_ids[0], &runner.id_a.node_id)) return false;
+    const exp_last = qauth.compute_node_id(list32.entries[0..31]);
+    if (!std.mem.eql(u8, &runner.earlier_ids[29], &exp_last)) return false;
+    if (!list32.proves_dialed_id(list32.id, tags)) return false;
+    if (!list32.proves_dialed_id(runner.earlier_ids[29], tags)) return false;
+    // 33-entry list (31 earlier IDs) and s < 2 queries MUST fail closed.
+    if (!expect_err(
+        qauth.NodeKeyList,
+        qauth.NodeKeyList.from_entries(&entries33),
+        error.InvalidEntryCount,
+    )) return false;
+    if (list32.earlier_ids(&.{qauth.ed25519_key_tag}, &runner.earlier_ids) != 0) return false;
+    assert(n30 == qauth.max_earlier_node_ids);
+    assert(list32.count == qauth.max_node_keys);
+    hasher.update(&runner.earlier_ids[29]);
     return true;
 }
 
@@ -1302,7 +1348,7 @@ fn check_control_negatives(
         error.ControlTimeout,
     )) return false;
 
-    // Zero-length & >16384 control frame prefixes fail closed.
+    // Zero-length & >16384 control frame prefixes fail closed with close_neutral (0) (T4).
     var len_hdr: [4]u8 = undefined;
     std.mem.writeInt(u32, &len_hdr, 0, .little);
     if (!expect_err(u32, ctrl_mod.read_control_length(&len_hdr, 16_384), error.OversizedPayload)) {
@@ -1312,6 +1358,7 @@ fn check_control_negatives(
     if (!expect_err(u32, ctrl_mod.read_control_length(&len_hdr, 16_384), error.OversizedPayload)) {
         return false;
     }
+    if (!check_control_len_neutral_close(runner, cfg_r, id_b)) return false;
 
     // Truncated control stream with FIN -> UnexpectedFin.
     runner.ctrl_b = ctrl_mod.ControlState.init(cfg_r, &runner.ctrl_rx_b) catch return false;
@@ -1327,6 +1374,33 @@ fn check_control_negatives(
     assert(runner.ctrl_b.phase == .closed);
     assert(ctrl_mod.may_open_ordered_stream(.initiator_only, true));
     mix_u64(hasher, 0xc7a1);
+    return true;
+}
+
+fn check_control_len_neutral_close(
+    runner: *Runner,
+    cfg_r: ctrl_mod.Config,
+    nonce: [32]u8,
+) bool {
+    // Spec 02 §4.1 rule 1 (T4): len == 0 or len > 16384 closes with close_neutral (0).
+    var len_hdr: [4]u8 = undefined;
+    for ([_]u32{ 0, v2.handshake.max_control_payload_bytes + 1 }) |bad_len| {
+        runner.ctrl_b = ctrl_mod.ControlState.init(cfg_r, &runner.ctrl_rx_b) catch return false;
+        runner.ctrl_b.start(5_000, nonce) catch return false;
+        runner.ctrl_b.accept_control_stream(0, 5_001) catch return false;
+        std.mem.writeInt(u32, &len_hdr, bad_len, .little);
+        if (runner.ctrl_b.feed(0, &len_hdr, false, 5_002)) |_| {
+            return false;
+        } else |err| {
+            if (err != error.OversizedPayload) return false;
+        }
+        const ca = runner.ctrl_b.close_action orelse return false;
+        if (runner.ctrl_b.phase != .closed or ca.error_code != ctrl_mod.close_neutral) {
+            return false;
+        }
+    }
+    assert(runner.ctrl_b.phase == .closed);
+    assert(runner.ctrl_b.close_action.?.error_code == ctrl_mod.close_neutral);
     return true;
 }
 
@@ -1433,8 +1507,30 @@ fn eval_prelude_framing_dst(runner: *Runner, ctx: CaseCtx) CaseResult {
     if (!check_fragmented_frames_and_idle(runner, &rng, &hasher)) {
         return ctx.fail(.prelude_framing_mismatch, 3, "frames-idle");
     }
+    if (!check_frame_header_order(runner, &rng, &hasher)) {
+        return ctx.fail(.prelude_framing_mismatch, 4, "frame-header-order");
+    }
     assert(runner.fault != .corrupt_prelude_policy);
-    return finish_case(&hasher, 3);
+    return finish_case(&hasher, 4);
+}
+
+fn expect_reset_then_neutral_close(
+    ex: *ex_mod.Exchange,
+    out_buf: []u8,
+    sid: u64,
+    reset_code: u32,
+) bool {
+    assert(out_buf.len >= 64);
+    assert(reset_code <= ctrl_mod.close_unknown_stream);
+    if (!ex.is_closed()) return false;
+    const a1 = (ex.poll_action(null, out_buf) catch return false) orelse return false;
+    if (a1 != .reset_stream) return false;
+    if (a1.reset_stream.stream_id != sid or a1.reset_stream.error_code != reset_code) return false;
+    const a2 = (ex.poll_action(null, out_buf) catch return false) orelse return false;
+    if (a2 != .close_connection) return false;
+    if (a2.close_connection.error_code != ctrl_mod.close_neutral) return false;
+    if ((ex.poll_action(null, out_buf) catch return false) != null) return false;
+    return true;
 }
 
 fn check_prelude_admission_and_nonfatal(
@@ -1519,7 +1615,7 @@ fn check_prelude_timeout_and_opener(
     if (rst != .reset_stream or rst.reset_stream.stream_id != slow_sid) return false;
     if (!runner.ex_b.is_established()) return false;
 
-    // Responder opening initiator_only Stream 5 fails closed (IneligibleOpener).
+    // Responder opening initiator_only Stream 5 resets stream (2) and closes neutral (0) (T5).
     runner.ex_a.on_stream_opened(101, 2_020) catch return false;
     const bad_s5 = v2.StreamPrelude{
         .stream_kind = v2.header_sync.stream_kind,
@@ -1532,6 +1628,12 @@ fn check_prelude_timeout_and_opener(
         ex_mod.FeedResult,
         runner.ex_a.feed_stream_data(101, b_s5, false, 2_021, null),
         error.IneligibleOpener,
+    )) return false;
+    if (!expect_reset_then_neutral_close(
+        &runner.ex_a,
+        &runner.out_a,
+        101,
+        ctrl_mod.close_bad_prelude,
     )) return false;
     assert(runner.ex_a.is_closed());
     assert(runner.ex_b.is_established());
@@ -1559,6 +1661,12 @@ fn check_prelude_bad_fields(
         runner.ex_b.feed_stream_data(204, b_req, false, 3_011, null),
         error.UnexpectedRequestId,
     )) return false;
+    if (!expect_reset_then_neutral_close(
+        &runner.ex_b,
+        &runner.out_b,
+        204,
+        ctrl_mod.close_bad_prelude,
+    )) return false;
 
     if (!init_exchange_pair(runner, rng, caps, caps, 4_000)) return false;
     runner.ex_b.on_stream_opened(208, 4_010) catch return false;
@@ -1573,6 +1681,12 @@ fn check_prelude_bad_fields(
         ex_mod.FeedResult,
         runner.ex_b.feed_stream_data(208, b_tiny, false, 4_011, null),
         error.UndersizedFrameCap,
+    )) return false;
+    if (!expect_reset_then_neutral_close(
+        &runner.ex_b,
+        &runner.out_b,
+        208,
+        ctrl_mod.close_bad_prelude,
     )) return false;
 
     assert(runner.ex_b.is_closed());
@@ -1616,13 +1730,18 @@ fn check_fragmented_frames_and_idle(
         return false;
     }
 
-    // Mid-frame FIN MUST fail closed with UnexpectedFin.
+    // Mid-frame FIN MUST reset stream (2) and close neutral (0) with UnexpectedFin.
     if (!expect_err(
         ex_mod.FeedResult,
         runner.ex_b.feed_stream_data(4, st_f[0..10], true, 5_025, null),
         error.UnexpectedFin,
     )) return false;
-    if (!runner.ex_b.is_closed()) return false;
+    if (!expect_reset_then_neutral_close(
+        &runner.ex_b,
+        &runner.out_b,
+        4,
+        ctrl_mod.close_bad_prelude,
+    )) return false;
 
     // Idle timeout on ex_a at last_activity + idle_timeout_millis.
     const idle_ms = runner.ex_a.negotiated().?.limits.idle_timeout_millis;
@@ -1635,6 +1754,63 @@ fn check_fragmented_frames_and_idle(
     assert(runner.ex_a.is_closed());
     assert(runner.ex_b.is_closed());
     mix_u64(hasher, st.servable_high ^ idle_ms);
+    return true;
+}
+
+fn check_frame_header_order(
+    runner: *Runner,
+    rng: *seed_mod.Random,
+    hasher: *std.crypto.hash.blake2.Blake2b256,
+) bool {
+    // Spec 02 §8.3 & §10.1 (T6): message_type -> flags -> min_len -> reservation -> cap,
+    // each resetting offending stream with code 2 and closing connection with code 0.
+    const Case = struct { msg_type: u16, flags: u16, plen: u32, err: ex_mod.Error };
+    const cases = [_]Case{
+        .{ .msg_type = 99, .flags = 1, .plen = 1_000_000, .err = error.UnknownMessageType },
+        .{ .msg_type = 1, .flags = 1, .plen = 1_000_000, .err = error.ReservedFlags },
+        .{ .msg_type = 1, .flags = 0, .plen = 4, .err = error.PayloadLength },
+        .{ .msg_type = 3, .flags = 0, .plen = 1_000_000, .err = error.UnsolicitedBlock },
+        .{ .msg_type = 1, .flags = 0, .plen = 1_000_000, .err = error.OversizedPayload },
+    };
+    const caps = ctrl_mod.default_capabilities;
+    const pre6 = v2.StreamPrelude{
+        .stream_kind = v2.block_sync.stream_kind,
+        .stream_version = v2.block_sync.stream_version,
+        .request_id = null,
+        .max_frame_bytes = 2048,
+    };
+    for (cases, 0..) |tc, idx| {
+        if (!init_exchange_pair(runner, rng, caps, caps, 6_000 + idx * 100)) return false;
+        runner.ex_b.on_stream_opened(4, 6_010 + idx * 100) catch return false;
+        const pre6_b = v2.encode_stream_prelude(&runner.wire_buf, &pre6) catch return false;
+        const ev = runner.ex_b.feed_stream_data(
+            4,
+            pre6_b,
+            false,
+            6_015 + idx * 100,
+            null,
+        ) catch return false;
+        if (ev.event != .stream_opened) return false;
+
+        var hdr: [v2.frame_header_bytes]u8 = undefined;
+        std.mem.writeInt(u16, hdr[0..2], tc.msg_type, .little);
+        std.mem.writeInt(u16, hdr[2..4], tc.flags, .little);
+        std.mem.writeInt(u32, hdr[4..8], tc.plen, .little);
+        if (!expect_err(
+            ex_mod.FeedResult,
+            runner.ex_b.feed_stream_data(4, &hdr, false, 6_020 + idx * 100, null),
+            tc.err,
+        )) return false;
+        if (!expect_reset_then_neutral_close(
+            &runner.ex_b,
+            &runner.out_b,
+            4,
+            ctrl_mod.close_bad_prelude,
+        )) return false;
+        mix_u64(hasher, tc.msg_type ^ tc.plen ^ idx);
+    }
+    assert(cases.len == 5);
+    assert(runner.ex_b.is_closed());
     return true;
 }
 
@@ -1656,8 +1832,11 @@ fn eval_mux_session_hygiene(runner: *Runner, ctx: CaseCtx) CaseResult {
     if (!check_byte_bucket_regulation(&rng, &hasher)) {
         return ctx.fail(.mux_session_mismatch, 3, "byte-bucket");
     }
+    if (!check_s6_neutral_hash_mismatch(runner, &rng, &hasher)) {
+        return ctx.fail(.mux_session_mismatch, 4, "s6-neutral-hash-mismatch");
+    }
     assert(runner.fault != .corrupt_mux_hygiene);
-    return finish_case(&hasher, 3);
+    return finish_case(&hasher, 4);
 }
 
 fn check_stream6_collision_and_reset(
@@ -1685,7 +1864,7 @@ fn check_stream6_collision_and_reset(
     }
     const win_sid = w_blk_sid orelse return false;
 
-    // Peer (loser) simultaneously sends Stream 6 prelude to winner -> winner rejects it!
+    // Peer (loser) simultaneously sends Stream 6 prelude to winner -> reset code 1 (T7).
     const peer_sid: u64 = if (init_wins) 1 else 4;
     winner.on_stream_opened(peer_sid, 1_020) catch return false;
     const pre6 = v2.StreamPrelude{
@@ -1697,21 +1876,30 @@ fn check_stream6_collision_and_reset(
     const pre6_b = v2.encode_stream_prelude(&runner.wire_buf, &pre6) catch return false;
     const ev = winner.feed_stream_data(peer_sid, pre6_b, false, 1_025, null) catch return false;
     if (ev.event != .stream_rejected) return false;
+    if (ev.event.stream_rejected.error_code != ctrl_mod.close_resource) return false;
     const rst = (winner.poll_action(null, w_out) catch return false) orelse return false;
     if (rst != .reset_stream or rst.reset_stream.stream_id != peer_sid) return false;
+    if (rst.reset_stream.error_code != ctrl_mod.close_resource) return false;
     if (winner.block_stream.?.stream_id != win_sid) return false;
 
-    // Loser accepts winner's Stream 6 cleanly.
+    // Loser accepts winner's Stream 6, then rejects duplicate inbound Stream 6 with code 1 (T7).
     loser.on_stream_opened(win_sid, 1_030) catch return false;
     const ev_l = loser.feed_stream_data(win_sid, pre6_b, false, 1_035, null) catch return false;
     if (ev_l.event != .stream_opened or loser.block_stream.?.stream_id != win_sid) return false;
+    const dup_sid = win_sid + 4;
+    loser.on_stream_opened(dup_sid, 1_036) catch return false;
+    const ev_dup = loser.feed_stream_data(dup_sid, pre6_b, false, 1_037, null) catch return false;
+    if (ev_dup.event != .stream_rejected) return false;
+    if (ev_dup.event.stream_rejected.error_code != ctrl_mod.close_resource) return false;
+    const dup_rst = (loser.poll_action(null, l_out) catch return false) orelse return false;
+    if (dup_rst != .reset_stream or dup_rst.reset_stream.stream_id != dup_sid) return false;
+    if (dup_rst.reset_stream.error_code != ctrl_mod.close_resource) return false;
 
     // Resetting Stream 6 on loser clears block_stream without closing connection.
     loser.on_stream_reset(win_sid, 0, 1_040) catch return false;
     var still_live = loser.is_established() and loser.block_stream == null;
     if (runner.fault == .corrupt_mux_hygiene) still_live = false;
     if (!still_live) return false;
-    _ = l_out;
 
     assert(winner.is_established());
     assert(loser.is_established());
@@ -1877,6 +2065,72 @@ fn check_byte_bucket_regulation(
     assert(sender.tokens <= sender.depth);
     assert(receiver.tokens <= receiver.depth);
     mix_u64(hasher, sender.tokens ^ receiver.tokens ^ now_ms);
+    return true;
+}
+
+fn check_s6_neutral_hash_mismatch(
+    runner: *Runner,
+    rng: *seed_mod.Random,
+    hasher: *std.crypto.hash.blake2.Blake2b256,
+) bool {
+    // Spec 05 §4.3 rule 3 & §9 inv. 3 (S6): UnexpectedBlockHash retires Stream 6 neutrally
+    // (reset 0) without fault-closing the connection.
+    const caps = ctrl_mod.default_capabilities;
+    if (!init_exchange_pair(runner, rng, caps, caps, 7_000)) return false;
+    const init_wins = runner.ex_a.negotiated().?.collision_winner;
+    const ex = if (init_wins) &runner.ex_a else &runner.ex_b;
+    const out = if (init_wins) &runner.out_a else &runner.out_b;
+
+    var s6_opt: ?u64 = null;
+    for (0..4) |_| {
+        const act = (ex.poll_action(null, out) catch return false) orelse break;
+        if (act == .open_stream and act.open_stream.role == .block_sync) {
+            s6_opt = act.open_stream.stream_id;
+        }
+    }
+    const s6_sid = s6_opt orelse return false;
+
+    // Synthesize a valid 177-byte regtest block header and attach a mismatched expected hash.
+    rng.fill(runner.scratch[0..177]);
+    std.mem.writeInt(i32, runner.scratch[0..4], 4, .little);
+    runner.scratch[140] = 36;
+    var wrong_hash = c.sha256d(runner.scratch[0..177]);
+    wrong_hash[0] ^= 0xff;
+    const ring = [_][32]u8{ wrong_hash, wrong_hash };
+    ex.set_expected_hashes(.{ .hashes = &ring, .mask = 1, .min_height = 1, .max_height = 1 });
+
+    const st_msg = v2.block_sync.Message{ .status = .{
+        .servable_low = 0,
+        .servable_high = 2,
+        .tip_hash = @splat(0x55),
+        .max_blocks_per_response = 4,
+        .max_inflight_requests = 4,
+        .max_response_bytes = 65_536,
+    } };
+    const st_f = v2.block_sync.encode_frame(&runner.wire_buf, &st_msg, 2048) catch return false;
+    _ = ex.feed_stream_data(s6_sid, st_f, false, 7_010, null) catch return false;
+    ex.request_blocks(1, 1) catch return false;
+    _ = (ex.poll_action(null, out) catch return false) orelse return false;
+
+    const blk_f = v2.block_sync.encode_frame(
+        &runner.wire_buf,
+        &.{ .block = runner.scratch[0..177] },
+        2048,
+    ) catch return false;
+    if (!expect_err(
+        ex_mod.FeedResult,
+        ex.feed_stream_data(s6_sid, blk_f, false, 7_020, null),
+        error.UnexpectedBlockHash,
+    )) return false;
+    if (!ex.is_established() or ex.is_closed() or ex.close_action != null) return false;
+    if (ex.block_stream != null or ex.blocks != null) return false;
+    const rst = (ex.poll_action(null, out) catch return false) orelse return false;
+    if (rst != .reset_stream or rst.reset_stream.stream_id != s6_sid) return false;
+    if (rst.reset_stream.error_code != ctrl_mod.close_neutral) return false;
+    if ((ex.poll_action(null, out) catch return false) != null) return false;
+    assert(ex.is_established());
+    assert(ex.block_stream == null);
+    hasher.update(&wrong_hash);
     return true;
 }
 
