@@ -7,7 +7,7 @@
 //!   2. `v7_sighash`: clean-room independent BLAKE2b-256 ZIP 248 Variant 0 + ZIP 273 S.4b +
 //!      NU9 Variant 2 `ironwood_delivery_digest` SigHash oracle cross-checked against `v7_digest`
 //!      and `v7_bridge.PreparedV7Sighash`, plus spent-coin and delivery single-bit checks.
-//!   3. `v7_fee_accounting`: independent ZIP 317 Rev 3 & Rev 4 (`ceil(deliveryLen / 272)` per
+//!   3. `v7_fee_accounting`: independent ZIP 317 Rev 3 & Rev 4 (`ceil(deliveryLen / 500)` per
 //!      Ironwood action) fee/action/relay/unpaid oracle vs ZIP 218 raw action count,
 //!      transparent delta conservation, overflow checks, and ZIP 235 NSM fee contribution.
 //!   4. `v7_truncation`: deterministic wire-level chunk truncations, trailing bytes, header,
@@ -56,7 +56,7 @@ const fix = @import("../fixtures/v7.zig");
 pub const max_cases: u32 = 65_536;
 pub const default_shrink_budget: u32 = 128;
 pub const max_ops: u32 = 20;
-pub const boundary_delivery_lens = [_]u32{ 1, 271, 272, 273, 1120, 1188, 2048 };
+pub const boundary_delivery_lens = [_]u32{ 1, 499, 500, 501, 1088, 1120, 1188, 2048 };
 
 const max_model_coins: u32 = 96;
 const max_model_txs: u32 = 48;
@@ -633,7 +633,7 @@ pub fn independent_policy(
     return out;
 }
 
-/// Independent ZIP 317 Revision 4 (NU9 Ironwood delivery `ceil(deliveryLen / 272)` per action)
+/// Independent ZIP 317 Revision 4 (NU9 Ironwood delivery `ceil(deliveryLen / 500)` per action)
 /// + ZIP 401 + ZIP 235 fee/accounting oracle, checked in u64 to guarantee zero overflow.
 pub fn independent_policy_rev4(
     tx_size: u32,
@@ -651,7 +651,7 @@ pub fn independent_policy_rev4(
     const t_in = div_ceil(5 * @as(u64, legacy_in_bytes) + @as(u64, pq_in_bytes), 800);
     const out_bytes = @as(u64, legacy_out_bytes) + 42 * @as(u64, pq_out_count);
     const t_out = div_ceil(out_bytes, 34);
-    const del_extra: u64 = div_ceil(delivery_len, 272);
+    const del_extra: u64 = div_ceil(delivery_len, 500);
     const iw_u64: u64 = @as(u64, ironwood_actions) * (1 + del_extra);
     assert(iw_u64 <= std.math.maxInt(u32));
     const iw: u32 = @intCast(iw_u64);
@@ -1996,7 +1996,7 @@ const Workspace = struct {
         const dlen = boundary_delivery_lens[op.pick_a % boundary_delivery_lens.len];
         const del_slice = self.alt_buf[0 .. count * dlen];
         fill_delivery_pattern(del_slice, @as(u64, op.pick_b) + @as(u64, self.irw_nonce) * 17);
-        const del_actions = count * (1 + div_ceil(dlen, 272));
+        const del_actions = count * (1 + div_ceil(dlen, 500));
         const fee: u64 = 1_000 * @as(u64, @max(@as(u32, 2), del_actions)) + (op.fee_extra % 4_000);
         self.irw_nonce += 1;
         const raw = fix.build_v7_ironwood_delivery(
@@ -2366,7 +2366,7 @@ fn pick_delivery_len(rng: *seed_mod.Random) u32 {
     else
         1 + rng.below(v7.max_delivery_len);
     assert(out >= 1 and out <= v7.max_delivery_len);
-    assert(boundary_delivery_lens.len == 7);
+    assert(boundary_delivery_lens.len == 8);
     return out;
 }
 
@@ -2832,7 +2832,7 @@ fn check_rev4_overflow_bounds(rng: *seed_mod.Random) FailureClass {
     )) |_| return .fee_oracle_mismatch else |err| {
         if (err != error.InvalidTransaction) return .fee_oracle_mismatch;
     }
-    assert(got.actions.ironwood == max_iw * (1 + div_ceil(dlen, 272)));
+    assert(got.actions.ironwood == max_iw * (1 + div_ceil(dlen, 500)));
     assert(max_iw == 2439);
     return .none;
 }

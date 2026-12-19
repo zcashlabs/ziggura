@@ -579,8 +579,8 @@ fn compute_actions(counts: Counts, p: Policy) Actions {
     const sprout = 2 * counts.joinsplit_count;
     const sapling = @max(counts.sapling_spends, counts.sapling_outputs);
     const orchard = counts.orchard_actions;
-    // ZIP 317 revision 4 charges each entry separately. ZIP 218 counts real actions only.
-    const extra = div_ceil_u64(counts.delivery_len, 272);
+    // ZIP 317 rev 4 charges each entry per 500-byte unit. ZIP 218 counts real actions only.
+    const extra = div_ceil_u64(counts.delivery_len, 500);
     const ironwood = counts.ironwood_actions * (1 + extra);
     const logical = transparent + sprout + sapling + orchard + ironwood;
     const billable = @max(p.grace_actions, logical);
@@ -1228,8 +1228,8 @@ test "deterministic seeded property checks for monotonicity, caps, and invariant
 }
 
 test "ZIP 317 revision 4 charges delivery per action at chunk boundaries" {
-    const sizes = [_]u32{ 0, 1, 272, 273, 1088, 1120, 1188, 2048 };
-    const expected = [_]u32{ 2, 4, 4, 6, 10, 12, 12, 18 };
+    const sizes = [_]u32{ 0, 1, 499, 500, 501, 1088, 1120, 1188, 2048 };
+    const expected = [_]u32{ 2, 4, 4, 4, 6, 8, 8, 8, 12 };
     for (sizes, expected) |len, actions| {
         const counts = Counts{ .tx_size = 18000, .ironwood_actions = 2, .delivery_len = len };
         const report = try assess_counts(counts, 2000, false, Policy.for_revision(.rev4));

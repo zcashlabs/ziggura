@@ -520,9 +520,9 @@ test "v7_model NU9 known answers: ironwood_delivery_digest frozen vectors & ZIP 
         model.independent_delivery_digest(1088, &large),
     );
 
-    // ZIP 317 Rev 4 exact boundary checks across {0, 1, 271, 272, 273, 1120, 1188, 2048}.
-    const lens = [_]u32{ 0, 1, 271, 272, 273, 1120, 1188, 2048 };
-    const exp_actions = [_]u32{ 2, 4, 4, 4, 6, 12, 12, 18 };
+    // ZIP 317 Rev 4 exact boundary checks across {0, 1, 499, 500, 501, 1088, 1120, 1188, 2048}.
+    const lens = [_]u32{ 0, 1, 499, 500, 501, 1088, 1120, 1188, 2048 };
+    const exp_actions = [_]u32{ 2, 4, 4, 4, 6, 8, 8, 8, 12 };
     for (lens, exp_actions) |dlen, expected| {
         const o = model.independent_policy_rev4(18_000, 0, 0, 0, 0, 2, dlen, 2_000);
         const got = try policy.assess_counts(
@@ -539,17 +539,17 @@ test "v7_model NU9 known answers: ironwood_delivery_digest frozen vectors & ZIP 
         try testing.expectEqual(o.mempool_admissible, got.mempool_admissible);
     }
 
-    // ZIP 218 counts raw actions (50 <= 330), while Rev 4 charges 50 * 9 = 450 logical actions!
-    const high_o = model.independent_policy_rev4(200_000, 0, 0, 0, 0, 50, 2048, 450_000);
+    // ZIP 218 counts raw actions (50 <= 330), while Rev 4 charges 50 * 6 = 300 logical actions!
+    const high_o = model.independent_policy_rev4(200_000, 0, 0, 0, 0, 50, 2048, 300_000);
     const high_got = try policy.assess_counts(
         .{ .tx_size = 200_000, .ironwood_actions = 50, .delivery_len = 2048 },
-        450_000,
+        300_000,
         false,
         policy.Policy.for_revision(.rev4),
     );
-    try testing.expectEqual(@as(u32, 450), high_o.ironwood_actions);
-    try testing.expectEqual(@as(u32, 450), high_got.actions.ironwood);
-    try testing.expectEqual(@as(u64, 450_000), high_got.conventional_fee);
+    try testing.expectEqual(@as(u32, 300), high_o.ironwood_actions);
+    try testing.expectEqual(@as(u32, 300), high_got.actions.ironwood);
+    try testing.expectEqual(@as(u64, 300_000), high_got.conventional_fee);
 }
 
 test "v7_model NU9 Variant 2 admission at height >= 256, negative matrix, and Halo 2 proof" {
@@ -573,7 +573,7 @@ test "v7_model NU9 Variant 2 admission at height >= 256, negative matrix, and Ha
         .branch = v7.nu9_branch_id,
         .expiry = 300,
         .count = 2,
-        .balance = 12_000,
+        .balance = 8_000,
         .nf_seed = 44_000,
         .anchor = anchor,
         .delivery_len = 1120,
@@ -624,7 +624,7 @@ test "v7_model NU9 Variant 2 admission at height >= 256, negative matrix, and Ha
     try testing.expectEqual(@as(u32, 2), sh_b.ironwood);
     const rep = try adm.assess_policy(&dec, stats.fees, .nu9, null);
     try testing.expectEqual(policy.Revision.rev4, rep.revision);
-    try testing.expectEqual(@as(u32, 12), rep.actions.ironwood);
+    try testing.expectEqual(@as(u32, 8), rep.actions.ironwood);
     try testing.expect(rep.mempool_admissible);
     const ids = try env.pool.insert_v7(&dec, .{
         .added_height = 255,

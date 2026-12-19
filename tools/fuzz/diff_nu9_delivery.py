@@ -3,7 +3,7 @@
 
 Generates deterministic, seeded test cases spanning:
   - Valid v7 Variant 0 (no delivery) and Variant 2 (Ironwood delivery) bundles across
-    boundary deliveryLen values {1, 252, 253, 271, 272, 273, 1120, 1188, 2048} and varied
+    boundary deliveryLen values {1, 252, 253, 499, 500, 501, 1088, 1120, 1188, 2048} and varied
     action counts (with Ironwood-only and Transparent/PQ+Ironwood shapes), including:
       * Valid ZKR1 registration payloads (1,188 B, FIPS 203 ML-KEM-768 modulus < 3,329)
       * Prefix-free Payment Discovery payloads (1,120 B)
@@ -56,8 +56,8 @@ REGISTRATION_MAGIC = b"ZKR1"
 REGISTRATION_ACTION_BYTES = 1188
 DISCOVERY_ACTION_BYTES = 1120
 
-BOUNDARY_DELIVERY_LENS = (1, 252, 253, 271, 272, 273, 1120, 1188, 2048)
-REQUIRED_BOUNDARY_LENS = (1, 271, 272, 273, 1120, 1188, 2048)
+BOUNDARY_DELIVERY_LENS = (1, 252, 253, 499, 500, 501, 1088, 1120, 1188, 2048)
+REQUIRED_BOUNDARY_LENS = (1, 499, 500, 501, 1088, 1120, 1188, 2048)
 
 PANIC_MARKERS = (
     "panic:",
@@ -635,7 +635,7 @@ def generate_cases(seed: int, target_cases: int, tmpdir: Path) -> list[CaseSpec]
     # ------------------------------------------------------------------
     # 6. Valid Transparent (legacy + PQ) + Ironwood Variant 2 (ZIP 317 Rev 4 mix)
     # ------------------------------------------------------------------
-    for dlen in (1, 272, 273, 1120, 1188, 2048):
+    for dlen in (1, 499, 500, 501, 1088, 1120, 1188, 2048):
         entries = [make_opaque_payload(rng, dlen) for _ in range(2)]
         raw, _, _ = build_v7_tx(
             rng,
