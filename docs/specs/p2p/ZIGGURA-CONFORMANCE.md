@@ -1,7 +1,7 @@
 # Ziggura v2 P2P Specification Conformance & DST Proptest Matrix
 
 > **Spec Baseline:** [`zakura-core/zakura#3035`](https://github.com/zakura-core/zakura/pull/3035) (`3b076b28382274c4fc25a1ac7eca22b99ffc78c7`, targeting Zakura `v1.10.1` / `f4df2a7e43`).
-> **DST Suite Location:** `src/sim/p2p/{root,transport,discovery,sync,relay}.zig` (`ziggura proptest <seed> <cases> p2p`).
+> **DST Suite Location:** `src/sim/p2p/{root,transport,discovery,sync,relay}.zig` (`ziggura-lab proptest <seed> <cases> p2p`).
 
 ---
 

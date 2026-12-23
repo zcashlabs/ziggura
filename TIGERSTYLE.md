@@ -25,7 +25,7 @@ Every rule in this table is enforced automatically on every `tools/zig build che
 | External C/FFI | `@cImport`, `@cInclude`, `@extern`, `std.c`, `std.DynLib` forbidden | `tools/lint/discipline.zig` |
 | Ambient time & RNG | `std.time.*`, `Thread.sleep`, `crypto.random` restricted to `devices` files only | `tools/lint/discipline.zig` |
 | Dynamic heap | `std.heap.*` restricted to `startup` files only (all core memory is static or caller-owned) | `tools/lint/discipline.zig` |
-| Layer DAG | Strict 17-layer acyclic DAG; cross-layer imports MUST go through `<layer>/root.zig` | `tools/lint/architecture.zig` |
+| Layer DAG | Strict 18-layer acyclic DAG; cross-layer imports MUST go through `<layer>/root.zig` | `tools/lint/architecture.zig` |
 | Formatting | `zig fmt --check` clean | `build.zig` |
 | Debug stack frames | Max project function stack frame `< 192 KiB` (`196,608` B) in Debug builds | `tools/lint/stack_check.zig` |
 | Determinism | Debug and ReleaseSafe produce bit-for-bit identical simulator transcripts | `tools/check.zig` |

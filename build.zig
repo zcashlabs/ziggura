@@ -16,7 +16,16 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(node);
-    deterministic(b, node);
+    const lab = b.addExecutable(.{
+        .name = "ziggura-lab",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/lab.zig"),
+            .optimize = optimize,
+            .target = target,
+        }),
+    });
+    b.installArtifact(lab);
+    deterministic(b, lab);
     const audit = b.addRunArtifact(node);
     audit.addArg("audit");
     b.step("audit", "Run the pinned NU7 differential replay").dependOn(&audit.step);
@@ -30,7 +39,7 @@ pub fn build(b: *std.Build) void {
     verify.dependOn(style);
     verify.dependOn(tests);
     verify.dependOn(&audit.step);
-    verify.dependOn(traces(b, node));
+    verify.dependOn(traces(b, lab));
     index_load(b, target, optimize);
     zig_tools(b);
 }
@@ -177,7 +186,7 @@ fn index_load(
 
 const Suite = enum { core, headers, pool, v7, forks, bp, groups, utxos, p2p, all };
 
-fn deterministic(b: *std.Build, node: *std.Build.Step.Compile) void {
+fn deterministic(b: *std.Build, lab: *std.Build.Step.Compile) void {
     const seed = b.option(u64, "seed", "First deterministic case seed") orelse 0;
     const cases = b.option(u32, "cases", "Number of cases per model (1..65536)") orelse 33;
     const steps = b.option(u32, "steps", "Journal fault model steps (1..2048)") orelse 64;
@@ -226,10 +235,10 @@ fn deterministic(b: *std.Build, node: *std.Build.Step.Compile) void {
     // Preserve report order and keep peak memory at one simulator per invocation.
     var previous: ?*std.Build.Step = null;
     for (programs) |program| {
-        const single = b.addRunArtifact(node);
+        const single = b.addRunArtifact(lab);
         single.addArgs(program.args);
         b.step(program.name, program.description).dependOn(&single.step);
-        const chained = b.addRunArtifact(node);
+        const chained = b.addRunArtifact(lab);
         chained.addArgs(program.args);
         if (previous) |step| chained.step.dependOn(step);
         previous = &chained.step;
@@ -239,7 +248,7 @@ fn deterministic(b: *std.Build, node: *std.Build.Step.Compile) void {
 
 // Pin complete reports across revisions. Generate each expected report from
 // matching Debug and ReleaseSafe runs. Review any change with its replay seed.
-fn traces(b: *std.Build, node: *std.Build.Step.Compile) *std.Build.Step {
+fn traces(b: *std.Build, lab: *std.Build.Step.Compile) *std.Build.Step {
     const step = b.step("traces", "Check seeded simulation and property reports byte for byte");
     var records = std.mem.tokenizeSequence(u8, @embedFile("tools/fixtures/traces.txt"), "$ ");
     var previous: ?*std.Build.Step = null;
@@ -249,7 +258,7 @@ fn traces(b: *std.Build, node: *std.Build.Step.Compile) *std.Build.Step {
         const args = record[0..end];
         const expected = record[end + 1 ..];
         if (expected.len == 0) @panic("missing trace");
-        const check = b.addRunArtifact(node);
+        const check = b.addRunArtifact(lab);
         check.setName(b.fmt("trace {s}", .{args}));
         var tokens = std.mem.tokenizeScalar(u8, args, ' ');
         while (tokens.next()) |arg| check.addArg(arg);

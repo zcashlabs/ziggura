@@ -3,9 +3,9 @@
 //! Default offline stages:
 //!   1. `tools/zig build check --summary all -Doptimize=ReleaseSafe -jN`
 //!   2. `tools/zig build -p .lab/check-{release,debug}` for ReleaseSafe and Debug (`-jN`)
-//!   3. `stack_check` on Debug node (<192 KiB) and Debug test (<1024 KiB) binaries on x86_64 Linux
+//!   3. `stack_check` on Debug node and lab (<192 KiB) and Debug test (<1024 KiB) binaries on x86_64 Linux
 //!   4. Independent `count_prefix --through 1200` value-conservation + UTXO commitment oracle
-//!   5. Exact stdout equality across 2x ReleaseSafe + 1x Debug for help and 6 simulators
+//!   5. Exact stdout equality across 2x ReleaseSafe + 1x Debug for node help and 6 lab simulators
 //!      using smoke seeds `1` and `2^64 - 2` (`18446744073709551614`, u64 wrap)
 //!
 //! With `--long`:
@@ -191,10 +191,13 @@ pub fn main() !void {
 
     const rel_bin = ".lab/check-release/bin/ziggura";
     const dbg_bin = ".lab/check-debug/bin/ziggura";
+    const rel_lab = ".lab/check-release/bin/ziggura-lab";
+    const dbg_lab = ".lab/check-debug/bin/ziggura-lab";
 
     print("\n=== Stack Frame Check (x86_64 Linux Debug) ===\n", .{});
     if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) {
         try run_inherit(alloc, &.{ "tools/zig", "build", "stack-check", "--", dbg_bin });
+        try run_inherit(alloc, &.{ "tools/zig", "build", "stack-check", "--", dbg_lab });
         const debug_tests = ".lab/check-debug/tests";
         const emit_arg = try std.fmt.allocPrint(alloc, "-femit-bin={s}", .{debug_tests});
         defer alloc.free(emit_arg);
@@ -223,21 +226,21 @@ pub fn main() !void {
     print("\n=== Deterministic Smoke Comparisons (ReleaseSafe x2 vs Debug) ===\n", .{});
     try check_help(alloc, rel_bin, dbg_bin);
     for (smoke_seeds) |seed| {
-        try compare_deterministic(alloc, rel_bin, dbg_bin, &.{ "simulate", seed, "4" });
-        try compare_deterministic(alloc, rel_bin, dbg_bin, &.{ "powercut", seed, "64" });
-        try compare_deterministic(alloc, rel_bin, dbg_bin, &.{ "proptest", seed, "8", "all" });
-        try compare_deterministic(alloc, rel_bin, dbg_bin, &.{ "chaos", seed, "4" });
-        try compare_deterministic(alloc, rel_bin, dbg_bin, &.{ "swarm", seed, "4" });
-        try compare_deterministic(alloc, rel_bin, dbg_bin, &.{ "propagate", seed, "4" });
+        try compare_deterministic(alloc, rel_lab, dbg_lab, &.{ "simulate", seed, "4" });
+        try compare_deterministic(alloc, rel_lab, dbg_lab, &.{ "powercut", seed, "64" });
+        try compare_deterministic(alloc, rel_lab, dbg_lab, &.{ "proptest", seed, "8", "all" });
+        try compare_deterministic(alloc, rel_lab, dbg_lab, &.{ "chaos", seed, "4" });
+        try compare_deterministic(alloc, rel_lab, dbg_lab, &.{ "swarm", seed, "4" });
+        try compare_deterministic(alloc, rel_lab, dbg_lab, &.{ "propagate", seed, "4" });
     }
 
     if (cfg.long) {
         print("\n=== Long Deterministic Comparisons (ReleaseSafe x2, 65536 cases) ===\n", .{});
-        try compare_deterministic(alloc, rel_bin, null, &.{ "proptest", "1", "65536", "all" });
-        try compare_deterministic(alloc, rel_bin, null, &.{ "chaos", "1", "65536" });
-        try compare_deterministic(alloc, rel_bin, null, &.{ "swarm", "1", "65536" });
-        try compare_deterministic(alloc, rel_bin, null, &.{ "propagate", "1", "65536" });
-        try compare_deterministic(alloc, rel_bin, null, &.{ "simulate", "1", "65536" });
+        try compare_deterministic(alloc, rel_lab, null, &.{ "proptest", "1", "65536", "all" });
+        try compare_deterministic(alloc, rel_lab, null, &.{ "chaos", "1", "65536" });
+        try compare_deterministic(alloc, rel_lab, null, &.{ "swarm", "1", "65536" });
+        try compare_deterministic(alloc, rel_lab, null, &.{ "propagate", "1", "65536" });
+        try compare_deterministic(alloc, rel_lab, null, &.{ "simulate", "1", "65536" });
         try run_inherit(
             alloc,
             &.{ "tools/zig", "build", "e2e", "--", "--bin", rel_bin, "--group", "128", "early_history" },

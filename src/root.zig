@@ -8,7 +8,8 @@
 //!
 //! daemon owns the live transports and RPC endpoint. cli chooses a command and owns
 //! process resources. sim drives the same components with controlled time and faults.
-//! audit replays recorded blocks. testing contains test-only oracles and fixtures.
+//! lab is its command line, built as a separate executable. audit replays recorded
+//! blocks. testing contains test-only oracles and fixtures.
 //!
 //! Run tools/zig build style to check module boundaries. Run tools/zig build test
 //! -Dtest-filter=node.service for one area, or tools/zig build check for all tests.

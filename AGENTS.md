@@ -14,7 +14,7 @@ Every change in `src/` must obey all TigerStyle rules without exception:
 - **Control flow**: Zero recursion (direct or indirect). Zero `while (true)` loops — bound every loop explicitly.
 - **Memory & stack**: Zero dynamic heap allocation in core subsystems (`std.heap.*` allowed only in startup files listed in `tools/lint/discipline.zig`). Keep large buffers (`Workspace`, `ledger.State`, scratch arrays) off the stack; Debug stack frames must remain `< 192 KiB` (`tools/lint/stack_check.zig`). Set `MAP_NORESERVE` on multi-GiB anonymous virtual `mmap` reservations.
 - **Determinism**: Zero ambient time, sleep, or OS RNG in core subsystems (`tools/lint/discipline.zig`). Pass `now`, `std.Random`, and file handles explicitly.
-- **Architecture DAG**: Respect the 17-layer dependency graph in `tools/lint/architecture.zig`. Import cross-layer symbols exclusively via `<layer>/root.zig`. Register all new test files in their layer's `root.zig` `test {}` block.
+- **Architecture DAG**: Respect the 18-layer dependency graph in `tools/lint/architecture.zig`. Import cross-layer symbols exclusively via `<layer>/root.zig`. Register all new test files in their layer's `root.zig` `test {}` block.
 - **Build modes**: Only `Debug` and `ReleaseSafe` are permitted (`build.zig` panics on `ReleaseFast`/`ReleaseSmall`). Never use `@setRuntimeSafety(false)`, `@cImport`, or external C dependencies.
 
 ## Toolchain & Build Commands
