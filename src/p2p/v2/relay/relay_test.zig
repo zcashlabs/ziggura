@@ -796,6 +796,8 @@ test "v2_relay: BadHello, RequestedTwice, TooManyRequests, TimeReversed, and cap
 test "v2_relay: crossed Have+NotFound requeue, one-shot readmission, already_present, size=0" {
     const h = try PairHarness.create();
     defer h.destroy();
+    // Read fields through a pointer: in Debug, each `h.bob.field` copies all of `Relay`.
+    const bob = &h.bob;
     try h.handshake(1_000);
     const b_ctx = relay.HostContext{ .pool = &h.bob_pool };
     const id = relay.TxId.from_legacy(@splat(0x91));
@@ -806,79 +808,80 @@ test "v2_relay: crossed Have+NotFound requeue, one-shot readmission, already_pre
         &.{.{ .id = id, .size = 100 }},
         relay.data_frame_cap,
     );
-    try h.bob.on_stream_bytes(h.bob.data_stream_id.?, have1, false, 1_100);
-    _ = try h.bob.poll_event(b_ctx, 1_100);
-    _ = (try h.bob.poll_action(b_ctx, &h.tx_buf, 1_100)).?.send_bytes;
+    try bob.on_stream_bytes(bob.data_stream_id.?, have1, false, 1_100);
+    _ = try bob.poll_event(b_ctx, 1_100);
+    _ = (try bob.poll_action(b_ctx, &h.tx_buf, 1_100)).?.send_bytes;
 
     const have2 = try relay.wire.encode_have_frame(
         &h.tx_buf,
         &.{.{ .id = id, .size = 200 }},
         relay.data_frame_cap,
     );
-    try h.bob.on_stream_bytes(h.bob.data_stream_id.?, have2, false, 1_150);
-    _ = try h.bob.poll_event(b_ctx, 1_150);
+    try bob.on_stream_bytes(bob.data_stream_id.?, have2, false, 1_150);
+    _ = try bob.poll_event(b_ctx, 1_150);
     const nf = try relay.wire.encode_not_found_frame(&h.tx_buf, id, relay.state_frame_cap);
-    try h.bob.on_stream_bytes(h.bob.state_stream_id.?, nf, false, 1_200);
-    try testing.expect((try h.bob.poll_event(b_ctx, 1_200)).? == .not_found_received);
-    try testing.expect(!h.bob.tried.contains(id));
-    try testing.expect(h.bob.pending.contains(id));
-    try testing.expect(h.bob.known.contains(id.short_id(h.bob.config.short_id_key)));
+    try bob.on_stream_bytes(bob.state_stream_id.?, nf, false, 1_200);
+    try testing.expect((try bob.poll_event(b_ctx, 1_200)).? == .not_found_received);
+    try testing.expect(!bob.tried.contains(id));
+    try testing.expect(bob.pending.contains(id));
+    try testing.expect(bob.known.contains(id.short_id(bob.config.short_id_key)));
     // Re-queued entry is fetched with new size 200.
-    _ = (try h.bob.poll_action(b_ctx, &h.tx_buf, 1_250)).?.send_bytes;
-    try testing.expectEqual(@as(u32, 200), h.bob.requests.find_const(id).?.size);
+    _ = (try bob.poll_action(b_ctx, &h.tx_buf, 1_250)).?.send_bytes;
+    try testing.expectEqual(@as(u32, 200), bob.requests.find_const(id).?.size);
 
     // R4: window > 5 decrements on .already_present.
-    h.bob.window = 7;
-    h.bob.submissions.insert(99, relay.TxId.from_legacy(@splat(0x92)));
-    try h.bob.on_verdict(99, .already_present, 1_260);
-    try testing.expectEqual(@as(u16, 6), h.bob.window);
-    h.bob.window = relay.state.initial_window;
-    h.bob.submissions.insert(100, relay.TxId.from_legacy(@splat(0x93)));
-    try h.bob.on_verdict(100, .already_present, 1_270);
-    try testing.expectEqual(relay.state.initial_window, h.bob.window);
+    bob.window = 7;
+    bob.submissions.insert(99, relay.TxId.from_legacy(@splat(0x92)));
+    try bob.on_verdict(99, .already_present, 1_260);
+    try testing.expectEqual(@as(u16, 6), bob.window);
+    bob.window = relay.state.initial_window;
+    bob.submissions.insert(100, relay.TxId.from_legacy(@splat(0x93)));
+    try bob.on_verdict(100, .already_present, 1_270);
+    try testing.expectEqual(relay.state.initial_window, bob.window);
 
     // R3: Clean end of readmitted session clears readmitted/parked_until_ms so next stall parks.
-    try h.bob.on_writer_stalled(2_000);
-    try testing.expectEqual(relay.Phase.parked, h.bob.phase);
+    try bob.on_writer_stalled(2_000);
+    try testing.expectEqual(relay.Phase.parked, bob.phase);
     const after_park = 2_000 + relay.state.park_cooldown_ms;
-    try h.bob.reopen(0, after_park);
-    try testing.expect(h.bob.readmitted);
-    try testing.expectEqual(@as(u64, 0), h.bob.parked_until_ms);
-    _ = try h.bob.on_remote_stream(20, .{
+    try bob.reopen(0, after_park);
+    try testing.expect(bob.readmitted);
+    try testing.expectEqual(@as(u64, 0), bob.parked_until_ms);
+    _ = try bob.on_remote_stream(20, .{
         .stream_kind = relay.data_stream_kind,
         .stream_version = 1,
         .max_frame_bytes = relay.data_frame_cap,
         .wire_id = 202,
     }, after_park);
-    _ = try h.bob.on_remote_stream(24, .{
+    _ = try bob.on_remote_stream(24, .{
         .stream_kind = relay.state_stream_kind,
         .stream_version = 1,
         .max_frame_bytes = relay.state_frame_cap,
         .wire_id = 202,
     }, after_park);
-    try h.bob.on_stream_reset(20, relay.close_neutral, after_park + 10);
-    try testing.expect(!h.bob.readmitted);
-    try testing.expectEqual(@as(u64, 0), h.bob.parked_until_ms);
-    try h.bob.reopen(0, after_park + 20);
-    try testing.expect(!h.bob.readmitted);
-    _ = try h.bob.on_remote_stream(28, .{
+    try bob.on_stream_reset(20, relay.close_neutral, after_park + 10);
+    try testing.expect(!bob.readmitted);
+    try testing.expectEqual(@as(u64, 0), bob.parked_until_ms);
+    try bob.reopen(0, after_park + 20);
+    try testing.expect(!bob.readmitted);
+    _ = try bob.on_remote_stream(28, .{
         .stream_kind = relay.data_stream_kind,
         .stream_version = 1,
         .max_frame_bytes = relay.data_frame_cap,
         .wire_id = 203,
     }, after_park + 20);
-    _ = try h.bob.on_remote_stream(32, .{
+    _ = try bob.on_remote_stream(32, .{
         .stream_kind = relay.state_stream_kind,
         .stream_version = 1,
         .max_frame_bytes = relay.state_frame_cap,
         .wire_id = 203,
     }, after_park + 20);
-    try h.bob.on_writer_stalled(after_park + 30);
-    try testing.expectEqual(relay.Phase.parked, h.bob.phase);
+    try bob.on_writer_stalled(after_park + 30);
+    try testing.expectEqual(relay.Phase.parked, bob.phase);
 
     // R4: size == 0 in Have is fetched and closes RELAY_CLOSE_10 on Tx arrival.
     const h0 = try PairHarness.create();
     defer h0.destroy();
+    const bob0 = &h0.bob;
     try h0.handshake(1_000);
     const b_ctx0 = relay.HostContext{ .pool = &h0.bob_pool };
     const id0 = relay.TxId.from_legacy(@splat(0x95));
@@ -887,13 +890,13 @@ test "v2_relay: crossed Have+NotFound requeue, one-shot readmission, already_pre
         &.{.{ .id = id0, .size = 0 }},
         relay.data_frame_cap,
     );
-    try h0.bob.on_stream_bytes(h0.bob.data_stream_id.?, have0, false, 1_100);
-    const hv0 = (try h0.bob.poll_event(b_ctx0, 1_100)).?.have_received;
+    try bob0.on_stream_bytes(bob0.data_stream_id.?, have0, false, 1_100);
+    const hv0 = (try bob0.poll_event(b_ctx0, 1_100)).?.have_received;
     try testing.expectEqual(@as(u32, 1), hv0.queued);
-    _ = (try h0.bob.poll_action(b_ctx0, &h0.tx_buf, 1_100)).?.send_bytes;
+    _ = (try bob0.poll_action(b_ctx0, &h0.tx_buf, 1_100)).?.send_bytes;
     const tx0 = try relay.wire.encode_tx_frame(&h0.tx_buf, id0, &.{0x01}, relay.data_frame_cap);
-    try h0.bob.on_stream_bytes(h0.bob.data_stream_id.?, tx0, false, 1_200);
-    const ev10 = (try h0.bob.poll_event(b_ctx0, 1_200)).?.close_connection;
+    try bob0.on_stream_bytes(bob0.data_stream_id.?, tx0, false, 1_200);
+    const ev10 = (try bob0.poll_event(b_ctx0, 1_200)).?.close_connection;
     try testing.expectEqual(relay.CloseReason.wrong_size, ev10.reason);
     try testing.expectEqual(relay.CloseRow.relay_close_10, ev10.close_row);
 }
