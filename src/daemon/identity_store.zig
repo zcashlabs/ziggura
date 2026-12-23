@@ -77,6 +77,7 @@ fn install(dir: Dir, path: [:0]const u8, binding: Binding, random: std.Random) !
     var raw: Record = undefined;
     defer std.crypto.secureZero(u8, &raw);
     binding.header(raw[0..28]);
+    assert(std.mem.eql(u8, magic, raw[0..magic.len]));
     random.bytes(raw[28..60]);
     raw[60..92].* = seal(&raw);
     var nonce: [16]u8 = undefined;
@@ -94,8 +95,10 @@ fn install(dir: Dir, path: [:0]const u8, binding: Binding, random: std.Random) !
     try p.fsync(dir.fd);
 }
 
-/// Give the complete record its final name. Both paths are atomic and refuse to replace a key.
-/// Without renameat2, a crash before the unlink leaves two links. check_file then rejects the key.
+/// Give the complete record its final name. Never replace a key. Linux uses one atomic rename.
+/// Other hosts link, then unlink: only the final name appears atomically. If the unlink fails, or
+/// the host stops before it is durable, two links stay. check_file then rejects the key until an
+/// operator removes the temporary file.
 fn publish(dir: Dir, temp: [:0]const u8, path: [:0]const u8) !void {
     assert(temp.len > 0);
     assert(!std.mem.eql(u8, temp, path));
@@ -143,6 +146,9 @@ test "identity survives reopen, differs by journal and cannot be overwritten" {
     var buf: [64]u8 = undefined;
     const path = try example.name(&buf);
     try testing.expectError(error.KeyAlreadyExists, install(tmp.dir, path, example, rng));
+    var it = tmp.dir.iterate();
+    try testing.expectEqualStrings(path, (try it.next()).?.name);
+    try testing.expectEqual(null, try it.next()); // No temporary file or second link stays.
     try open(tmp.dir, example, rng, &b);
     try testing.expectEqual(a, b);
     var other = example;

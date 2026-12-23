@@ -129,6 +129,7 @@ fn build_oracle(alloc: std.mem.Allocator, zakura_repo: []const u8) ![]u8 {
     const abs_target = try std.fs.cwd().realpathAlloc(alloc, ".lab/diff-target");
     defer alloc.free(abs_target);
     try env.put("CARGO_TARGET_DIR", abs_target);
+    try restore_developer_dir(&env);
 
     var child = std.process.Child.init(
         &.{ "cargo", "build", "--release", "--offline", "--manifest-path", ".lab/diff-oracle/Cargo.toml" },
@@ -141,6 +142,18 @@ fn build_oracle(alloc: std.mem.Allocator, zakura_repo: []const u8) ![]u8 {
         else => return error.OracleBuildFailed,
     }
     return try alloc.dupe(u8, ".lab/diff-target/release/zakura-diff-oracle");
+}
+
+/// `tools/zig` can hide the macOS SDK from Zig. Cargo links with Apple's `cc`, which needs it.
+fn restore_developer_dir(env: *std.process.EnvMap) !void {
+    const saved = env.get("ZIGGURA_DEVELOPER_DIR") orelse return;
+    if (saved.len > 0) {
+        try env.put("DEVELOPER_DIR", saved);
+        assert(env.get("DEVELOPER_DIR").?.len > 0);
+    } else {
+        env.remove("DEVELOPER_DIR");
+        assert(env.get("DEVELOPER_DIR") == null);
+    }
 }
 
 fn load_corpus(alloc: std.mem.Allocator) !std.ArrayList(CorpusBlock) {
