@@ -25,7 +25,8 @@ const devices = [_][]const u8{
 // The simulator and executable reserve their storage before driving the core.
 const startup = [_][]const u8{
     "cli/root.zig",         "daemon/server.zig", "daemon/udp/client.zig",
-    "daemon/udp/serve.zig", "sim/powercut.zig",  "testing/pages.zig",
+    "daemon/udp/serve.zig", "lab/root.zig",      "sim/powercut.zig",
+    "testing/pages.zig",
 };
 
 fn one_of(value: []const u8, choices: []const []const u8) bool {

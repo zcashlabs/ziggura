@@ -2,7 +2,7 @@
 //! suite (`docs/specs/p2p/00`–`09` and `docs/design/p2p/property-testing*.md`).
 //!
 //! Composes four domain models under a single deterministic `run` / `Report` / `Failure`
-//! driver wired into `ziggura proptest <seed> <cases> p2p` (and `all`):
+//! driver wired into `ziggura-lab proptest <seed> <cases> p2p` (and `all`):
 //!   - `transport` (Specs 00, 01, 02): registries, PQ identity/TLS, QUIC transport, control
 //!     handshake, 8-byte framing & preludes, link mux & regulation.
 //!   - `discovery` (Spec 03): dual-signed node records, wire framing, bounded peer book,

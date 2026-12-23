@@ -22,6 +22,7 @@ const Layer = enum {
     audit,
     sim,
     cli,
+    lab,
     testing,
 
     fn from_path(path: []const u8) ?Layer {
@@ -59,8 +60,9 @@ const Layer = enum {
             },
             .cli => &.{
                 .common, .chain, .consensus, .storage, .state,
-                .node,   .p2p,   .daemon,    .audit,   .sim,
+                .node,   .p2p,   .daemon,    .audit,
             },
+            .lab => &.{ .common, .sim },
             .testing => &.{},
         };
     }
@@ -85,7 +87,8 @@ comptime {
 
 pub fn owned(path: []const u8) bool {
     if (Layer.from_path(path) != null) return true;
-    return eql(u8, path, "main.zig") or eql(u8, path, "tests.zig") or eql(u8, path, "root.zig");
+    return eql(u8, path, "main.zig") or eql(u8, path, "lab.zig") or
+        eql(u8, path, "tests.zig") or eql(u8, path, "root.zig");
 }
 
 /// The discipline check has already validated path syntax and bounded parent traversals.
@@ -93,10 +96,11 @@ fn accepts(path: []const u8, name: []const u8) bool {
     if (eql(u8, name, "std") or eql(u8, name, "builtin")) return true;
     if (std.mem.endsWith(u8, name, "_test.zig")) return false;
     if (eql(u8, path, "main.zig")) return eql(u8, name, "cli/root.zig");
+    if (eql(u8, path, "lab.zig")) return eql(u8, name, "lab/root.zig");
     if (eql(u8, path, "tests.zig")) return true;
     if (eql(u8, path, "root.zig")) {
         const dest = Layer.from_path(name) orelse return false;
-        return dest != .testing and dest != .cli;
+        return dest != .testing and dest != .cli and dest != .lab;
     }
     const source = Layer.from_path(path) orelse return false;
     var depth = std.mem.count(u8, path, "/");
@@ -141,6 +145,9 @@ test "source roots stay small and dependencies point toward the core" {
     try expect(!accepts("crypto/pasta/pallas.zig", "../../chain/root.zig"));
     try expect(!accepts("p2p/v2/link/root.zig", "../../../daemon/root.zig"));
     try expect(!accepts("node/service.zig", "reorg_test.zig"));
+    try expect(!accepts("cli/root.zig", "../sim/root.zig"));
+    try expect(accepts("lab/simulation.zig", "../sim/root.zig"));
+    try expect(!accepts("main.zig", "lab/root.zig"));
 }
 
 test "a test may use a higher layer without exempting ordinary declarations in the same file" {

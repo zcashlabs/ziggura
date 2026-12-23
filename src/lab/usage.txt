@@ -1,0 +1,10 @@
+ziggura-lab    deterministic simulators and property models
+
+  propagate SEED [CASES]            test discovery, relay and propagation together
+  swarm SEED [CASES]                exercise simultaneous QUIC clients and faults
+  chaos SEED [CASES [strict]]       exercise authenticated QUIC with packet faults
+  proptest SEED [CASES [MODEL]]    core, headers, pool, v7, forks, bp, groups, utxos, p2p, all
+  simulate SEED [CASES]            replay selected network and crash cases
+  powercut SEED [STEPS]            test reordered, short and failed disk operations
+
+Every run is reproducible from its SEED. Failures print the command that replays them.

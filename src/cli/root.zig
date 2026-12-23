@@ -5,7 +5,6 @@ const session = @import("session.zig");
 const networking = @import("network.zig");
 const chain = @import("chain.zig");
 const offline = @import("offline.zig");
-const simulation = @import("simulation.zig");
 
 const history = @import("history.zig");
 const miner = @import("miner.zig");
@@ -58,9 +57,6 @@ fn dispatch() !void {
     if (std.mem.eql(u8, operation, "--help") or std.mem.eql(u8, operation, "-h")) {
         if (args.next() != null) return error.InvalidArguments;
         return std.fs.File.stdout().writeAll(help);
-    }
-    if (std.meta.stringToEnum(simulation.Operation, operation)) |op| {
-        return simulation.run(allocator, op, &args);
     }
     if (std.mem.eql(u8, operation, "handshake")) return networking.handshake(allocator, &args);
     const op = std.meta.stringToEnum(offline.Operation, operation) orelse

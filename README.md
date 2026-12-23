@@ -17,6 +17,8 @@ Requires Zig 0.15.2 (`tools/zig`). Safety checks stay enabled (`Debug` or `Relea
 tools/zig build -Doptimize=ReleaseSafe
 ```
 
+The build also installs `ziggura-lab`, which runs the deterministic simulators and property models. The node binary does not contain them.
+
 Run style, unit, property, and audit checks:
 
 ```console
