@@ -1,7 +1,8 @@
-//! Daemon identity on Linux. Only this I/O boundary reads the long-lived seed.
+//! Daemon identity on disk. Only this I/O boundary reads the long-lived seed.
 //! Keep the journal and identity in a private directory. The checksum detects
 //! accidental damage. A local user who can replace files can replace a key.
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const p = std.posix;
 const journal = @import("../storage/root.zig").journal;
@@ -76,6 +77,7 @@ fn install(dir: Dir, path: [:0]const u8, binding: Binding, random: std.Random) !
     var raw: Record = undefined;
     defer std.crypto.secureZero(u8, &raw);
     binding.header(raw[0..28]);
+    assert(std.mem.eql(u8, magic, raw[0..magic.len]));
     random.bytes(raw[28..60]);
     raw[60..92].* = seal(&raw);
     var nonce: [16]u8 = undefined;
@@ -89,6 +91,24 @@ fn install(dir: Dir, path: [:0]const u8, binding: Binding, random: std.Random) !
     try file.writeAll(&raw);
     try check_file(file);
     try file.sync();
+    try publish(dir, temp, path);
+    try p.fsync(dir.fd);
+}
+
+/// Give the complete record its final name. Never replace a key. Linux uses one atomic rename.
+/// Other hosts link, then unlink: only the final name appears atomically. If the unlink fails, or
+/// the host stops before it is durable, two links stay. check_file then rejects the key until an
+/// operator removes the temporary file.
+fn publish(dir: Dir, temp: [:0]const u8, path: [:0]const u8) !void {
+    assert(temp.len > 0);
+    assert(!std.mem.eql(u8, temp, path));
+    if (builtin.os.tag != .linux) {
+        p.linkatZ(dir.fd, temp, dir.fd, path, 0) catch |err| switch (err) {
+            error.PathAlreadyExists => return error.KeyAlreadyExists,
+            else => return err,
+        };
+        return dir.deleteFileZ(temp);
+    }
     const rc = std.os.linux.renameat2(dir.fd, temp.ptr, dir.fd, path.ptr, no_replace);
     switch (p.errno(rc)) {
         .SUCCESS => {},
@@ -96,7 +116,6 @@ fn install(dir: Dir, path: [:0]const u8, binding: Binding, random: std.Random) !
         else => |err| return p.unexpectedErrno(err),
     }
     assert(rc == 0);
-    try p.fsync(dir.fd);
 }
 
 /// Caller supplies a cryptographic RNG in production and wipes the output after use.
@@ -127,6 +146,9 @@ test "identity survives reopen, differs by journal and cannot be overwritten" {
     var buf: [64]u8 = undefined;
     const path = try example.name(&buf);
     try testing.expectError(error.KeyAlreadyExists, install(tmp.dir, path, example, rng));
+    var it = tmp.dir.iterate();
+    try testing.expectEqualStrings(path, (try it.next()).?.name);
+    try testing.expectEqual(null, try it.next()); // No temporary file or second link stays.
     try open(tmp.dir, example, rng, &b);
     try testing.expectEqual(a, b);
     var other = example;

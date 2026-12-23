@@ -8,6 +8,17 @@ else
     compiler=$(command -v zig) || { echo 'Install Zig 0.15.2, or run tools/bootstrap' >&2; exit 1; }
 fi
 test "$("$compiler" version)" = 0.15.2 || { echo 'Expected Zig 0.15.2' >&2; exit 1; }
+# Zig 0.15.2 looks for arm64-macos in the first section of the SDK's libSystem.tbd. Recent SDKs
+# list only arm64e there, so native links fail. Hide such an SDK: Zig then links its bundled
+# libSystem stub. The node uses no other system library. Apple's cc and git fail while the SDK is
+# hidden, so keep the caller's value for tools that start them. In a nested call xcrun fails, and
+# the inherited values stay.
+if [[ "$(uname -sm)" = 'Darwin arm64' ]] &&
+    sdk=$(xcrun --sdk macosx --show-sdk-path 2>/dev/null) &&
+    ! sed '/^install-name/q' "$sdk/usr/lib/libSystem.tbd" | grep 'arm64-macos' >/dev/null; then
+    export ZIGGURA_DEVELOPER_DIR="${DEVELOPER_DIR:-}"
+    export DEVELOPER_DIR=/var/empty
+fi
 export ZIG_GLOBAL_CACHE_DIR="$root/.lab/global"
 export ZIG_LOCAL_CACHE_DIR="$root/.zig-cache"
 exec "$compiler" "$@"
