@@ -62,11 +62,7 @@ pub const Arena = struct {
         std.heap.page_size_min,
     );
 
-    const reserve_flags: std.posix.MAP = blk: {
-        var flags: std.posix.MAP = .{ .TYPE = .PRIVATE, .ANONYMOUS = true };
-        if (@hasField(std.posix.MAP, "NORESERVE")) flags.NORESERVE = true;
-        break :blk flags;
-    };
+    const reserve_flags = @import("../../common/root.zig").memory.reserve_flags;
 
     pub fn map() !Arena {
         comptime assert(total_bytes >= slots_bytes + hashes_bytes);

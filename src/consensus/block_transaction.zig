@@ -1,10 +1,11 @@
 //! Minimal cycle-free block-boundary adapter bridging v1..v6 `transaction.Tx` and NU8
-//! v7 `v7.View` transactions for `block.zig` structural inspection and `tx_lookup.zig`.
+//! v7 `v7.View` transactions for `block.zig` structural inspection and
+//! `storage/transactions/lookup.zig`.
 //!
 //! Kept isolated from `pools.zig`, `index.zig`, `block.zig`, and `ledger.zig` to avoid
 //! circular module/error-set dependencies (`pools.zig -> block.zig`), while sharing the
 //! exact zero-copy `transaction.Tx` projection, NU8 rules, and ZIP 273 PQ structural
-//! sigop counting with `v7_bridge.zig`.
+//! sigop counting with `state/v7/bridge.zig`.
 //!
 //! Protocol specifications and provenance:
 //! - Zcash Protocol Specification §7.1, §7.1.2 (MIT license).
@@ -352,7 +353,7 @@ pub const V7BlockTx = struct {
 };
 
 /// Version-neutral transaction union (`v1..v6` legacy or NU8 `v7`) for `block.zig` and
-/// `tx_lookup.zig`, convertible zero-copy to/from `v7_bridge.LedgerTx`.
+/// `storage/transactions/lookup.zig`, convertible zero-copy to/from `v7_bridge.LedgerTx`.
 pub const BlockTx = union(enum) {
     legacy: tx.Tx,
     v7: V7BlockTx,

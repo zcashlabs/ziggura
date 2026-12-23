@@ -1,5 +1,5 @@
-//! Deterministic focused tests for `bp_peer.zig` and its composition with `bp_wants.zig` and
-//! `bp_seeds.zig` using production APIs, bounded masks, multi-peer views, rotation, and clocks.
+//! Deterministic focused tests for `peer.zig` and its composition with `wants.zig` and
+//! `seeds.zig` using production APIs, bounded masks, multi-peer views, rotation, and clocks.
 //!
 //! Provenance & Licenses:
 //! - Send-once / receive-once masks, proposer vs relay push/relay bounds (`bpv1-close-20`),

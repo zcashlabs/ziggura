@@ -31,7 +31,7 @@
 //!    zero-copy `Snapshot` before `svc.host.select_fork(lease)`, aborts with no replay on
 //!    `error.InsufficientWork` or any fork-selection error, and immediately replays the losing
 //!    branch's non-coinbase transactions through `svc.submit`. Ideal for `driver.zig` /
-//!    `v2_link_sync.zig` where `Service` is in scope at fork selection time.
+//!    `p2p/v2/link/sync.zig` where `Service` is in scope at fork selection time.
 //! 2. **Option 2 — Split zero-copy (`Snapshot.capture` + `select_fork` + `replay_snapshot`)**:
 //!    Captures a ~176-byte `Snapshot` before `host.select_fork(lease)` without copying any block
 //!    bytes, lets the caller commit `select_fork` separately, and replays immediately afterward

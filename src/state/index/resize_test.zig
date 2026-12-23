@@ -4,7 +4,8 @@
 //! Provenance & licensing:
 //!   - Original clean-room Zig test suite for `ziggura`.
 //!   - Uses `seed.zig` (SplitMix64, Steele et al. 2014, public domain / CC0),
-//!     `state_digest.zig` canonical diagnostic fingerprints, and runtime `fixtures/nu7.zref`
+//!     `node/diagnostics/digest.zig` canonical diagnostic fingerprints, and runtime
+//!     `fixtures/nu7.zref`
 //!     via `reference.zig` in tests only.
 
 const std = @import("std");

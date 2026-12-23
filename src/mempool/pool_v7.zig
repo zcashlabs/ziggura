@@ -1,8 +1,8 @@
-//! Cycle-free NU8 v7 transaction helpers for `txpool.zig`.
+//! Cycle-free NU8 v7 transaction helpers for `pool.zig`.
 //!
 //! Isolates v7 prefix detection, ZIP 273 namespace-9 PQ outpoint key construction, v7 conflict
 //! counting, v7/legacy block transaction validation, and error translation from `v7_admission.zig`
-//! and `v7_ledger.zig` so `txpool.zig` stays free of circular module dependencies.
+//! and `state/v7/ledger.zig` so `pool.zig` stays free of circular module dependencies.
 //!
 //! Protocol specifications and provenance:
 //! - Draft ZIP 248 (v7 Transaction Format & Block Auth Commitment), ZIP 280 (NU8), and ZIP 273

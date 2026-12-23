@@ -1,4 +1,4 @@
-//! Deterministic known-answer, real-chain, and seeded property tests for `header_model.zig`.
+//! Deterministic known-answer, real-chain, and seeded property tests for `header.zig`.
 //!
 //! Provenance & licenses:
 //! - Independent Python arbitrary-precision vectors derived directly from Zcash Protocol

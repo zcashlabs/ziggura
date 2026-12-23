@@ -13,6 +13,7 @@ pub const secp_fixture = @import("../sim/root.zig").secp_fixture;
 pub const sprout_vectors = @import("crypto/sprout_vectors.zig");
 pub const subtree_vectors = @import("subtree_vectors.zig");
 pub const v7_admission_fixture = @import("../sim/root.zig").v7_fixture;
+pub const v7_builder = @import("v7_builder.zig");
 
 test {
     _ = @import("crypto/halo_circuit_vectors.zig");

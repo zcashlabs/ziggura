@@ -10,7 +10,7 @@
 //!   ZIP 244 `ZcashBlockCommit` / `ZcashAuthDatHash` trees.
 //! - Draft ZIP 248 (v7 transactions & auth digest), ZIP 273 (PQ transparent input script
 //!   structure and PQ sigops), and ZIP 280 (NU8 branch `0x42e13092`).
-//! - Uses cycle-free `v7_block_tx.zig` (zero-copy bridge to `v7_bridge.LedgerTx`) so
+//! - Uses cycle-free `block_transaction.zig` (zero-copy bridge to `v7_bridge.LedgerTx`) so
 //!   `pools.zig -> block.zig` stays strictly acyclic with zero heap allocation.
 const std = @import("std");
 const assert = std.debug.assert;

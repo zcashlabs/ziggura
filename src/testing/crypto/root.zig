@@ -1,20 +1,20 @@
 //! Root independent crypto authorization conformance test suite for Zcash native modules.
 //!
 //! Aggregates deep external known-answer and differential edge-case conformance tests across:
-//! - `crypto_vectors_bls12.zig`: 4,000 `zkcrypto/bls12_381` G1/G2 serialization vectors, flag-bit
+//! - `bls12.zig`: 4,000 `zkcrypto/bls12_381` G1/G2 serialization vectors, flag-bit
 //!   and field-boundary matrix, published off-subgroup & mixed-torsion rejection, Diego Aranha's
 //!   RELIC `e(G1, G2)` KAT (`e(G1, G2)^3 == RELIC_GT`), and 5-pair multi-Miller loop vectors.
-//! - `crypto_vectors_groth16_bctv14.zig`: 5 real zero-vin Zcash mainnet shielded transactions
+//! - `groth16_bctv14.zig`: 5 real zero-vin Zcash mainnet shielded transactions
 //!   (V2 BCTV14, V4 Sprout Groth16, V4 Sapling 1s2o / 1s0o, V4 Sprout-to-Sapling migration),
 //!   cross-circuit replay, off-subgroup/ZIP 216/8-torsion rejections, BN254 `X == q^2` & mixed G2
 //!   checks, and runtime 401-block `fixtures/nu7.zref` sweep.
-//! - `crypto_vectors_jubjub_redjubjub.zig`: 64 `librustzcash` RedJubjub SpendAuth/Binding vectors,
+//! - `jubjub_redjubjub.zig`: 64 `librustzcash` RedJubjub SpendAuth/Binding vectors,
 //!   10 `sapling-crypto` randomized SpendAuth vectors, 16 `jubjub` serialization vectors, ZIP 216,
 //!   all 8 Jubjub torsion & mixed-order RedJubjub rules, and `sapling-crypto` PedersenHash KATs.
-//! - `crypto_vectors_pallas_orchard.zig`: `pasta_curves` Pallas `hash_to_curve` KAT, Vesta/Pallas
+//! - `pallas_orchard.zig`: `pasta_curves` Pallas `hash_to_curve` KAT, Vesta/Pallas
 //!   encoding boundaries, 10 Orchard `ask -> ak` key vectors, all 33 Sinsemilla empty commitment
 //!   tree roots, and RedPallas / Orchard / Ironwood consensus flag & identity boundaries.
-//! - `crypto_vectors_ed25519_secp256k1.zig`: all 210 Wycheproof Ed25519 vectors, all 26
+//! - `ed25519_secp256k1.zig`: all 210 Wycheproof Ed25519 vectors, all 26
 //!   non-canonical + 14 off-curve unreduced Ed25519 encodings, full 14x14 (196-case) small-order
 //!   `(A, R)` matrix under ZIP 215 and pre-Canopy §5.4.5, and secp256k1 BIP-66 DER / high-S /
 //!   SEC1 hybrid pubkey / RIPEMD-160 KATs.

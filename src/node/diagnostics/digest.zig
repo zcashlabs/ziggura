@@ -10,7 +10,8 @@
 //! Provenance and specifications:
 //! - Original Zakura Zig diagnostic format (no external dependencies).
 //! - Zcash ZIP 221 / ZIP 244 / ZIP 258 history tree node encoding (`history.zig`).
-//! - Zcash draft ZIP 273 namespace-9 PQ transparent UTXO representation (`v7_ledger_pq.zig`).
+//! - Zcash draft ZIP 273 namespace-9 PQ transparent UTXO representation
+//!   (`state/v7/post_quantum.zig`).
 //! - Canonical little-endian primitives and BLAKE2b-256 personalization (`codec.zig`).
 //!
 //! Core guarantees:

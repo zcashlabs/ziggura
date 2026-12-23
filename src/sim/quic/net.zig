@@ -1,4 +1,4 @@
-//! Deterministic bounded network scheduler and fault injector for `quic_lab.zig`.
+//! Deterministic bounded network scheduler and fault injector for `root.zig`.
 //!
 //! Simulates a lossy, reordering, duplicating, corrupting, and stale-packet-replaying
 //! UDP datagram medium over virtual microsecond time with zero OS networking and zero

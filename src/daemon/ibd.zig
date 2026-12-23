@@ -30,14 +30,9 @@ const max_reads_per_turn: u32 = 256;
 const max_turns: u64 = 100_000_000;
 const invalid_fd: p.socket_t = -1;
 
-const reserve_flags: p.MAP = blk: {
-    var flags: p.MAP = .{ .TYPE = .PRIVATE, .ANONYMOUS = true };
-    if (@hasField(p.MAP, "NORESERVE")) flags.NORESERVE = true;
-    break :blk flags;
-};
+const reserve_flags = @import("../common/root.zig").memory.reserve_flags;
 
 comptime {
-    assert(reserve_flags.TYPE == .PRIVATE and reserve_flags.ANONYMOUS);
     assert(max_book >= max_peers);
 }
 

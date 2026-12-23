@@ -1,4 +1,4 @@
-//! Verification tests for `rpc_template.zig` and `rpc_template_request.zig`.
+//! Verification tests for `root.zig` and `request.zig`.
 //!
 //! Covers:
 //! - Known Canopy Regtest blocks (`testdata/regtest-1..6.bin`) and `regtest.template` with

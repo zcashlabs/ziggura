@@ -1,4 +1,4 @@
-//! Tests for `discovery_local.zig`: loopback record verification, `v2_link` context alignment,
+//! Tests for `local.zig`: loopback record verification, `v2_link` context alignment,
 //! persistence across rapid restarts/port changes, renewal/no-op cadence, corruption & overflow.
 
 const std = @import("std");

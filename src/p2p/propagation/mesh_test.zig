@@ -1,7 +1,7 @@
 //! Deterministic integration tests for `src/p2p/propagation/mesh.zig` driving real Modern Regtest
 //! published candidates through `service.Trial`, `bp_block`, and `bp_wire` without sockets.
 //!
-//! Covers `bp_mesh.Mesh` coordination not tested by `bp_block_test.zig`:
+//! Covers `bp_mesh.Mesh` coordination not tested by `block_test.zig`:
 //! - Peer attach/detach guards (`DuplicatePeer`), proposer seed planning (`actions`),
 //!   positive RS parity recovery (`stats.recovered`), and non-proposer `.cover` forwarding
 //!   with proposer-loop suppression.

@@ -35,7 +35,7 @@ const v7 = @import("../../chain/root.zig").v7;
 const v7_bridge = @import("../../state/root.zig").v7_bridge;
 const modern_regtest = @import("../../state/root.zig").modern_regtest;
 const bp_commitment = @import("../../wire/root.zig").propagation.commitment;
-const regtest = @import("root.zig");
+const regtest = @import("candidate.zig");
 
 const max_coinbase_bytes: u32 = 512;
 const v7_delta_entry_bytes: u32 = 10;

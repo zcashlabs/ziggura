@@ -13,7 +13,7 @@ pub const handshake = @import("handshake.zig");
 pub const block_sync = @import("block_sync.zig");
 pub const header_sync = @import("header_sync.zig");
 
-// Top-level re-exports for callers integrating directly against `v2.zig`.
+// Top-level re-exports for callers integrating directly against `wire/v2/root.zig`.
 pub const CodecError = codec.CodecError;
 pub const Frame = codec.Frame;
 pub const StreamPrelude = codec.StreamPrelude;

@@ -13,11 +13,7 @@ const print = @import("io.zig").print;
 const group_limit = @import("io.zig").group_limit;
 const session = @import("session.zig");
 
-const reserve_flags: p.MAP = blk: {
-    var flags: p.MAP = .{ .TYPE = .PRIVATE, .ANONYMOUS = true };
-    if (@hasField(p.MAP, "NORESERVE")) flags.NORESERVE = true;
-    break :blk flags;
-};
+const reserve_flags = @import("../common/root.zig").memory.reserve_flags;
 
 const Generated = struct {
     random: @import("../common/root.zig").seed.Random,

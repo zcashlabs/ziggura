@@ -1,4 +1,4 @@
-//! Tests for `regtest.zig` (`template`, `Workspace`, `modern_candidate`) covering:
+//! Tests for `root.zig` (`template`, `Workspace`, `modern_candidate`) covering:
 //! - Deterministic topological mempool templates with `ledger.Workspace.prepare` and `node.Trial`
 //! - ZIP 317 fee priority, unpaid-action cap, size/sigop/expiry/locktime/version/branch filtering
 //! - Real `fixtures/nu7.zref` transactions loaded at runtime (tests only)

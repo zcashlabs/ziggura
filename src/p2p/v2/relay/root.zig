@@ -56,7 +56,7 @@ pub const HaveEntry = wire.HaveEntry;
 pub const SessionPrelude = wire.SessionPrelude;
 pub const StreamRole = streams.StreamRole;
 
-/// QUIC application error codes matching stock Zakura `handler.rs` and `v2_exchange_control.zig`.
+/// QUIC application error codes matching stock Zakura `handler.rs` and `exchange/control.zig`.
 pub const close_neutral: u32 = 0;
 pub const close_resource: u32 = 1;
 pub const close_bad_prelude: u32 = 2;

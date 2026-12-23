@@ -10,12 +10,12 @@
 //! - `.zakura_v3` (default, stock `zakura-quic` v3.0.0 `p2p-v2/5`):
 //!   - TLS 1.3 (`0x0304`) only; `TLS_AES_128_GCM_SHA256` (`0x1301`).
 //!   - Hybrid key exchange `X25519MLKEM1024` (`0xFE24`, 1,600-byte shares, 64-byte secret,
-//!     `TLS-9`), composing native FIPS 203 `mlkem.zig` + `std.crypto.dh.X25519`.
+//!     `TLS-9`), composing native FIPS 203 `crypto/mlkem/root.zig` + `std.crypto.dh.X25519`.
 //!   - RFC 7250 raw public keys in both directions (`server_certificate_type = 2`,
 //!     `client_certificate_type = 2`, mandatory mutual auth `TLS-5`) carrying canonical Zakura
 //!     `NodeCredential` DER SPKI (`TLS-3`, OID `2.25.141156145174207769675414719167485054362`).
 //!   - Composite `Ed25519+ML-DSA-65` (`0xFE65`, 3,373-byte signatures, `TLS-4`), combining
-//!     strict `ID-6` Ed25519 + native FIPS 204 `mldsa.zig` under context
+//!     strict `ID-6` Ed25519 + native FIPS 204 `crypto/mldsa/root.zig` under context
 //!     `"Zakura TLS 1.3 Ed25519+ML-DSA-65 v1"`.
 //!   - `TLS-7` dialed `NodeId` prefix-proof verification and `TLS-8` peer `NodeId` + earlier
 //!     prefix IDs (`peer_earlier_node_ids()`, shortest first) reporting.

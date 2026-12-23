@@ -3,7 +3,7 @@
 //! Resolves unspent legacy transparent outputs (`v1..v6` and NU8 `v7` legacy transparent outputs)
 //! from `owner.pending.pool` (when `include_mempool == true`) and the production UTXO index
 //! `owner.host.index` (namespace 0 via `index.outpoint`), resolving exact confirmed transaction
-//! version via O(1) window lookup or single-block `tx_lookup.scan_block_for_tx` at `coin.height`
+//! version via O(1) window lookup or single-block `tx_window.scan_block_for_tx` at `coin.height`
 //! with zero chain scans.
 //!
 //! Stock semantics and explicit v7 boundary:
@@ -40,6 +40,7 @@ const idx = @import("../state/root.zig").index;
 const catalog = @import("../storage/root.zig").catalog;
 const script_vm = @import("../consensus/root.zig").script;
 const tx_lookup = @import("../storage/root.zig").tx_lookup;
+const tx_window = @import("../storage/root.zig").tx_window;
 const block_tx = @import("../consensus/root.zig").block_transaction;
 const v7 = @import("../chain/root.zig").v7;
 const rpc = @import("wire/root.zig");
@@ -219,7 +220,7 @@ fn resolve_confirmed_tx_bytes(
             }
         }
     }
-    const hit = tx_lookup.scan_block_for_tx(cat, height, txid) catch |err| return switch (err) {
+    const hit = tx_window.scan_block_for_tx(cat, height, txid) catch |err| return switch (err) {
         error.CatalogMismatch, error.MalformedBlock => error.CorruptBlock,
         else => error.CorruptIndex,
     };

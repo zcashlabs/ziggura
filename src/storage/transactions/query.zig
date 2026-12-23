@@ -24,6 +24,7 @@ const block = @import("../../consensus/root.zig").block;
 const catalog = @import("../catalog.zig");
 const block_tx = @import("../../consensus/root.zig").block_transaction;
 const tx_lookup = @import("lookup.zig");
+const tx_window = @import("window.zig");
 const exact = @import("archive.zig");
 
 const Location = tx_lookup.Location;
@@ -72,7 +73,7 @@ pub const ConfirmStatus = union(enum) {
 /// Compile-time storage limits for static startup allocation via `Memory(limits)`.
 /// Defaults match `tx_lookup.Memory(.{})` (~23.75 MiB window) + 1 MiB conservative archive filter.
 pub const Limits = struct {
-    window: tx_lookup.WindowLimits = .{},
+    window: tx_window.Limits = .{},
     /// Fixed byte size of the conservative historical txid filter (`0` disables the filter).
     /// When non-zero, must be a power of two `>= min_archive_filter_bytes`.
     archive_filter_bytes: u32 = 1 << 20,
@@ -80,7 +81,7 @@ pub const Limits = struct {
 
 /// Caller-supplied backing slices and seeds for `QueryIndex.init`.
 pub const Config = struct {
-    window: tx_lookup.WindowConfig,
+    window: tx_window.Config,
     archive_bits: []u8 = &.{},
     archive_seed: u64 = 0,
 };
@@ -93,7 +94,7 @@ pub fn Memory(comptime limits: Limits) type {
             assert(std.math.isPowerOfTwo(limits.archive_filter_bytes));
         }
     }
-    const WinMem = tx_lookup.WindowMemory(limits.window);
+    const WinMem = tx_window.Memory(limits.window);
     return struct {
         window: WinMem,
         archive_bits: [limits.archive_filter_bytes]u8,
@@ -115,7 +116,7 @@ pub fn Memory(comptime limits: Limits) type {
 
 /// Telemetry snapshot for `QueryIndex` (window + conservative historical filter).
 pub const Stats = struct {
-    window: tx_lookup.WindowStats,
+    window: tx_window.Stats,
     archive_enabled: bool,
     archive_covers_prefix: bool,
     archive_covered_until: u32,
@@ -198,14 +199,14 @@ pub const ArchiveFilter = struct {
 
 /// The service owns the lifetime and synchronization of the attached archive.
 pub const QueryIndex = struct {
-    window: tx_lookup.Window,
+    window: tx_window.Window,
     archive: ArchiveFilter,
     // The persistent owner maintains this index at the catalog tip. Small
     // embedded users can keep only the window and conservative Bloom filter.
     full: ?*exact.Archive = null,
 
     pub fn init(cfg: Config) Error!QueryIndex {
-        const win = try tx_lookup.Window.init(cfg.window);
+        const win = try tx_window.Window.init(cfg.window);
         const archive = try ArchiveFilter.init(cfg.archive_bits, cfg.archive_seed);
         const qi = QueryIndex{ .window = win, .archive = archive };
         assert(qi.is_empty());
@@ -408,7 +409,7 @@ pub const QueryIndex = struct {
     pub fn sync_from_catalog(
         self: *QueryIndex,
         cat: *const catalog.Catalog,
-    ) Error!tx_lookup.SyncOutcome {
+    ) Error!tx_window.SyncOutcome {
         assert(cat.height < cat.entries.len);
         if (self.is_empty()) {
             try self.rebuild_from_catalog(cat);
@@ -588,7 +589,7 @@ pub const QueryIndex = struct {
     }
 
     /// Tri-state spend lookup delegated to the underlying window.
-    pub fn lookup_spend(self: *const QueryIndex, prev: tx.OutPoint) tx_lookup.SpendLookupResult {
+    pub fn lookup_spend(self: *const QueryIndex, prev: tx.OutPoint) tx_window.SpendLookupResult {
         const res = self.window.lookup_spend(prev);
         if (res == .found) assert(tx_lookup.outpoint_eql(&res.found.prev, &prev));
         assert(res != .disabled or !self.has_spend_index());
@@ -600,7 +601,7 @@ pub const QueryIndex = struct {
         self: *const QueryIndex,
         cat: *const catalog.Catalog,
         prev: tx.OutPoint,
-    ) Error!tx_lookup.SpendRawLookupResult {
+    ) Error!tx_window.SpendRawLookupResult {
         assert(cat.height < cat.entries.len);
         const res = try self.window.lookup_spender_raw(cat, prev);
         if (res == .found) assert(res.found.bytes.len == res.found.location.len);
@@ -776,7 +777,7 @@ pub const QueryIndex = struct {
         cat: *const catalog.Catalog,
         tip_h: u32,
         anc: u32,
-    ) Error!tx_lookup.SyncOutcome {
+    ) Error!tx_window.SyncOutcome {
         assert(anc >= self.base_height());
         assert(anc <= tip_h and anc <= cat.height);
         if (anc < tip_h) try self.unwind_to(anc);

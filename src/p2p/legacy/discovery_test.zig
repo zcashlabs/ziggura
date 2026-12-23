@@ -1,4 +1,4 @@
-//! Deterministic unit, known-answer, negative, and seeded property tests for `peer_discovery.zig`.
+//! Deterministic unit, known-answer, negative, and seeded property tests for `discovery.zig`.
 //!
 //! Covers exact legacy TCP `getaddr`/`addr` wire bytes, roundtrips, truncations, non-canonical
 //! CompactSize, >1000 entry rejection, address/scope/service validation, fresh/clamped/future/

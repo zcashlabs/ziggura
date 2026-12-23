@@ -1,5 +1,6 @@
-//! Deterministic tests for `tx_lookup_service.zig` (`QueryIndex`, `ArchiveFilter`, `Memory`):
-//! - Comptime drop-in API check against `service.zig`, `rpc.zig`, `rpc_query.zig`, `tx_relay`
+//! Deterministic tests for `query.zig` (`QueryIndex`, `ArchiveFilter`, `Memory`):
+//! - Comptime drop-in API check against `service.zig`, `rpc/server.zig`, `rpc/query/root.zig`,
+//!   `tx_relay`
 //! - Capacity transitions (full historical -> sliding window + conservative archive filter, plus
 //!   filter-disabled mode), proving zero false negatives for older duplicate txids and O(1)
 //!   exclusion of fresh untrusted transactions without O(height) scans
@@ -25,6 +26,7 @@ const reference = @import("../../testing/root.zig").reference;
 const block_tx = @import("../../consensus/root.zig").block_transaction;
 const v7 = @import("../../chain/root.zig").v7;
 const tx_lookup = @import("lookup.zig");
+const tx_window = @import("window.zig");
 const svc_lookup = @import("query.zig");
 const Random = @import("../../common/root.zig").seed.Random;
 
@@ -389,7 +391,7 @@ test "reprioritized chain: shallow reorg preserves archive, deep reorg resets + 
         const p = try block.Parsed.parse(raw, .regtest);
         cat.publish(&p, raw);
     }
-    try testing.expectEqual(tx_lookup.SyncOutcome.rebuilt_tail, try qi.sync_from_catalog(&cat));
+    try testing.expectEqual(tx_window.SyncOutcome.rebuilt_tail, try qi.sync_from_catalog(&cat));
     try testing.expectEqual(@as(u32, 7), qi.base_height());
     try testing.expectEqual(@as(u32, 10), qi.tip_height().?);
     // Archive was reset so `fork_tx3` at height 3' can NEVER suffer a false negative!
@@ -721,7 +723,7 @@ fn oracle_find_tx(cat: *const catalog.Catalog, txid: c.Hash) !?tx_lookup.Locatio
     var h: u32 = cat.height + 1;
     while (h > 0) {
         h -= 1;
-        if (try tx_lookup.scan_block_for_tx(cat, h, txid)) |hit| return hit.location;
+        if (try tx_window.scan_block_for_tx(cat, h, txid)) |hit| return hit.location;
     }
     return null;
 }

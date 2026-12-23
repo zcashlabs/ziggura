@@ -1,4 +1,4 @@
-//! Known-answer, adversarial, W2-limit, and seeded property tests for `bp_tree.zig`.
+//! Known-answer, adversarial, W2-limit, and seeded property tests for `tree.zig`.
 //!
 //! Includes official BLAKE3 `derive_key` test vectors (BLAKE3-team/BLAKE3, CC0-1.0 / Apache-2.0)
 //! verifying `std.crypto.hash.Blake3.initKdf` compatibility with Rust `blake3` KDF mode,

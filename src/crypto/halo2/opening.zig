@@ -1,7 +1,7 @@
 //! Compile-time Halo 2 multi-opening schedule derivation and evaluation folding.
 //!
 //! Derives the distinct opening rotations, point-set groups, and polynomial fold orders
-//! directly from `halo_queries.zig`, and evaluates the SHPlonk/multi-opening quotient
+//! directly from `queries.zig`, and evaluates the SHPlonk/multi-opening quotient
 //! combination using zero-heap batch inversion.
 //!
 //! Protocol structure follows the Halo 2 multi-opening scheme and `zakura-sensei`

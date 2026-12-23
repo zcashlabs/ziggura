@@ -13,7 +13,8 @@
 //!   ZIP 229 (Ironwood / post-NU6.3 Action circuit), ZIP 248 (v7 per-signature Variant 0
 //!   shielded sighash), ZIP 280 (NU8), and ZIP 2005 (Ironwood V3 quantum-recoverable notes).
 //! - Reuses pinned verifying keys and curve/circuit implementations from `groth16.zig`,
-//!   `halo.zig`, `halo_keys.zig`, `jubjub.zig`, `pallas.zig`, `sapling_auth.zig`,
+//!   `crypto/halo2/root.zig`, `crypto/halo2/keys.zig`, `jubjub.zig`,
+//!   `pallas.zig`, `sapling_auth.zig`,
 //!   `orchard_auth.zig`, and `orchard_recovery.zig` with zero wire conversions or heap usage.
 const std = @import("std");
 const assert = std.debug.assert;
