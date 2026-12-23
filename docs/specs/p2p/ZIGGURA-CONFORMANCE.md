@@ -21,7 +21,7 @@ The unified P2P v2 specification DST proptest suite (`src/sim/p2p/root.zig`) exe
 - **Deterministic execution**: SplitMix64 (`common.seed.Random`), explicit virtual clocks, zero ambient time or OS RNG, bit-for-bit matching Blake2b256 transcript digests across `Debug` and `ReleaseSafe`.
 - **Uniform 24-suite sweep**: `root.zig` maps `case_seed % 4` to domain and passes `case_seed >> 2` as the inner seed (avoiding `gcd(4, 6) = 2` parity aliasing) while preserving exact `proptest <fail.seed> 1 p2p` counterexample replay.
 - **Zero hot-path allocations**: Every domain module allocates a single startup `Runner` workspace via `allocator.create(Runner)` and is verified with a `CountingAllocator` (`allocs == 1`, `frees == 1`, `resizes == 0`, `remaps == 0`).
-- **TigerStyle compliance**: All files pass `tools/lint/style.zig` (`<= 70` lines/fn, `<= 100` columns/line, `>= 2` `assert()`/fn, zero recursion, zero `while (true)`, strict 17-layer DAG, `zig fmt --check`) and `tools/lint/stack_check.py` (`< 192 KiB` Debug stack frames).
+- **TigerStyle compliance**: All files pass `tools/lint/style.zig` (`<= 70` lines/fn, `<= 100` columns/line, `>= 2` `assert()`/fn, zero recursion, zero `while (true)`, strict 18-layer DAG, `zig fmt --check`) and `tools/lint/stack_check.zig` (`< 192 KiB` Debug stack frames).
 - **Detector verification**: Every one of the 32 `Fault` modes is verified to trigger `error.PropertyFailed` with its exact expected `FailureClass` and replay identically at `cases = 1`.
 
 ---

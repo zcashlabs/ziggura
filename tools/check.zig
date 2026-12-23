@@ -3,7 +3,8 @@
 //! Default offline stages:
 //!   1. `tools/zig build check --summary all -Doptimize=ReleaseSafe -jN`
 //!   2. `tools/zig build -p .lab/check-{release,debug}` for ReleaseSafe and Debug (`-jN`)
-//!   3. `stack_check` on Debug node and lab (<192 KiB) and Debug test (<1024 KiB) binaries on x86_64 Linux
+//!   3. `stack_check` on Debug node and lab (<192 KiB) and Debug test (<1024 KiB) binaries
+//!      on x86_64 Linux
 //!   4. Independent `count_prefix --through 1200` value-conservation + UTXO commitment oracle
 //!   5. Exact stdout equality across 2x ReleaseSafe + 1x Debug for node help and 6 lab simulators
 //!      using smoke seeds `1` and `2^64 - 2` (`18446744073709551614`, u64 wrap)

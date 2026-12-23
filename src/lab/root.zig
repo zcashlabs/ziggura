@@ -1,16 +1,21 @@
 //! Command line for the simulators and property models. The node does not contain them.
 const std = @import("std");
+const assert = std.debug.assert;
 const simulation = @import("simulation.zig");
 const help = @embedFile("usage.txt");
 
 pub fn main() void {
+    comptime assert(help.len > 0);
     dispatch() catch |err| {
+        assert(@errorName(err).len > 0);
         std.debug.print("ziggura-lab: {s}\n", .{@errorName(err)});
         std.process.exit(1);
     };
 }
 
 fn dispatch() !void {
+    comptime assert(std.meta.stringToEnum(simulation.Operation, "--help") == null);
+    comptime assert(std.meta.stringToEnum(simulation.Operation, "-h") == null);
     var args = std.process.args();
     defer args.deinit();
     if (!args.skip()) return error.InvalidArguments;
