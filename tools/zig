@@ -8,6 +8,12 @@ else
     compiler=$(command -v zig) || { echo 'Install Zig 0.15.2, or run tools/bootstrap' >&2; exit 1; }
 fi
 test "$("$compiler" version)" = 0.15.2 || { echo 'Expected Zig 0.15.2' >&2; exit 1; }
+# Zig 0.15.2 looks for arm64-macos in the SDK's libSystem.tbd. The macOS 27 SDK lists only
+# arm64e, so native links fail. Hide the SDK and link the libSystem stub bundled with Zig.
+# The node uses no other system library.
+if [[ "$(uname -s)" = Darwin ]]; then
+    export DEVELOPER_DIR=/var/empty
+fi
 export ZIG_GLOBAL_CACHE_DIR="$root/.lab/global"
 export ZIG_LOCAL_CACHE_DIR="$root/.zig-cache"
 exec "$compiler" "$@"
