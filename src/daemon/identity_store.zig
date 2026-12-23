@@ -1,7 +1,8 @@
-//! Daemon identity on Linux. Only this I/O boundary reads the long-lived seed.
+//! Daemon identity on disk. Only this I/O boundary reads the long-lived seed.
 //! Keep the journal and identity in a private directory. The checksum detects
 //! accidental damage. A local user who can replace files can replace a key.
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const p = std.posix;
 const journal = @import("../storage/root.zig").journal;
@@ -89,6 +90,22 @@ fn install(dir: Dir, path: [:0]const u8, binding: Binding, random: std.Random) !
     try file.writeAll(&raw);
     try check_file(file);
     try file.sync();
+    try publish(dir, temp, path);
+    try p.fsync(dir.fd);
+}
+
+/// Give the complete record its final name. Both paths are atomic and refuse to replace a key.
+/// Without renameat2, a crash before the unlink leaves two links. check_file then rejects the key.
+fn publish(dir: Dir, temp: [:0]const u8, path: [:0]const u8) !void {
+    assert(temp.len > 0);
+    assert(!std.mem.eql(u8, temp, path));
+    if (builtin.os.tag != .linux) {
+        p.linkatZ(dir.fd, temp, dir.fd, path, 0) catch |err| switch (err) {
+            error.PathAlreadyExists => return error.KeyAlreadyExists,
+            else => return err,
+        };
+        return dir.deleteFileZ(temp);
+    }
     const rc = std.os.linux.renameat2(dir.fd, temp.ptr, dir.fd, path.ptr, no_replace);
     switch (p.errno(rc)) {
         .SUCCESS => {},
@@ -96,7 +113,6 @@ fn install(dir: Dir, path: [:0]const u8, binding: Binding, random: std.Random) !
         else => |err| return p.unexpectedErrno(err),
     }
     assert(rc == 0);
-    try p.fsync(dir.fd);
 }
 
 /// Caller supplies a cryptographic RNG in production and wipes the output after use.
