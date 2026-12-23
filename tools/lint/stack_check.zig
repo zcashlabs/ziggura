@@ -13,6 +13,7 @@ const Config = struct {
     executable: []const u8 = "",
     tests: bool = false,
     limit: ?u64 = null,
+    lab: bool = false,
     project_limit: ?u64 = null,
 };
 
@@ -29,6 +30,8 @@ fn parse_args(alloc: std.mem.Allocator) !Config {
         } else if (std.mem.eql(u8, arg, "--limit")) {
             const val = args.next() orelse return error.InvalidArguments;
             cfg.limit = try std.fmt.parseUnsigned(u64, val, 10);
+        } else if (std.mem.eql(u8, arg, "--lab")) {
+            cfg.lab = true;
         } else if (std.mem.eql(u8, arg, "--project-limit")) {
             const val = args.next() orelse return error.InvalidArguments;
             cfg.project_limit = try std.fmt.parseUnsigned(u64, val, 10);
@@ -216,7 +219,7 @@ pub fn main() !void {
     const cfg = try parse_args(alloc);
     const limit = cfg.limit orelse (@as(u64, if (cfg.tests) 1024 else 512) * 1024);
     const project_limit = cfg.project_limit orelse (@as(u64, if (cfg.tests) 1024 else 192) * 1024);
-    const root_prefix = if (cfg.tests) "tests.test" else "cli.root.";
+    const root_prefix = if (cfg.tests) "tests.test" else if (cfg.lab) "lab.root." else "cli.root.";
 
     try check_elf_x86_64(cfg.executable);
     var entries = try collect_frames(alloc, cfg.executable);

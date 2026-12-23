@@ -197,7 +197,7 @@ pub fn main() !void {
     print("\n=== Stack Frame Check (x86_64 Linux Debug) ===\n", .{});
     if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) {
         try run_inherit(alloc, &.{ "tools/zig", "build", "stack-check", "--", dbg_bin });
-        try run_inherit(alloc, &.{ "tools/zig", "build", "stack-check", "--", dbg_lab });
+        try run_inherit(alloc, &.{ "tools/zig", "build", "stack-check", "--", "--lab", dbg_lab });
         const debug_tests = ".lab/check-debug/tests";
         const emit_arg = try std.fmt.allocPrint(alloc, "-femit-bin={s}", .{debug_tests});
         defer alloc.free(emit_arg);
