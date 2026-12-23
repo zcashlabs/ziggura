@@ -8,7 +8,7 @@
 //!   (May 2021), Sections 5, 6, 7, and Appendix A, and ACK frame semantics
 //!   follow IETF RFC 9000 (May 2021), Sections 12.3, 13.2, 18.2, and 19.3
 //!   (IETF Trust Legal Provisions / Simplified BSD License).
-//! - Reuses `quic_wire_frame.zig` (`PacketSpace`, `AckFrame`, `AckRange`,
+//! - Reuses `wire/frame.zig` (`PacketSpace`, `AckFrame`, `AckRange`,
 //!   `max_ack_ranges`) directly for wire-compatible ACK frames.
 //! - Zero sockets, zero packet encryption, zero heap allocation, no recursion;
 //!   explicit monotonic microsecond timestamps and fixed compile-time bounds.

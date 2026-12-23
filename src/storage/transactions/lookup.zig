@@ -37,25 +37,6 @@ const catalog = @import("../catalog.zig");
 const block_tx = @import("../../consensus/root.zig").block_transaction;
 const v7 = @import("../../chain/root.zig").v7;
 
-pub const window = @import("window.zig");
-pub const Window = window.Window;
-pub const WindowLimits = window.Limits;
-pub const WindowConfig = window.Config;
-pub const WindowMemory = window.Memory;
-pub const WindowStats = window.Stats;
-pub const LookupResult = window.LookupResult;
-pub const RawLookupResult = window.RawLookupResult;
-pub const SpendLookupResult = window.SpendLookupResult;
-pub const SpendRawLookupResult = window.SpendRawLookupResult;
-pub const AppendOutcome = window.AppendOutcome;
-pub const SyncOutcome = window.SyncOutcome;
-pub const scan_block_for_tx = window.scan_block_for_tx;
-pub const scan_block_for_wtx = window.scan_block_for_wtx;
-pub const scan_block_for_spend = window.scan_block_for_spend;
-pub const scan_block_for_tx_from = window.scan_block_for_tx_from;
-pub const scan_block_for_wtx_from = window.scan_block_for_wtx_from;
-pub const scan_block_for_spend_from = window.scan_block_for_spend_from;
-
 /// Explicit fail-closed error set for transaction indexing, rollback, and catalog lookups.
 pub const Error = catalog.Error || error{
     InvalidConfig,

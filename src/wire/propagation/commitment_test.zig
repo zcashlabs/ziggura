@@ -1,4 +1,4 @@
-//! Known-answer, boundary, negative, property, and real-block tests for `bp_commitment.zig`.
+//! Known-answer, boundary, negative, property, and real-block tests for `commitment.zig`.
 //!
 //! Provenance:
 //! - Test scenarios mirror `../zakura/crates/zakura-network/src/zakura/bpv1/tests.rs`

@@ -25,7 +25,7 @@
 //!     retransmission on loss, PTO probing, encryption-level discard) follow IETF RFC 9000
 //!     (§7.5, §13.3, §19.6), RFC 9001 (§4.1, §4.9), and RFC 9002 (§6.2.4), May 2021
 //!     (IETF Trust Legal Provisions / Simplified BSD License).
-//!   - Wire framing uses `quic_wire_frame.zig` / `quic_wire_varint.zig`; inbound reassembly
+//!   - Wire framing uses `wire/frame.zig` / `wire/varint.zig`; inbound reassembly
 //!     uses `reassembly.zig`; deterministic test schedules use `seed.zig` (SplitMix64,
 //!     Steele et al. 2014, public domain / CC0). Clean-room Zig implementation for `ziggura`.
 

@@ -13,11 +13,7 @@ const rpc_client = @import("../daemon/root.zig").rpc_client;
 const print = @import("io.zig").print;
 const session = @import("session.zig");
 
-const reserve_flags: p.MAP = blk: {
-    var flags: p.MAP = .{ .TYPE = .PRIVATE, .ANONYMOUS = true };
-    if (@hasField(p.MAP, "NORESERVE")) flags.NORESERVE = true;
-    break :blk flags;
-};
+const reserve_flags = @import("../common/root.zig").memory.reserve_flags;
 
 const resp_bytes: usize = 6 * 1024 * 1024;
 const submit_bytes: usize = 4 * 1024 * 1024 + 256;
@@ -29,7 +25,6 @@ const gbt_request =
     "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getblocktemplate\",\"params\":[{}]}";
 
 comptime {
-    assert(reserve_flags.TYPE == .PRIVATE and reserve_flags.ANONYMOUS);
     assert(submit_bytes > 2 * c.max_block);
     assert(max_miner_workers >= 1 and max_miner_workers <= 32);
 }

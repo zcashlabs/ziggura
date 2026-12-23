@@ -1,6 +1,6 @@
 //! Server-side TLS 1.3 over QUIC handshake message codecs for Zakura `p2p-v2/5`.
 //!
-//! Complements `quic_tls_wire.zig` without modifying existing modules, providing zero-heap,
+//! Complements `wire.zig` without modifying existing modules, providing zero-heap,
 //! fail-closed decoders for `ClientHello` and client RFC 7250 `Certificate` messages, and
 //! encoders for `ServerHello`, `EncryptedExtensions`, and `CertificateRequest`.
 //!

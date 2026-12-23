@@ -485,7 +485,7 @@ pub const Lab = struct {
             buf,
             st.now_us,
         ) catch |err| {
-            // Corrupted pre-accept datagrams are ignored just like `udp_serve.zig`.
+            // Corrupted pre-accept datagrams are ignored just like `daemon/udp/serve.zig`.
             if (a.delivery.corrupted) return;
             return err;
         };

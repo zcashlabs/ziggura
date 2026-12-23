@@ -1,7 +1,7 @@
 //! Pure QUIC `StreamMux` multiplexer adapter for Zakura P2P v2 (`p2p-v2/5`) transaction relay.
 //!
 //! Integrates `src/p2p/v2/relay/root.zig` into a shared `*quic_streams.StreamMux` alongside
-//! `v2_link.zig`
+//! `p2p/v2/link/root.zig`
 //! and validates inbound candidate transactions through `service.Service(Host)` (`svc.submit`,
 //! `svc.refresh`, `svc.pending.pool`, `svc.lookup`), tracking chain tip changes and forks.
 //!

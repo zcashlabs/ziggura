@@ -1,5 +1,5 @@
-//! Comprehensive verification tests for `v7_ledger.zig`, `v7_ledger_pq.zig`, and
-//! `v7_ledger_auth.zig`.
+//! Comprehensive verification tests for `state/v7/ledger.zig`, `state/v7/post_quantum.zig`, and
+//! `state/v7/authorization.zig`.
 //!
 //! Covers:
 //! - ZIP 273 PQ script VM rules (minimal pushes, forbidden opcodes in unexecuted branches,

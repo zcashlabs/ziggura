@@ -1,4 +1,4 @@
-//! Deterministic tests for `v2_relay_link.zig` and `v2_relay_link_mux.zig`.
+//! Deterministic tests for `link.zig` and `link_mux.zig`.
 //!
 //! Exercises actual `quic_streams.StreamMux` wire frame exchange (zero UDP/OS sockets),
 //! Trial (`admission.Workspace` + `txpool.Pool` + `tx_lookup.QueryIndex`) validation,

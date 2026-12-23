@@ -13,7 +13,7 @@
 //!   follows stock Zakura `handler/service_session.rs` (MIT OR Apache-2.0) and
 //!   `src/wire/v2/codec.zig`.
 //! - Clean-room TigerStyle Zig: zero heap allocation, zero recursion, zero I/O, zero-copy views
-//!   over caller-provided frame buffers, and no cyclic dependency on `bp_commitment.zig`.
+//!   over caller-provided frame buffers, and no cyclic dependency on `commitment.zig`.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -373,7 +373,7 @@ pub const HashListView = struct {
     }
 };
 
-/// Zero-copy wire view of `CoinbaseBinding` (avoids cyclic dependency on `bp_commitment.zig`).
+/// Zero-copy wire view of `CoinbaseBinding` (avoids cyclic dependency on `commitment.zig`).
 pub const CoinbaseBindingView = struct {
     coinbase: []const u8,
     txid_siblings: HashListView = .{},

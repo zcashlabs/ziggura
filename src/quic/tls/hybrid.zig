@@ -1,6 +1,7 @@
 //! Hybrid `X25519MLKEM1024` (`0xFE24`) key exchange composition for Zakura `p2p-v2/5` (`TLS-9`).
 //!
-//! Composes native FIPS 203 ML-KEM-1024 (`mlkem.zig`) with `std.crypto.dh.X25519` using the
+//! Composes native FIPS 203 ML-KEM-1024 (`crypto/mlkem/root.zig`) with
+//! `std.crypto.dh.X25519` using the
 //! concatenation layout mandated by `zakura-quic` v3.0.0:
 //! - Client key share (1,600 bytes): `mlkem1024_ek (1568 B) || x25519_pk (32 B)`
 //! - Server key share (1,600 bytes): `mlkem1024_ct (1568 B) || x25519_pk (32 B)`

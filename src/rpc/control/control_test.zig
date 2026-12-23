@@ -24,6 +24,7 @@ const ledger = @import("../../state/root.zig").ledger;
 const node = @import("../../node/root.zig").host;
 const journal = @import("../../storage/root.zig").journal;
 const tx_lookup = @import("../../storage/root.zig").tx_lookup;
+const tx_window = @import("../../storage/root.zig").tx_window;
 const tx_archive = @import("../../storage/root.zig").tx_archive;
 const txpool = @import("../../mempool/root.zig").pool;
 const v7 = @import("../../chain/root.zig").v7;
@@ -1052,7 +1053,7 @@ test "getchaintxstats with windowed tx_lookup bank rejects stale and high out-of
     );
 }
 
-const TinyWinMem = tx_lookup.WindowMemory(.{
+const TinyWinMem = tx_window.Memory(.{
     .per_bank = .{
         .blocks = 3,
         .entries = 32,
@@ -1060,7 +1061,7 @@ const TinyWinMem = tx_lookup.WindowMemory(.{
     },
 });
 
-test "two-bank tx_lookup.Window getblockstats and getchaintxstats across bank rotations" {
+test "two-bank tx_window.Window getblockstats and getchaintxstats across bank rotations" {
     const work = try testing.allocator.create(ctrl.Workspace);
     defer testing.allocator.destroy(work);
     work.init();

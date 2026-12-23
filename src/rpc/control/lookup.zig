@@ -4,6 +4,7 @@ const assert = std.debug.assert;
 const c = @import("../../common/root.zig").codec;
 const catalog = @import("../../storage/root.zig").catalog;
 const tx_lookup = @import("../../storage/root.zig").tx_lookup;
+const tx_window = @import("../../storage/root.zig").tx_window;
 const tx_archive = @import("../../storage/root.zig").tx_archive;
 const Error = @import("types.zig").Error;
 
@@ -15,7 +16,7 @@ pub const TxCountPair = struct {
 pub const LookupView = union(enum) {
     none,
     single: *const tx_lookup.Index,
-    window: *const tx_lookup.Window,
+    window: *const tx_window.Window,
     archive: *const tx_archive.Archive,
 
     pub fn from_index(opt: ?*const tx_lookup.Index) LookupView {
@@ -24,7 +25,7 @@ pub const LookupView = union(enum) {
         return view;
     }
 
-    pub fn from_window(opt: ?*const tx_lookup.Window) LookupView {
+    pub fn from_window(opt: ?*const tx_window.Window) LookupView {
         const view: LookupView = if (opt) |p| .{ .window = p } else .none;
         assert((view == .none) == (opt == null));
         return view;
@@ -227,7 +228,7 @@ fn single_cumulative_counts(
 
 fn window_cumulative_counts(
     cat: *const catalog.Catalog,
-    win: *const tx_lookup.Window,
+    win: *const tx_window.Window,
     final_height: u32,
     start_height: u32,
 ) Error!?TxCountPair {
@@ -243,7 +244,7 @@ fn window_cumulative_counts(
 
 fn window_cumulative_at(
     cat: *const catalog.Catalog,
-    win: *const tx_lookup.Window,
+    win: *const tx_window.Window,
     height: u32,
 ) Error!u64 {
     assert(win.is_complete());
@@ -266,7 +267,7 @@ fn window_cumulative_at(
     return @as(u64, older.entry_count) + span.entry_start + span.entry_count;
 }
 
-fn check_window_sync(cat: *const catalog.Catalog, win: *const tx_lookup.Window) Error!void {
+fn check_window_sync(cat: *const catalog.Catalog, win: *const tx_window.Window) Error!void {
     assert(cat.height < cat.entries.len);
     const newer = &win.banks[win.newer_side];
     const older = &win.banks[win.newer_side ^ 1];

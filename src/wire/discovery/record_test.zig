@@ -1,4 +1,4 @@
-//! Known-answer, adversarial, boundary, and seeded property tests for `discovery_record.zig`.
+//! Known-answer, adversarial, boundary, and seeded property tests for `record.zig`.
 //!
 //! Includes the independent cross-implementation KAT vector from Zakura's `record_kat.json`
 //! (MIT OR Apache-2.0; produced with Python `cryptography` 41.0.7, `hashlib`, and RustCrypto

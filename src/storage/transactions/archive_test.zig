@@ -1,4 +1,4 @@
-//! Deterministic tests for `tx_archive.zig`:
+//! Deterministic tests for `archive.zig`:
 //! - Production virtual-scale layout math, bind/overlap checks, and zero-RSS tail guarantee.
 //! - Real Mainnet blocks `0..=9` (`testdata/main-*.bin`) and `append_from_window` parity.
 //! - Real Mainnet `fixtures/nu7.zref` (401 NU6.3/NU7 blocks loaded at runtime in tests only).
@@ -20,6 +20,7 @@ const reference = @import("../../testing/root.zig").reference;
 const block_tx = @import("../../consensus/root.zig").block_transaction;
 const v7 = @import("../../chain/root.zig").v7;
 const tx_lookup = @import("lookup.zig");
+const tx_window = @import("window.zig");
 const archive = @import("archive.zig");
 const Random = @import("../../common/root.zig").seed.Random;
 
@@ -136,9 +137,9 @@ fn oracle_lookup(cat: *const catalog.Catalog, txid: c.Hash, auth_opt: ?c.Hash) !
     for (0..cat.height + 1) |i| {
         const h = cat.height - @as(u32, @intCast(i));
         const hit = if (auth_opt) |auth|
-            try tx_lookup.scan_block_for_wtx(cat, h, txid, auth)
+            try tx_window.scan_block_for_wtx(cat, h, txid, auth)
         else
-            try tx_lookup.scan_block_for_tx(cat, h, txid);
+            try tx_window.scan_block_for_tx(cat, h, txid);
         if (hit) |found| return found;
     }
     return null;
@@ -272,7 +273,7 @@ test "tx_archive: Mainnet blocks 0..9 exact lookup and append_from_window parity
     try arch_a.rebuild_from_catalog(&cat);
     arch_a.check_invariants();
 
-    const WinMem = tx_lookup.WindowMemory(.{
+    const WinMem = tx_window.Memory(.{
         .per_bank = .{ .blocks = 16, .entries = 64, .slots = 128 },
     });
     var win_mem: WinMem = undefined;

@@ -11,6 +11,7 @@ const funding = @import("../../consensus/root.zig").funding;
 const catalog = @import("../../storage/root.zig").catalog;
 const ledger = @import("../../state/root.zig").ledger;
 const tx_lookup = @import("../../storage/root.zig").tx_lookup;
+const tx_window = @import("../../storage/root.zig").tx_window;
 const tx_archive = @import("../../storage/root.zig").tx_archive;
 const modern_regtest = @import("../../state/root.zig").modern_regtest;
 const block_tx = @import("../../consensus/root.zig").block_transaction;
@@ -42,13 +43,13 @@ pub fn compute_block_stats(
     return compute_block_stats_view(work, cat, head, LookupView.from_index(lookup), target);
 }
 
-/// Computes deterministic per-block statistics using a two-bank `tx_lookup.Window` (such as
+/// Computes deterministic per-block statistics using a two-bank `tx_window.Window` (such as
 /// `QueryIndex.window`), checking both `newer` and `older` banks for legacy prevout resolution.
 pub fn compute_block_stats_window(
     work: *Workspace,
     cat: *const catalog.Catalog,
     head: *const ledger.State,
-    lookup: ?*const tx_lookup.Window,
+    lookup: ?*const tx_window.Window,
     target: rpc.BlockRef,
 ) Error!BlockStats {
     return compute_block_stats_view(work, cat, head, LookupView.from_window(lookup), target);
@@ -400,12 +401,12 @@ pub fn encode_block_stats(
     return block_json.encode(&stats, params.filter_mask, dst);
 }
 
-/// Encodes `getblockstats` (two-bank `tx_lookup.Window`) as canonical server JSON into `dst`.
+/// Encodes `getblockstats` (two-bank `tx_window.Window`) as canonical server JSON into `dst`.
 pub fn encode_block_stats_window(
     work: *Workspace,
     cat: *const catalog.Catalog,
     head: *const ledger.State,
-    lookup: ?*const tx_lookup.Window,
+    lookup: ?*const tx_window.Window,
     params: GetBlockStatsParams,
     dst: []u8,
 ) Error![]const u8 {

@@ -1,5 +1,5 @@
 //! Deterministic boundary, stock-policy vector, negative, and seeded property tests for
-//! `bp_seeds.zig` against stock Zakura BPv1 §7 / `proposer.rs` invariants.
+//! `seeds.zig` against stock Zakura BPv1 §7 / `proposer.rs` invariants.
 
 const std = @import("std");
 const assert = std.debug.assert;

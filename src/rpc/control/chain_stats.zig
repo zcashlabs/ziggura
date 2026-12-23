@@ -6,6 +6,7 @@ const c = @import("../../common/root.zig").codec;
 const block = @import("../../consensus/root.zig").block;
 const catalog = @import("../../storage/root.zig").catalog;
 const tx_lookup = @import("../../storage/root.zig").tx_lookup;
+const tx_window = @import("../../storage/root.zig").tx_window;
 const tx_archive = @import("../../storage/root.zig").tx_archive;
 const json = @import("../wire/json.zig");
 const max_txstats_window = types.max_txstats_window;
@@ -41,13 +42,13 @@ pub fn compute_chain_tx_stats(
     return compute_chain_tx_stats_view(cat, LookupView.from_index(lookup), params);
 }
 
-/// Computes exact chain transaction counts using a two-bank `tx_lookup.Window` (such as
+/// Computes exact chain transaction counts using a two-bank `tx_window.Window` (such as
 /// `QueryIndex.window`), supporting O(1) prefix counts across both banks when complete from
 /// genesis, bounded catalog fallback when `final_height <= max_txstats_window`, and fail-closed
 /// `error.IndexOutOfSync` otherwise (never reporting bank-relative counts as cumulative `txcount`).
 pub fn compute_chain_tx_stats_window(
     cat: *const catalog.Catalog,
-    lookup: ?*const tx_lookup.Window,
+    lookup: ?*const tx_window.Window,
     params: GetChainTxStatsParams,
 ) Error!ChainTxStats {
     return compute_chain_tx_stats_view(cat, LookupView.from_window(lookup), params);
@@ -140,10 +141,10 @@ pub fn encode_chain_tx_stats(
     return encode_computed_chain_tx_stats(&stats, dst);
 }
 
-/// Encodes `getchaintxstats` (two-bank `tx_lookup.Window`) as canonical server JSON into `dst`.
+/// Encodes `getchaintxstats` (two-bank `tx_window.Window`) as canonical server JSON into `dst`.
 pub fn encode_chain_tx_stats_window(
     cat: *const catalog.Catalog,
-    lookup: ?*const tx_lookup.Window,
+    lookup: ?*const tx_window.Window,
     params: GetChainTxStatsParams,
     dst: []u8,
 ) Error![]const u8 {

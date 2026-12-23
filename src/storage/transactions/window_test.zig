@@ -1,4 +1,4 @@
-//! Deterministic tests for `tx_lookup_window.zig` and `tx_lookup.Index` tail rebuilds:
+//! Deterministic tests for `window.zig` and `tx_lookup.Index` tail rebuilds:
 //! - Tiny capacities (1-block, 2-block, tiny entry/slot/spend ceilings) verifying block-cap,
 //!   entry-cap, slot-load-cap, and spend-cap rotations without O(chain) work
 //! - Full historical coverage (`is_complete() == true`) across 1 and 2 banks transitioning to
@@ -27,10 +27,11 @@ const reference = @import("../../testing/root.zig").reference;
 const block_tx = @import("../../consensus/root.zig").block_transaction;
 const v7 = @import("../../chain/root.zig").v7;
 const tx_lookup = @import("lookup.zig");
+const tx_window = @import("window.zig");
 const Random = @import("../../common/root.zig").seed.Random;
 
-const Window = tx_lookup.Window;
-const WindowMemory = tx_lookup.WindowMemory;
+const Window = tx_window.Window;
+const WindowMemory = tx_window.Memory;
 
 fn build_v1_coinbase(buf: []u8, tag: u32, extra: u32) ![]const u8 {
     var w = c.Writer{ .bytes = buf };
@@ -201,9 +202,9 @@ test "tiny capacity block, entry, slot, and spend rotations with tri-state seman
     try testing.expect(win.is_empty());
     try testing.expect(!win.is_complete());
     // Empty window MUST report outside_window, NEVER absent!
-    try testing.expectEqual(tx_lookup.LookupResult.outside_window, win.lookup(@splat(1)));
+    try testing.expectEqual(tx_window.LookupResult.outside_window, win.lookup(@splat(1)));
     try testing.expectEqual(
-        tx_lookup.SpendLookupResult.outside_window,
+        tx_window.SpendLookupResult.outside_window,
         win.lookup_spend(.{ .hash = @splat(1), .index = 0 }),
     );
 
@@ -218,9 +219,9 @@ test "tiny capacity block, entry, slot, and spend rotations with tri-state seman
     var gr = try c.Reader.init(gen_p.transactions);
     txids[0] = (try block_tx.BlockTx.read(&gr)).ids().txid;
 
-    try testing.expectEqual(tx_lookup.AppendOutcome.appended, try win.append_from_catalog(&cat, 0));
+    try testing.expectEqual(tx_window.AppendOutcome.appended, try win.append_from_catalog(&cat, 0));
     try testing.expect(win.is_complete());
-    try testing.expectEqual(tx_lookup.LookupResult.absent, win.lookup(@splat(0xee)));
+    try testing.expectEqual(tx_window.LookupResult.absent, win.lookup(@splat(0xee)));
 
     var cb_buf: [128]u8 = undefined;
     var sp_buf: [256]u8 = undefined;
@@ -239,19 +240,19 @@ test "tiny capacity block, entry, slot, and spend rotations with tri-state seman
         const outcome = try win.append_from_catalog(&cat, h);
         win.check_invariants();
         if (h == 2 or h == 4 or h == 6) {
-            try testing.expectEqual(tx_lookup.AppendOutcome.rotated, outcome);
+            try testing.expectEqual(tx_window.AppendOutcome.rotated, outcome);
         } else {
-            try testing.expectEqual(tx_lookup.AppendOutcome.appended, outcome);
+            try testing.expectEqual(tx_window.AppendOutcome.appended, outcome);
         }
         if (h <= 3) {
             try testing.expect(win.is_complete());
             try testing.expectEqual(@as(u32, 0), win.base_height());
-            try testing.expectEqual(tx_lookup.LookupResult.absent, win.lookup(@splat(0xee)));
+            try testing.expectEqual(tx_window.LookupResult.absent, win.lookup(@splat(0xee)));
         } else {
             try testing.expect(!win.is_complete());
             try testing.expect(win.base_height() > 0);
             try testing.expectEqual(
-                tx_lookup.LookupResult.outside_window,
+                tx_window.LookupResult.outside_window,
                 win.lookup(@splat(0xee)),
             );
         }
@@ -275,10 +276,10 @@ test "tiny capacity block, entry, slot, and spend rotations with tri-state seman
         try testing.expectEqual(@as(u32, @intCast(h)), sp_hit.found.spender.height);
     }
     for (0..4) |h| {
-        try testing.expectEqual(tx_lookup.LookupResult.outside_window, win.lookup(txids[h]));
+        try testing.expectEqual(tx_window.LookupResult.outside_window, win.lookup(txids[h]));
         if (h > 0) {
             try testing.expectEqual(
-                tx_lookup.SpendLookupResult.outside_window,
+                tx_window.SpendLookupResult.outside_window,
                 win.lookup_spend(spend_ops[h]),
             );
         }
@@ -293,31 +294,31 @@ test "tiny capacity block, entry, slot, and spend rotations with tri-state seman
 
     // Bounded fallback obeys exact budget and returns .absent ONLY when hitting genesis!
     try testing.expectEqual(
-        tx_lookup.RawLookupResult.outside_window,
+        tx_window.RawLookupResult.outside_window,
         try win.lookup_raw_with_fallback(&cat, txids[1], 2), // scans 3, 2 only
     );
     const fb1 = try win.lookup_raw_with_fallback(&cat, txids[1], 3); // scans 3, 2, 1 -> found!
     try testing.expect(fb1 == .found);
     try testing.expectEqual(@as(u32, 1), fb1.found.location.height);
     try testing.expectEqual(
-        tx_lookup.RawLookupResult.outside_window,
+        tx_window.RawLookupResult.outside_window,
         try win.lookup_raw_with_fallback(&cat, @splat(0xfe), 3), // budget 3 < base 4
     );
     try testing.expectEqual(
-        tx_lookup.RawLookupResult.absent,
+        tx_window.RawLookupResult.absent,
         try win.lookup_raw_with_fallback(&cat, @splat(0xfe), 4), // reached height 0 -> absent!
     );
 
     // Spend fallback obeys exact same budget rules!
     try testing.expectEqual(
-        tx_lookup.SpendLookupResult.outside_window,
+        tx_window.SpendLookupResult.outside_window,
         try win.lookup_spend_with_fallback(&cat, spend_ops[1], 2),
     );
     const sp_fb = try win.lookup_spend_with_fallback(&cat, spend_ops[1], 3);
     try testing.expect(sp_fb == .found);
     try testing.expectEqual(@as(u32, 1), sp_fb.found.spender.height);
     try testing.expectEqual(
-        tx_lookup.SpendLookupResult.absent,
+        tx_window.SpendLookupResult.absent,
         try win.lookup_spend_with_fallback(&cat, .{ .hash = @splat(0xfe), .index = 0 }, 4),
     );
 
@@ -386,7 +387,7 @@ test "duplicate txid, shadowed wtx auth, spend shadowing, and unwind across bank
     const raw2 = try build_regtest_block(&blk_buf, cat.tip(), 2002, &.{ cb2, v5_b });
     const p2 = try block.Parsed.parse(raw2, .regtest);
     cat.publish(&p2, raw2);
-    try testing.expectEqual(tx_lookup.AppendOutcome.rotated, try win.append_from_catalog(&cat, 2));
+    try testing.expectEqual(tx_window.AppendOutcome.rotated, try win.append_from_catalog(&cat, 2));
 
     // Height 3 (still in newer): intra-block duplicate v5_a followed by v5_b -> tx_index 2 wins!
     const cb3 = try build_v1_coinbase(&cb_buf, 3, 0);
@@ -402,7 +403,7 @@ test "duplicate txid, shadowed wtx auth, spend shadowing, and unwind across bank
     try testing.expectEqual(@as(u32, 2), top.tx_index);
     // lookup_wtx for shadowed ids_a.auth MUST return .absent (NOT leak older height 1!).
     try testing.expectEqual(
-        tx_lookup.LookupResult.absent,
+        tx_window.LookupResult.absent,
         win.lookup_wtx(ids_a.txid, ids_a.auth),
     );
     try testing.expectEqual(@as(u32, 3), win.lookup_wtx(ids_b.txid, ids_b.auth).found.height);
@@ -430,8 +431,8 @@ test "duplicate txid, shadowed wtx auth, spend shadowing, and unwind across bank
 
     // Unwind to height 0 -> tx and spend both gone (and complete => .absent!).
     try win.unwind_to(0);
-    try testing.expectEqual(tx_lookup.LookupResult.absent, win.lookup(ids_a.txid));
-    try testing.expectEqual(tx_lookup.SpendLookupResult.absent, win.lookup_spend(shared_prev));
+    try testing.expectEqual(tx_window.LookupResult.absent, win.lookup(ids_a.txid));
+    try testing.expectEqual(tx_window.SpendLookupResult.absent, win.lookup_spend(shared_prev));
 }
 
 test "sync_from_catalog covers linear, shallow/deep reorg, large jump, and negative errors" {
@@ -449,15 +450,15 @@ test "sync_from_catalog covers linear, shallow/deep reorg, large jump, and negat
     var blk_buf: [512]u8 = undefined;
 
     // Initial empty sync -> rebuilt_tail (height 0, complete).
-    try testing.expectEqual(tx_lookup.SyncOutcome.rebuilt_tail, try win.sync_from_catalog(&cat));
-    try testing.expectEqual(tx_lookup.SyncOutcome.up_to_date, try win.sync_from_catalog(&cat));
+    try testing.expectEqual(tx_window.SyncOutcome.rebuilt_tail, try win.sync_from_catalog(&cat));
+    try testing.expectEqual(tx_window.SyncOutcome.up_to_date, try win.sync_from_catalog(&cat));
     // Spend index disabled -> .disabled.
     try testing.expectEqual(
-        tx_lookup.SpendLookupResult.disabled,
+        tx_window.SpendLookupResult.disabled,
         win.lookup_spend(.{ .hash = @splat(1), .index = 0 }),
     );
     try testing.expectEqual(
-        tx_lookup.SpendLookupResult.disabled,
+        tx_window.SpendLookupResult.disabled,
         try win.lookup_spend_with_fallback(&cat, .{ .hash = @splat(1), .index = 0 }, 10),
     );
 
@@ -514,12 +515,12 @@ test "sync_from_catalog covers linear, shallow/deep reorg, large jump, and negat
 
     // Pure unwind inside window (rewind catalog to 5 without extending).
     cat.rewind(5);
-    try testing.expectEqual(tx_lookup.SyncOutcome.unwound, try win.sync_from_catalog(&cat));
+    try testing.expectEqual(tx_window.SyncOutcome.unwound, try win.sync_from_catalog(&cat));
     try testing.expectEqual(@as(u32, 5), win.tip_height().?);
 
     // Deep reorg BELOW window (rewind catalog to 1 < base_height 4): triggers rebuilt_tail!
     cat.rewind(1);
-    try testing.expectEqual(tx_lookup.SyncOutcome.rebuilt_tail, try win.sync_from_catalog(&cat));
+    try testing.expectEqual(tx_window.SyncOutcome.rebuilt_tail, try win.sync_from_catalog(&cat));
     try testing.expect(win.is_complete());
     try testing.expectEqual(@as(u32, 0), win.base_height());
     try testing.expectEqual(@as(u32, 1), win.tip_height().?);
@@ -532,7 +533,7 @@ test "sync_from_catalog covers linear, shallow/deep reorg, large jump, and negat
         const p = try block.Parsed.parse(raw, .regtest);
         cat.publish(&p, raw);
     }
-    try testing.expectEqual(tx_lookup.SyncOutcome.rebuilt_tail, try win.sync_from_catalog(&cat));
+    try testing.expectEqual(tx_window.SyncOutcome.rebuilt_tail, try win.sync_from_catalog(&cat));
     try testing.expectEqual(@as(u32, 4), win.base_height());
     try testing.expectEqual(@as(u32, 7), win.tip_height().?);
     try testing.expectEqual(@as(u32, 4), win.block_count());
@@ -593,7 +594,7 @@ test "mapped catalog u64 offsets, v7 fallback scan, and Mainnet-scale 2^24 O(win
     try win.rebuild_tail_from_catalog(&cat);
     try testing.expectEqual(@as(u32, 3), win.base_height());
     try testing.expectEqual(@as(u32, 4), win.tip_height().?);
-    try testing.expectEqual(tx_lookup.LookupResult.outside_window, win.lookup(v7_ids.txid));
+    try testing.expectEqual(tx_window.LookupResult.outside_window, win.lookup(v7_ids.txid));
 
     // Explicit fallback scans mapped catalog block 1 and recovers v7 tx + BOTH legacy & PQ spends!
     const found_v7 = try win.lookup_wtx_raw_with_fallback(&cat, v7_ids.txid, v7_ids.auth, 4);
@@ -776,9 +777,9 @@ test "real 401-block Mainnet fixtures/nu7.zref streamed through tiny sliding Win
     try testing.expectEqual(reference.last, win.tip_height().?);
 
     // First block's coinbase was evicted -> MUST be .outside_window, NEVER .absent!
-    try testing.expectEqual(tx_lookup.LookupResult.outside_window, win.lookup(first_txid));
+    try testing.expectEqual(tx_window.LookupResult.outside_window, win.lookup(first_txid));
     // Explicit single-block fallback recovers first block's coinbase from source!
-    const fb_first = (try tx_lookup.scan_block_for_tx_from(source, reference.first, first_txid)).?;
+    const fb_first = (try tx_window.scan_block_for_tx_from(source, reference.first, first_txid)).?;
     try testing.expectEqual(reference.first, fb_first.location.height);
 
     // Tip block tx & raw bytes match source exactly!
@@ -875,7 +876,7 @@ test "seeded 300-step deterministic property oracle verifying Window vs full-his
         } else {
             // No-op idempotent sync check.
             try testing.expectEqual(
-                tx_lookup.SyncOutcome.up_to_date,
+                tx_window.SyncOutcome.up_to_date,
                 try win.sync_from_catalog(&cat),
             );
         }
@@ -913,7 +914,7 @@ test "seeded 300-step deterministic property oracle verifying Window vs full-his
                 try testing.expectEqual(exp.height, fb.found.location.height);
                 try testing.expectEqual(exp.auth, fb.found.location.auth);
             } else {
-                try testing.expectEqual(tx_lookup.RawLookupResult.absent, fb);
+                try testing.expectEqual(tx_window.RawLookupResult.absent, fb);
             }
 
             // Wtx fallback MUST match newest-wins shadowing!
@@ -928,10 +929,10 @@ test "seeded 300-step deterministic property oracle verifying Window vs full-his
                     try testing.expect(wfb == .found);
                     try testing.expectEqual(exp.height, wfb.found.location.height);
                 } else {
-                    try testing.expectEqual(tx_lookup.RawLookupResult.absent, wfb);
+                    try testing.expectEqual(tx_window.RawLookupResult.absent, wfb);
                 }
             } else {
-                try testing.expectEqual(tx_lookup.RawLookupResult.absent, wfb);
+                try testing.expectEqual(tx_window.RawLookupResult.absent, wfb);
             }
         }
 
@@ -945,7 +946,7 @@ test "seeded 300-step deterministic property oracle verifying Window vs full-his
                 try testing.expectEqual(exp.spender.tx_index, got_sp.found.spender.tx_index);
                 try testing.expectEqual(exp.input_index, got_sp.found.input_index);
             } else {
-                try testing.expectEqual(tx_lookup.SpendLookupResult.absent, got_sp);
+                try testing.expectEqual(tx_window.SpendLookupResult.absent, got_sp);
             }
         }
     }
@@ -955,7 +956,7 @@ fn oracle_find_tx(cat: *const catalog.Catalog, txid: c.Hash) !?tx_lookup.Locatio
     var h: u32 = cat.height + 1;
     while (h > 0) {
         h -= 1;
-        if (try tx_lookup.scan_block_for_tx(cat, h, txid)) |hit| return hit.location;
+        if (try tx_window.scan_block_for_tx(cat, h, txid)) |hit| return hit.location;
     }
     return null;
 }
@@ -964,7 +965,7 @@ fn oracle_find_spend(cat: *const catalog.Catalog, prev: tx.OutPoint) !?tx_lookup
     var h: u32 = cat.height + 1;
     while (h > 0) {
         h -= 1;
-        if (try tx_lookup.scan_block_for_spend(cat, h, prev)) |hit| return hit;
+        if (try tx_window.scan_block_for_spend(cat, h, prev)) |hit| return hit;
     }
     return null;
 }

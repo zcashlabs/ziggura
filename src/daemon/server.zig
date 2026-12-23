@@ -20,15 +20,7 @@ const datagram = @import("datagrams.zig");
 const streams = stream.connections + stream.clients;
 const max_wait_ms = 25;
 const driver = @import("../p2p/root.zig").driver;
-const reserve_flags: p.MAP = blk: {
-    var flags: p.MAP = .{ .TYPE = .PRIVATE, .ANONYMOUS = true };
-    if (@hasField(p.MAP, "NORESERVE")) flags.NORESERVE = true;
-    break :blk flags;
-};
-
-comptime {
-    assert(reserve_flags.TYPE == .PRIVATE and reserve_flags.ANONYMOUS);
-}
+const reserve_flags = @import("../common/root.zig").memory.reserve_flags;
 
 const endpoints = @import("../p2p/root.zig").endpoint;
 const Peer = @import("../p2p/root.zig").peer_book.Endpoint;

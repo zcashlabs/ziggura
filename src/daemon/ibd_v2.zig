@@ -52,14 +52,9 @@ pub const Seed = struct {
     node_id: [32]u8,
 };
 
-const reserve_flags: p.MAP = blk: {
-    var flags: p.MAP = .{ .TYPE = .PRIVATE, .ANONYMOUS = true };
-    if (@hasField(p.MAP, "NORESERVE")) flags.NORESERVE = true;
-    break :blk flags;
-};
+const reserve_flags = @import("../common/root.zig").memory.reserve_flags;
 
 comptime {
-    assert(reserve_flags.TYPE == .PRIVATE and reserve_flags.ANONYMOUS);
     assert(max_book >= max_peers);
     assert(keepalive_interval_us < handshake_timeout_us);
 }

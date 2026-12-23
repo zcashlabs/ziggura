@@ -7,7 +7,7 @@
 //! - Shrinking: bounded delta-debugging chunk removal + arg simplification preserving
 //!   exact `FailureClass` (Zeller & Hildebrandt 2002).
 //! - Regtest v4 block framing & MTP clamping: Zcash Protocol Specification (CC-BY-SA-4.0)
-//!   / local `src/node/regtest/root.zig`, `src/node/host.zig`, `src/storage/journal.zig`.
+//!   / local `src/node/regtest/candidate.zig`, `src/node/host.zig`, `src/storage/journal.zig`.
 //! - Clean-room Zig implementation for `ziggura`. Zero wall clock; one startup alloc.
 
 const std = @import("std");

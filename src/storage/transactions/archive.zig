@@ -13,7 +13,7 @@
 //!   from `fingerprint`, giving exact O(removed_txs) LIFO `unwind_to` while restoring shadowed
 //!   older duplicate `txid`s without rehashing or reading discarded blocks.
 //! - Every fingerprint match verifies the full 32-byte `txid` (and optional `auth` digest)
-//!   against `cat` via `tx_lookup.scan_block_for_tx` / `scan_block_for_wtx` (supporting
+//!   against `cat` via `tx_window.scan_block_for_tx` / `scan_block_for_wtx` (supporting
 //!   `.buffer`, `.mapped` `u64` offsets, `.staged`, v1..v6, and NU8 v7 blocks).
 //! - Bounded bucket walks (`max_chain_probes = 256`) fail closed with `error.ProbeLimit`
 //!   (never false negatives); stale or divergent catalogs fail closed (`error.CatalogMismatch`).
@@ -35,6 +35,7 @@ const block = @import("../../consensus/root.zig").block;
 const catalog = @import("../catalog.zig");
 const block_tx = @import("../../consensus/root.zig").block_transaction;
 const tx_lookup = @import("lookup.zig");
+const tx_window = @import("window.zig");
 
 /// Explicit fail-closed error set composing `tx_lookup.Error` with storage binding errors.
 pub const Error = tx_lookup.Error || error{ BufferTooSmall, OverlappingStorage };
@@ -345,12 +346,12 @@ pub const Archive = struct {
         assert(self.tip_height().? == height);
     }
 
-    /// Fast-path sequential append reusing `tx_lookup.Window.block_entry` txids without
+    /// Fast-path sequential append reusing `tx_window.Window.block_entry` txids without
     /// re-parsing transactions. Verifies header continuity against `cat`. Atomic.
     pub fn append_from_window(
         self: *Archive,
         cat: *const catalog.Catalog,
-        win: *const tx_lookup.Window,
+        win: *const tx_window.Window,
         height: u32,
     ) Error!void {
         if (height != self.block_count) return error.UnexpectedHeight;
@@ -628,9 +629,9 @@ pub const Archive = struct {
                     return error.CatalogMismatch;
                 }
                 const found = if (auth_opt) |auth|
-                    try tx_lookup.scan_block_for_wtx(cat, e.height, txid, auth)
+                    try tx_window.scan_block_for_wtx(cat, e.height, txid, auth)
                 else
-                    try tx_lookup.scan_block_for_tx(cat, e.height, txid);
+                    try tx_window.scan_block_for_tx(cat, e.height, txid);
                 if (found) |raw| {
                     assert(raw.location.height == e.height);
                     return raw;

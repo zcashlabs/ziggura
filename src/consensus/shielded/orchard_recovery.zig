@@ -30,7 +30,7 @@
 //!   v7 callers can call `verify_raw_actions(a.items, a.count, a.flags, pool)` and compare the
 //!   returned sum against `-view.deltas.ironwood`.
 //! - Halo 2 Action proofs, RedPallas spend-auth/binding signatures (`orchard_auth.zig`), anchor
-//!   history membership, nullifier uniqueness, commitment tree appends (`orchard_tree.zig`),
+//!   history membership, nullifier uniqueness, commitment tree appends (`trees/orchard.zig`),
 //!   shielded block budgets (`rules.Budget`), and subsidy/funding reconciliation (`funding.zig`).
 //!
 //! Core verification uses zero heap allocation, zero recursion, zero I/O, bounded loops, explicit
