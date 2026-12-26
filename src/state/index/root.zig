@@ -340,11 +340,9 @@ pub const Index = struct {
         assert(self.pending_live <= self.table.len);
     }
 
-    fn lookup_payload(self: *const Index, key: Key, overlay: bool) Error!?Payload {
-        assert(key[0] == 0 or key[0] == 8 or key[0] == 9);
-        const result = try self.locate(&key, overlay);
-        if (!result.found) return null;
-        const value = self.at(result.slot, overlay).value;
+    fn payload_at_slot(self: *const Index, slot: u32, overlay: bool) Payload {
+        assert(slot < self.table.len);
+        const value = self.at(slot, overlay).value;
         const end = value.start + value.size;
         assert(end <= if (overlay) self.pending_used else self.used);
         const bytes = if (end <= self.used)
@@ -353,6 +351,13 @@ pub const Index = struct {
             self.added_scripts[value.start - self.used .. end - self.used];
         assert(bytes.len == value.size);
         return .{ .value = value, .bytes = bytes };
+    }
+
+    fn lookup_payload(self: *const Index, key: Key, overlay: bool) Error!?Payload {
+        assert(key[0] == 0 or key[0] == 8 or key[0] == 9);
+        const result = try self.locate(&key, overlay);
+        if (!result.found) return null;
+        return self.payload_at_slot(result.slot, overlay);
     }
 
     pub fn insert(self: *Index, key: Key, coin: Coin) Error!void {
@@ -428,9 +433,16 @@ pub const Index = struct {
 
     pub fn spend(self: *Index, key: Key) Error!Coin {
         assert(self.state == .preparing);
-        const coin = try self.lookup(key, true);
+        assert(key[0] == 0 or key[0] == 9);
         const result = try self.locate(&key, true);
-        assert(result.found);
+        if (!result.found) return error.MissingCoin;
+        const found = self.payload_at_slot(result.slot, true);
+        const coin = Coin{
+            .amount = found.value.amount,
+            .height = found.value.height,
+            .coinbase = found.value.coinbase,
+            .script = found.bytes,
+        };
         try self.put(result.slot, .{ .tag = .erased });
         self.pending_live -= 1;
         return coin;

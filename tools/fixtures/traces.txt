@@ -35,14 +35,14 @@ Digest 40ded816f35dea532f057685d114a3e0514a0f64527fb1753995ab700c9e6f3c
 $ chaos 1 4
 QUIC seed 1 cases 4 handshakes 4 blocks 27 restarts 4
 Cases retried 0, reconnects 0, previously committed blocks 0
-Packets 279 dropped 36 duplicated 31 corrupt 19 reordered 248 old 21
-Digest 7706b9131b743aa29ad2e9f2089fce303fcd4090a355622d199c75afceda5f7f
+Packets 258 dropped 33 duplicated 31 corrupt 17 reordered 220 old 19
+Digest fe9b8bd6f4620365a4f699ca03975d86d95098a0a16033c9b9bb8604d93418e1
 $ swarm 1 4
 Swarm seed 1 cases 4 peers 8 blocks 58 restarts 12
-Reconnects 4 resumed blocks 23 faulty peers 4 expired 4
+Reconnects 4 resumed blocks 18 faulty peers 4 expired 4
 Hub clean closes 8 late closes 0 expired slots 8
-Packets 942 dropped 155 duplicates 101 corrupt 59 reordered 762
-Digest e99e7552f148d6d2081d614aa7a8f607ebafe22c2713b0bf69fc93bc2b2c6a1b
+Packets 875 dropped 159 duplicates 92 corrupt 54 reordered 663
+Digest 505e97e6e0433dc5f3b4f9b784730f84a6031baac654083f3ab588464344057d
 $ propagate 1 4
 Propagation seed 1 cases 4 expected 14 accepted 14
 BPv1 accepted 11 recovered 0 fallbacks 1 part requests 4 parts 32
@@ -86,14 +86,14 @@ Digest f55b3621ec255150e33a68e311bfec929924fa9aa053de08690c9ece2ae959c3
 $ chaos 18446744073709551614 4
 QUIC seed 18446744073709551614 cases 4 handshakes 4 blocks 42 restarts 4
 Cases retried 0, reconnects 0, previously committed blocks 0
-Packets 202 dropped 11 duplicated 9 corrupt 5 reordered 107 old 2
-Digest 463036a9cfb2210096066d72ad17a340ef56ec3baec663259471821458bc44f3
+Packets 175 dropped 9 duplicated 11 corrupt 6 reordered 89 old 1
+Digest 590eca63a0a986564de0887ba7be278edb8f81f9addf154c0028ea80a75ae3e3
 $ swarm 18446744073709551614 4
-Swarm seed 18446744073709551614 cases 4 peers 8 blocks 56 restarts 12
-Reconnects 4 resumed blocks 20 faulty peers 4 expired 4
-Hub clean closes 8 late closes 0 expired slots 8
-Packets 877 dropped 127 duplicates 84 corrupt 62 reordered 671
-Digest 300046677ed8e2a39d8a4a2ff1562b986a4a7e81b24dfc0116ccce3191218e6a
+Swarm seed 18446744073709551614 cases 4 peers 8 blocks 56 restarts 11
+Reconnects 3 resumed blocks 18 faulty peers 4 expired 4
+Hub clean closes 8 late closes 0 expired slots 7
+Packets 693 dropped 96 duplicates 72 corrupt 46 reordered 552
+Digest 963f1279f83d5a1791ddc71e733e587d6be8dada60e5259215d72e5e7188ed8a
 $ propagate 18446744073709551614 4
 Propagation seed 18446744073709551614 cases 4 expected 14 accepted 14
 BPv1 accepted 11 recovered 0 fallbacks 1 part requests 4 parts 32

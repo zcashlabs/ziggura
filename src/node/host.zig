@@ -344,6 +344,27 @@ pub fn Node(comptime Store: type, comptime limits: Limits) type {
             );
         }
 
+        pub const checkpoint_max_window: u32 = checkpoints.max_window;
+
+        /// Returns the highest height covered by pinned checkpoints for this network.
+        pub fn checkpoint_max_height(self: *const Self) u32 {
+            const h = checkpoints.max_height(self.network);
+            assert(h == 0 or self.network == .mainnet);
+            return h;
+        }
+
+        /// Returns the highest height currently authenticated in `checkpoint_window`
+        /// if it covers `base_height + 1`, or `0` otherwise.
+        pub fn checkpoint_authenticated_until(self: *const Self, base_height: u32) u32 {
+            const cw = &self.memory.checkpoint_window;
+            assert(cw.len <= checkpoints.max_window);
+            if (!self.fast_sync or cw.len == 0 or cw.network != self.network) return 0;
+            const end = cw.base_height + cw.len;
+            if (base_height < cw.base_height or base_height >= end) return 0;
+            assert(end <= checkpoints.max_height(self.network));
+            return end;
+        }
+
         fn skip_auth_for(self: *const Self, height: u32, hash: c.Hash) Error!bool {
             assert(height > 0);
             if (!self.fast_sync) return false;
@@ -1589,10 +1610,13 @@ test "Mainnet fast sync authenticates checkpoints, recovers, and blocks old fork
     var node: Trial = undefined;
     try node.open_configured(mem, &disk, .mainnet, known_id, never, false, null, null, true);
     try testing.expect(node.fast_sync);
+    try testing.expectEqual(@as(u32, 0), node.checkpoint_authenticated_until(0));
     try testing.expectEqual(
         @as(u32, 128),
         try node.authenticate_checkpoints(0, node.catalog.tip(), &parents, &hashes),
     );
+    try testing.expectEqual(@as(u32, 128), node.checkpoint_authenticated_until(0));
+    try testing.expectEqual(@as(u32, 128), node.checkpoint_authenticated_until(64));
     for (bodies) |raw| _ = try node.accept(raw, never);
     try testing.expectEqual(@as(u32, 129), node.catalog.height);
     const tip = node.catalog.tip();

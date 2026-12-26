@@ -406,7 +406,8 @@ pub const Transport = struct {
             const can_send = self.probe[@intFromEnum(space)] != 0 or self.recovery.can_send(mtu);
             const data = can_send and self.pending(space) and self.recovery.room(space);
             const ack_pending = self.recovery.need_ack(space);
-            if (!data and !ack_pending) continue;
+            const ack_due = self.recovery.ack_due(space, now);
+            if (!data and !ack_due) continue;
             const pn = try self.recovery.next_packet_number(space);
             var buffer: [mtu]u8 = undefined;
             const payload = buffer[0..self.path.capacity(space)];
@@ -416,7 +417,7 @@ pub const Transport = struct {
             const used = if (ack_pending or repeat) try self.write_ack(space, now, payload) else 0;
             assert(!ack_pending or used > 0);
             const extra = if (data) try self.elicit(space, pn, payload[used..]) else 0;
-            if (extra == 0 and !ack_pending) continue;
+            if (extra == 0 and !ack_due) continue;
             const bytes = try self.path.seal(space, pn, payload[0 .. used + extra], out);
             try self.recovery.on_packet_sent(space, .{
                 .pn = pn,
@@ -492,9 +493,16 @@ pub const Transport = struct {
                 const f = try frames.encode_frame(out, &.{ .path_response = value }, space);
                 return @intCast(f.len);
             }
-            if (try self.mux.poll_frame(pn, out)) |f| {
+            var written: u32 = 0;
+            for (0..4) |_| {
+                if (out.len - written < 32) break;
+                const f = try self.mux.poll_frame(pn, out[written..]) orelse break;
                 self.stats.stream_bytes_out +|= f.data_len;
-                return f.bytes_written;
+                written += f.bytes_written;
+            }
+            if (written > 0) {
+                assert(written <= out.len);
+                return written;
             }
         }
         if (!probing) return 0;
@@ -626,7 +634,8 @@ test "authenticated stream reassembles after periodic packet loss and long ACK-o
     defer client.clear();
     defer server.clear();
     const id = try client.mux.open_stream(.bidi);
-    const payload = try alloc.alloc(u8, 513 * 1024);
+    // 640 KiB exercises >256 ACK-only server packets under RFC 9000 delayed ACK (1 ACK / 2 pkts).
+    const payload = try alloc.alloc(u8, 640 * 1024);
     defer alloc.free(payload);
     var rand = std.Random.DefaultPrng.init(1234);
     rand.random().bytes(payload);
