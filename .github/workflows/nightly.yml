@@ -1,0 +1,91 @@
+name: Nightly Soak
+
+on:
+  schedule:
+    # Nightly 65,536-case deterministic soak (03:00 UTC)
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-nightly
+  cancel-in-progress: false
+
+jobs:
+  soak:
+    name: Soak (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: proptest-p2p
+            commands: |
+              proptest 1 65536 p2p
+          - shard: proptest-models
+            commands: |
+              proptest 1 65536 core
+              proptest 1 65536 headers
+              proptest 1 65536 pool
+              proptest 1 65536 v7
+              proptest 1 65536 forks
+              proptest 1 65536 bp
+              proptest 1 65536 groups
+              proptest 1 65536 utxos
+          - shard: swarm
+            commands: |
+              swarm 1 65536
+          - shard: propagate
+            commands: |
+              propagate 1 65536
+          - shard: chaos-sim-e2e
+            commands: |
+              chaos 1 65536
+              simulate 1 65536
+            run_e2e: "true"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache Zig 0.15.2 toolchain
+        uses: actions/cache@v4
+        with:
+          path: .toolchain
+          key: zig-0.15.2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/bootstrap') }}
+
+      - name: Install Zig 0.15.2
+        run: tools/bootstrap
+
+      - name: Build ReleaseSafe binaries
+        run: tools/zig build -p .lab/soak-release -Doptimize=ReleaseSafe -j4
+
+      - name: Run ReleaseSafe x2 deterministic soak shard
+        env:
+          COMMANDS: ${{ matrix.commands }}
+        run: |
+          set -euo pipefail
+          LAB=".lab/soak-release/bin/ziggura-lab"
+          while IFS= read -r args; do
+            [ -z "$args" ] && continue
+            echo "=== ReleaseSafe x2: $args ==="
+            out1="$(mktemp)"
+            out2="$(mktemp)"
+            # Run both deterministic passes concurrently across available runner cores.
+            "$LAB" $args > "$out1" &
+            pid1=$!
+            "$LAB" $args > "$out2" &
+            pid2=$!
+            wait "$pid1"
+            wait "$pid2"
+            test -s "$out1"
+            diff -u "$out1" "$out2"
+            tail -n 1 "$out1"
+            rm -f "$out1" "$out2"
+          done <<< "$COMMANDS"
+
+      - name: Run grouped Mainnet early_history replay
+        if: matrix.run_e2e == 'true'
+        run: tools/zig build e2e -- --bin .lab/soak-release/bin/ziggura --group 128 early_history

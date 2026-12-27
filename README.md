@@ -3,7 +3,7 @@
 # ziggura [![GitHub Actions][gha-badge]][gha] [![X][x-badge]][x]
 
 [gha]: https://github.com/zcashlabs/ziggura/actions/workflows/ci.yml
-[gha-badge]: https://github.com/zcashlabs/ziggura/actions/workflows/ci.yml/badge.svg?branch=main
+[gha-badge]: https://github.com/zcashlabs/ziggura/actions/workflows/ci.yml/badge.svg?branch=main&event=push
 [x]: https://x.com/zcashlabs
 [x-badge]: https://img.shields.io/twitter/follow/zcashlabs
 
