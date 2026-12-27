@@ -123,6 +123,8 @@ const Runner = struct {
     book: [max_book]BookEntry,
     book_len: u16 = 0,
     msg_buf: [64 * 1024]u8,
+    auth_parents: [Host.checkpoint_max_window]c.Hash = undefined,
+    auth_hashes: [Host.checkpoint_max_window]c.Hash = undefined,
     last_report_ms: u64 = 0,
     last_report_height: u32 = 0,
     last_report_bytes: u64 = 0,
@@ -448,6 +450,47 @@ const Runner = struct {
         }
     }
 
+    fn authenticate_ready_group(
+        self: *Runner,
+        host: *Host,
+        arena: *const ibd.Arena,
+        count: u32,
+    ) u32 {
+        assert(count > 0 and count <= ibd.group_max);
+        const base = self.engine.committed_height;
+        if (!host.fast_sync or base >= host.checkpoint_max_height()) return count;
+        var until = host.checkpoint_authenticated_until(base);
+        if (until < base + count) {
+            const avail = self.engine.window_filled_height -| base;
+            const scan_limit = @min(avail, Host.checkpoint_max_window);
+            var n: u32 = 0;
+            while (n < scan_limit) : (n += 1) {
+                const h = base + 1 + n;
+                const ws = &self.engine.window[h & ibd.types.window_mask];
+                if (ws.height != h or ws.state != .ready or ws.body_len < 36) break;
+                const raw = arena.slice_const(h, ws.body_len);
+                self.auth_parents[n] = raw[4..36].*;
+                self.auth_hashes[n] = self.engine.hash_at(h);
+            }
+            if (n > 0) {
+                _ = host.authenticate_checkpoints(
+                    base,
+                    self.engine.committed_tip,
+                    self.auth_parents[0..n],
+                    self.auth_hashes[0..n],
+                ) catch {};
+                until = host.checkpoint_authenticated_until(base);
+            }
+        }
+        if (until > base and until < base + count) {
+            const aligned = until - base;
+            assert(aligned > 0 and aligned < count);
+            return aligned;
+        }
+        assert(count <= ibd.group_max);
+        return count;
+    }
+
     fn commit_ready(
         self: *Runner,
         host: *Host,
@@ -457,24 +500,9 @@ const Runner = struct {
     ) !void {
         for (0..12) |_| {
             const t0 = tcp.elapsed_ms(timer);
-            const count = self.engine.ready_group_len(t0);
-            if (count == 0) break;
-            if (host.fast_sync) {
-                var parents: [ibd.group_max]c.Hash = undefined;
-                var hashes: [ibd.group_max]c.Hash = undefined;
-                const base = self.engine.committed_height;
-                for (0..count) |i| {
-                    const h = base + 1 + @as(u32, @intCast(i));
-                    parents[i] = self.engine.hash_at(h - 1);
-                    hashes[i] = self.engine.hash_at(h);
-                }
-                _ = host.authenticate_checkpoints(
-                    base,
-                    self.engine.committed_tip,
-                    parents[0..count],
-                    hashes[0..count],
-                ) catch {};
-            }
+            const raw_count = self.engine.ready_group_len(t0);
+            if (raw_count == 0) break;
+            const count = self.authenticate_ready_group(host, arena, raw_count);
             if (self.engine.first_malformed_in_group(arena, count)) |bad_h| {
                 if (self.engine.quarantine_bad_block(bad_h, t0)) |bad_slot| {
                     self.drop_conn(bad_slot, t0, true);

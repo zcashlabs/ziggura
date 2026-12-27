@@ -11,6 +11,17 @@ const listener = @import("../../quic/root.zig").listener;
 const Identity = @import("../../quic/root.zig").tls.ZakuraIdentity;
 const quic = @import("../../quic/root.zig").connection;
 
+const udp_buf_request: i32 = 7_340_032;
+const max_udp_burst: u32 = 64;
+
+fn tune_udp_buffers(fd: posix.socket_t) void {
+    assert(fd >= 0);
+    assert(udp_buf_request >= 1024 * 1024);
+    const val = std.mem.asBytes(&udp_buf_request);
+    posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.RCVBUF, val) catch {};
+    posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.SNDBUF, val) catch {};
+}
+
 const Inbound = struct {
     memory: quic.Memory,
     identity: Identity,
@@ -28,6 +39,7 @@ const Inbound = struct {
         const flags = posix.SOCK.DGRAM | posix.SOCK.CLOEXEC;
         self.fd = try posix.socket(posix.AF.INET, flags, posix.IPPROTO.UDP);
         errdefer posix.close(self.fd);
+        tune_udp_buffers(self.fd);
         var local = Address.initIp4(.{ 127, 0, 0, 1 }, port);
         var len = local.getOsSockLen();
         try posix.bind(self.fd, &local.any, len);
@@ -90,19 +102,29 @@ const Inbound = struct {
         const now = self.time();
         if (now > t.idle_deadline(self.last_received)) return error.IdleTimeout;
         try t.tick(now);
-        for (0..32) |_| {
+        for (0..max_udp_burst) |_| {
             const data = try self.server.send(&self.outbox, self.time()) orelse break;
-            const size = try posix.send(self.fd, data, posix.MSG.NOSIGNAL);
+            const size = posix.send(self.fd, data, posix.MSG.NOSIGNAL) catch |err| switch (err) {
+                error.WouldBlock => break,
+                else => return err,
+            };
             if (size != data.len) return error.ShortDatagram;
             assert(size <= quic.mtu and size != 0);
         }
         if (!try self.wait(10)) return;
-        const n = try posix.recv(self.fd, &self.inbox, posix.MSG.DONTWAIT);
-        assert(n <= self.inbox.len);
-        const when = self.time();
         const before = t.stats.packets;
-        try self.server.receive(self.inbox[0..n], when);
-        if (before != t.stats.packets) self.last_received = when;
+        for (0..max_udp_burst) |_| {
+            const flags = posix.MSG.DONTWAIT;
+            const n = posix.recv(self.fd, &self.inbox, flags) catch |err| switch (err) {
+                error.WouldBlock => break,
+                else => return err,
+            };
+            assert(n <= self.inbox.len);
+            const when = self.time();
+            try self.server.receive(self.inbox[0..n], when);
+            if (t.stats.packets != before) self.last_received = when;
+            if (t.close_code != null) break;
+        }
     }
 
     fn run(self: *Inbound, host: *Host) !v2.Stats {

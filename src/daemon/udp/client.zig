@@ -8,6 +8,17 @@ const quic = @import("../../quic/root.zig").connection;
 const tls = @import("../../quic/root.zig").tls;
 const sync_progress = @import("../../p2p/root.zig").sync_progress;
 
+const udp_buf_request: i32 = 7_340_032;
+const max_udp_burst: u32 = 64;
+
+fn tune_udp_buffers(fd: posix.socket_t) void {
+    assert(fd >= 0);
+    assert(udp_buf_request >= 1024 * 1024);
+    const val = std.mem.asBytes(&udp_buf_request);
+    posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.RCVBUF, val) catch {};
+    posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.SNDBUF, val) catch {};
+}
+
 pub const Connection = struct {
     memory: quic.Memory,
     client: quic.Client,
@@ -27,6 +38,7 @@ pub const Connection = struct {
             posix.IPPROTO.UDP,
         );
         errdefer posix.close(self.fd);
+        tune_udp_buffers(self.fd);
         try posix.connect(self.fd, &ip.any, ip.getOsSockLen());
         var seed: [32]u8 = undefined;
         std.crypto.random.bytes(&seed);
@@ -72,21 +84,31 @@ pub const Connection = struct {
         const deadline = if (t.recovery.next_timer()) |r| r.deadline_us else now + 20_000;
         const ms: i32 = @intCast(@min(20, (deadline -| now) / std.time.us_per_ms + 1));
         if (try posix.poll(&fds, ms) == 0) return;
-        const n = try posix.recv(self.fd, &self.inbox, posix.MSG.DONTWAIT);
-        assert(n <= self.inbox.len);
         const before = t.stats.packets;
-        const when = self.now_us();
-        try self.client.receive(self.inbox[0..n], when);
-        if (before != t.stats.packets) self.last_received = when;
+        for (0..max_udp_burst) |_| {
+            const flags = posix.MSG.DONTWAIT;
+            const n = posix.recv(self.fd, &self.inbox, flags) catch |err| switch (err) {
+                error.WouldBlock => break,
+                else => return err,
+            };
+            assert(n <= self.inbox.len);
+            const when = self.now_us();
+            try self.client.receive(self.inbox[0..n], when);
+            if (t.stats.packets != before) self.last_received = when;
+            if (t.close_code != null) break;
+        }
         assert(t.stats.packets >= before);
     }
 
     pub fn flush(self: *Connection) !void {
         const t = &self.client.transport;
-        for (0..32) |_| {
+        for (0..max_udp_burst) |_| {
             const bytes = try t.send(&self.outbox, self.now_us()) orelse return;
             assert(bytes.len <= quic.mtu and bytes.len != 0);
-            const n = try posix.send(self.fd, bytes, posix.MSG.NOSIGNAL);
+            const n = posix.send(self.fd, bytes, posix.MSG.NOSIGNAL) catch |err| switch (err) {
+                error.WouldBlock => return,
+                else => return err,
+            };
             if (n != bytes.len) return error.ShortDatagram;
             assert(n != 0);
         }

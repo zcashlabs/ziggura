@@ -508,6 +508,18 @@ pub const Recovery = struct {
         return sp.recv.ack_needed;
     }
 
+    /// Returns true when a standalone ACK packet should be transmitted in `space`
+    /// at `now_us` (RFC 9000 Section 13.2.1: immediate on Initial/Handshake, 2+
+    /// ack-eliciting packets, out-of-order gaps, or once `ack_alarm_us` expires).
+    pub fn ack_due(self: *const Recovery, space: PacketSpace, now_us: u64) bool {
+        const sp = &self.spaces[@intFromEnum(space)];
+        assert(sp.recv.len <= max_recv_ranges);
+        assert(!sp.recv.ack_needed or sp.recv.ack_alarm_us != null);
+        if (!sp.recv.ack_needed) return false;
+        const alarm = sp.recv.ack_alarm_us orelse return true;
+        return now_us >= alarm;
+    }
+
     /// Records a received packet number in `space` and updates ACK scheduling.
     pub fn on_packet_received(
         self: *Recovery,
@@ -1827,4 +1839,27 @@ test "probe RTT keeps a raw first sample and allows uncapped handshake delays ab
     rec.update_rtt(42_000, 1, 2_000_000);
     try eq(@as(u64, 42_000), rec.rtt.min_rtt_us);
     try eq(@as(u64, 49_000), rec.rtt.smoothed_rtt_us);
+}
+
+test "ack_due defers single in-order Application packet until max_ack_delay or second packet" {
+    const expect = std.testing.expect;
+    var rec = try Recovery.init(.{ .local_max_ack_delay_us = 25_000 });
+    try expect(!rec.ack_due(.application, 1_000));
+
+    // Single in-order Application packet arms delayed ACK without immediate standalone emit.
+    _ = try rec.on_packet_received(.application, 0, 1_000, true);
+    try expect(rec.need_ack(.application));
+    try expect(!rec.ack_due(.application, 1_000));
+    try expect(!rec.ack_due(.application, 25_999));
+    try expect(rec.ack_due(.application, 26_000));
+
+    // Second in-order Application packet makes standalone ACK immediately due.
+    _ = try rec.on_packet_received(.application, 1, 1_500, true);
+    try expect(rec.ack_due(.application, 1_500));
+    try rec.on_ack_sent(.application);
+    try expect(!rec.ack_due(.application, 1_500));
+
+    // Initial/Handshake ACK immediately even on a single packet.
+    _ = try rec.on_packet_received(.initial, 0, 2_000, true);
+    try expect(rec.ack_due(.initial, 2_000));
 }
